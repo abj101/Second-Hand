@@ -1,0 +1,72 @@
+# Experiment runs (screenshots, traces, costs)
+runs/
+
+# Local adaptive workspaces and evidence
+data/
+
+# Downloaded GGUFs for custom quant imports
+.cache/
+# Local object-detection model weights
+*.pt
+weights/
+# Local game checkouts live under .cache/benchmarks/
+benchmarks/infinite_mario/.cache/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Legal: never commit ROMs, BIOS, or rips
+*.nds
+*.gba
+*.gb
+*.nes
+*.cia
+*.3ds
+*.iso
+*.bin
+bios/
+roms/
+ROMs/
+Rom/
+*.sav
+*.state
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv-perception/
+.venv-agent/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+
+# Node
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+
+# Local scratch (audits, crops, preflight dumps, operator collect logs)
+.tmp/
+
+# Local agent/editor preferences
+
+# Local operator diagnostics — write these under .tmp/operator/, not repo root
+/.collect_monitor.json
+/collect_*.log
+/_tmp_*.py
+/_tmp_*.json
+/inspect_*.txt
+/scripts/_tmp_*.py
+/tests/fixtures/affordance/affordance/
