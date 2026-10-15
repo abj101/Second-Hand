@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3.0"]
+dev = ["pytest>=8.3.0", "pytest-xdist>=3.6"]
 
 [tool.setuptools.packages.find]
 include = ["agent*"]
@@ -21,6 +21,6 @@ include = ["agent*"]
 agent = ["briefs/*.json"]
 
 [tool.pytest.ini_options]
-addopts = ["--import-mode=importlib"]
+addopts = ["--import-mode=importlib", "-n", "auto"]
 testpaths = ["tests"]
 pythonpath = ["."]

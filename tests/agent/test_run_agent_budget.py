@@ -17,7 +17,7 @@ def test_repair_stage_caps_preserve_prior_spend(tmp_path, monkeypatch, stage, sp
     assert json.loads(path.read_text()) == expected
 
 
-@pytest.mark.parametrize("key,limit,initial", [("total",2175,2174), ("m1",2125,2124)])
+@pytest.mark.parametrize("key,limit,initial", [("total",3265,3264), ("m1",3215,3214)])
 def test_phase_and_m1_caps_preserve_spend(tmp_path, monkeypatch, key, limit, initial):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "runs/e3_budget.json"; path.parent.mkdir()
@@ -32,7 +32,7 @@ def test_phase_and_m1_caps_preserve_spend(tmp_path, monkeypatch, key, limit, ini
 def test_e4_uses_separate_600_request_ledger(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     e3 = tmp_path / "runs/e3_budget.json"; e3.parent.mkdir()
-    e3.write_text('{"total":2175,"smoke":50,"m1":2125}')
+    e3.write_text('{"total":2925,"smoke":50,"m1":2875}')
     e3_before = e3.read_bytes()
     e4 = tmp_path / "runs/e4_budget.json"
     e4.write_text('{"total":598}')
@@ -44,3 +44,15 @@ def test_e4_uses_separate_600_request_ledger(tmp_path, monkeypatch):
     with pytest.raises(CallCap): _ledger("runs/e4", None, 1000)
     assert json.loads(e4.read_text()) == {"total": 600}
     assert e3.read_bytes() == e3_before
+
+
+def test_ledger_write_retries_a_briefly_held_file(tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.chdir(tmp_path); monkeypatch.setattr("time.sleep", lambda s: None)
+    real, held = Path.replace, [1]
+    def replace(self, target):
+        if held: held.pop(); raise PermissionError(5, "Access is denied")
+        return real(self, target)
+    monkeypatch.setattr(Path, "replace", replace)
+    _ledger("runs/m1", None, 0)
+    assert json.loads((tmp_path / "runs/e3_budget.json").read_text())["total"] == 1 and not held

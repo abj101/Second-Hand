@@ -191,7 +191,7 @@ def test_match_place_ignores_exit_prefix_and_follows_leads_to(tmp_path):
     mem.upsert("places", {"id": "p_2f", "name": "2f", "edges": []})
     mem.upsert("places", {"id": "p_out", "name": "out", "edges": []})
     cut = {"prev": "p_1f", "cut": True}
-    assert mem.match_place({"screen": "world"}, 5, via=" Exit: Stairs", **cut) == "p_2f"
+    assert mem.match_place({"screen": "world"}, 5, via=" Exit: Stairs", **cut) not in ("p_2f", "p_1f")  # a label is never arrival identity (HF contract 4)
     mem.relate("e_door", "leads_to", "p_2f", src="inferred", step=1)
     assert mem.match_place({"screen": "world"}, 5, prev="p_out", cut=True, via="exit: door", via_id="e_door") == "p_2f"
 
@@ -236,7 +236,7 @@ def test_name_place_merges_new_arrival_retargets_refs_and_keeps_established_plac
     mem.upsert("places", {"id": "other", "name": "Lake", "screen": "world", "state": "place", "first": 5, "landmarks": [], "edges": []})
     assert mem.name_place("other", "cave", 6) == "other" and mem.get("places", "other")["state"] == "place"
     assert mem.name_place("other", "Lakeside", 6) == "other"
-    assert mem.get("places", "other")["name"] == "Lakeside" and mem.get("places", "other")["aliases"] == ["Lakeside"]
+    assert mem.get("places", "other")["name"] == "Lake" and mem.get("places", "other")["aliases"] == ["Lakeside"]  # the first name sticks
 def test_base_removes_repeated_numeric_suffixes():
     from agent.memory import _base
 
@@ -334,3 +334,34 @@ def test_place_label_echo_is_never_a_name_but_place_words_are(tmp_path):
     mem = Memory(tmp_path)
     mem.upsert("places", {"id": "p", "screen": "world", "state": "candidate", "first": 1, "landmarks": [], "edges": []})
     assert mem.name_place("p", "place 3", 2) == "p" and "name" not in mem.get("places", "p") and mem.get("places", "p").get("aliases") is None
+
+
+def test_cut_arrival_uses_a_known_exit_within_one_tile_when_they_agree(tmp_path):
+    from agent.space import mark_exit
+    mem = Memory(tmp_path)
+    for pid in ("down", "up", "yard"): mem.upsert("places", {"id": pid, "screen": "world", "state": "place", "landmarks": [], "edges": []})
+    mark_exit(mem, "up", (4, -4), "UP", "down", (0, 0), 1)  # down@0,0 DOWN -> up is inferred; the real stairs press is UP from 0,1
+    per = {"screen": "world", "entities": [{"name": "rug", "kind": "object"}]}
+
+    assert mem.match_place(per, 5, prev="down", cut=True, exit=(0, 1, "UP")) == "up"
+    mark_exit(mem, "down", (1, 1), "DOWN", "yard", (0, 0), 6)  # two different exits within one tile: no guess
+    assert mem.match_place(per, 7, prev="down", cut=True, exit=(0, 1, "UP")) not in ("up", "yard")
+    assert mem.match_place(per, 8, prev="down", cut=True, exit=(1, 1, "DOWN")) == "yard"  # the exact exit still wins
+
+
+def test_first_place_name_sticks_and_later_names_become_aliases(tmp_path):
+    mem = Memory(tmp_path); mem.upsert("places", {"id": "p", "screen": "world", "state": "place", "first": 1})
+    for step, name in ((2, "tiled room"), (3, "library"), (4, "dining room")): mem.name_place("p", name, step)
+    row = mem.get("places", "p")
+    assert row["name"] == "tiled room" and row["aliases"] == ["tiled room", "library", "dining room"]
+
+
+def test_never_crossed_door_with_a_crossed_doors_label_is_a_new_place_not_its_destination(tmp_path):
+    # m1_hf_checkpoint_1 step 135: "house door" at another tile resolved by label to where "exit: house door" led; Oak's lab merged into the house
+    mem = Memory(tmp_path)
+    mem.upsert("places", {"id": "p_out", "screen": "world", "state": "place", "landmarks": [["sign", "object"]], "edges": []})
+    mem.upsert("places", {"id": "p_house", "screen": "world", "state": "place", "landmarks": [["bed", "furniture"], ["tv", "object"]], "edges": []})
+    mem.add_edge("p_out", "approach", "exit: house door", "p_house", True)
+    lab = {"screen": "world", "entities": [{"name": "machine", "kind": "object"}, {"name": "bookshelf", "kind": "furniture"}]}
+    pid = mem.match_place(lab, 9, prev="p_out", cut=True, via="house door", exit=(-1, 6, "UP"), via_id="e_house_door_2")
+    assert pid not in ("p_house", "p_out") and mem.get("places", pid)["state"] == "candidate"

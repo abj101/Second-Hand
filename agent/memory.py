@@ -29,9 +29,6 @@ def _base(value: str) -> str:
     return re.sub(r"(#\d+)+$", "", _key(value)).removeprefix("exit:").strip()  # "exit: path south" == "path south"
 
 
-def _via(value) -> str: return _key(value or "").removeprefix("exit:").strip()
-
-
 # The perceiver's screen enum (agent/perceive.py): a place is never named or aliased with one of these.
 SCREEN_NAMES = frozenset({"world", "dialogue", "menu", "keyboard", "battle", "title", "other"})
 _REFERENCE = re.compile(r"\s\[[^\[\]]+\]$")  # "<label> [<place id>]": our own disambiguated label, a pointer and never a name
@@ -124,6 +121,12 @@ class Memory:
             stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
         return row
 
+    def call(self, entity_id: str, name: str, step: int) -> dict | None:
+        row, name = self.get("entities", entity_id), str(name or "").strip()
+        if not row or not name or row.get("called"):
+            return row
+        return self.upsert("entities", {**row, "called": name})
+
     def _id(self, store: str, prefix: str) -> str:
         used = self._data.get(store, {})
         base = re.sub(r"[^a-z0-9]+", "_", prefix.casefold()).strip("_") or "unnamed"
@@ -153,16 +156,11 @@ class Memory:
             self.arrival = hit  # (place, tile you arrived on)
             row = self.get("places", hit[0])
             return self.upsert("places", {**row, "visits": row.get("visits", 0) + 1, "last": step})["id"]
-        if cut and prev and exit:
-            row = self.get("tiles", f"{prev}@{exit[0]},{exit[1]}")
-            edge = row.get("exit") if row else None
-            edge = edge if edge and edge.get("dir") == exit[2] else None
-            if edge and edge.get("to") and edge["to"] != prev:
-                return edge["to"]
-        if cut and prev:
-            for edge in self.get("places", prev).get("edges", []) if self.get("places", prev) else ():
-                if via and _via(edge.get("via")) == _via(via) and edge.get("to") and edge["to"] != prev:
-                    return edge["to"]
+        if cut and prev and exit:  # the exact exit, else every known exit within one tile (position drifts) if they agree on where they lead
+            near = [(max(abs(r["x"] - exit[0]), abs(r["y"] - exit[1])), r["exit"].get("dir") != exit[2], r["exit"]["to"]) for r in self.rows("tiles")
+                    if r.get("place") == prev and (r.get("exit") or {}).get("to") not in (None, prev) and max(abs(r["x"] - exit[0]), abs(r["y"] - exit[1])) <= 1]
+            if near and (min(near)[:2] == (0, False) or len({n[2] for n in near}) == 1):
+                return min(near)[2]
         if cut and via_id:
             known = next((r["o"] for r in self.rows("relations") if r.get("s") == via_id and r.get("p") == "leads_to" and r.get("state") == "live" and r.get("o") != prev and self.get("places", r.get("o"))), None)
             if known: return known
@@ -252,7 +250,7 @@ class Memory:
         if target: return place  # two established places claimed equal; merge only new arrivals, full merge needs entity/tile re-keying
         aliases = row.get("aliases", [])
         if key not in {str(a).casefold() for a in aliases}: aliases = [*aliases, name]
-        self.upsert("places", {**row, "name": name, "aliases": aliases})
+        self.upsert("places", {**row, "name": place_name(row) or name, "aliases": aliases})  # the first name sticks; later names are aliases
         return place
 
     def observe(self, perception: dict, place: str, step: int,
