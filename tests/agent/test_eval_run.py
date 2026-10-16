@@ -67,6 +67,78 @@ def test_eval_run_metrics_and_excludes_candidates(tmp_path):
     assert result["m1_gate_pass"] is True
 
 
+def test_rcr_scorecard_uses_recorded_sprite_history_prompts_and_settlement(tmp_path):
+    run = tmp_path / "scorecard"
+    trace = [{"step": step, "screen": "world", "place": "p", "frame": "frames/one.png", "entities": []}
+             for step in range(1, 31)]
+    trace[0]["next_place"] = "p"
+    trace[0]["entities"] = [
+        {"id": "npc-a", "kind": "player", "at": [0.3, 56 / 144]},
+        {"id": "fence", "kind": "object", "at": [0.3, 56 / 144]},
+    ]
+    trace[-1]["observation_status"] = "pending"
+    trace.extend([
+        {"step": 31, "result": "failed", "execution": "blocked", "verdict": "surprise"},
+        {"step": 32, "result": "failed", "execution": "done"},
+        {"step": 33, "observation_status": "pending"},
+        {"step": 34, "observation_status": "timed_out", "skill": {"settled": False}},
+    ])
+    truth = [{"step": step, "map": 0, "x": 1, "y": 1,
+              "map_h": 0 if step == 1 else 7, "map_w": 0 if step == 1 else 10,
+              "sprites": [{"slot": 0, "x": 10, "y": 10}, {"slot": 2, "x": 40, "y": 48}]}
+             for step in range(1, 33)]
+    entities = [
+        {"id": "npc-a", "kind": "character", "name": "Person", "place": "p", "tile": [3, 4], "first": 1},
+        {"id": "npc-b", "kind": "character", "name": "Person", "place": "p", "tile": [3, 4], "first": 2},
+        {"id": "thing", "kind": "object", "name": "Box", "place": "p", "tile": [8, 9], "first": 30},
+        {"id": "fence", "kind": "object", "name": "Fence post", "place": "p", "tile": [3, 4], "first": 0},
+        {"id": "title", "kind": "object", "name": "Title mark", "place": "p", "tile": [9, 9], "first": 0},
+    ]
+    closed = {"key": "q0", "text": "Reach the exit", "target": "exit", "status": "done"}
+    reopened = {"key": "q1", "text": "Reach the exit", "target": "exit", "source": "heard", "status": "open"}
+    write(run / "trace.jsonl", trace)
+    write(run / "truth.jsonl", truth)
+    frame = run / "frames" / "one.png"
+    frame.parent.mkdir(parents=True)
+    frame.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (160).to_bytes(4, "big") + (144).to_bytes(4, "big"))
+    write(run / "memory" / "entities.jsonl", entities)
+    write(run / "memory" / "notebook.history", [
+        {"step": 1, "op": "quests", "value": [closed]},
+        {"step": 2, "op": "add", "quest": {"key": "q2", "target": "exit", "status": "open"}},
+    ])
+    (run / "memory" / "notebook.json").write_text(json.dumps({
+        "quests": [reopened], "facts": {}, "beliefs": {},
+        "notes": [{"step": 3, "text": "I dropped the q1 quest."}]
+    }), encoding="utf-8")
+    write(run / "calls.jsonl", [
+        {"role": "act", "system": "abc", "user": "1234"},
+        {"role": "plan", "system": "p", "user": "123456"},
+    ])
+
+    card = evaluate(run)["rcr_scorecard"]
+
+    assert card["S1_ids_per_real_npc"]["ids_per_sprite"] == {
+        "0x00:slot-2": {"ids": ["npc-a"], "count": 1, "matched_observations": 1}}
+    assert card["S1_ids_per_real_npc"]["ambiguous_proximity_ids_per_sprite"] == {
+        "0x00:slot-2": ["fence"]}
+    assert card["S2_pallet_records_first_30"]["records"] == 3
+    assert card["S2_pallet_records_first_30"]["world_steps"] == 30
+    assert card["S2_pallet_records_first_30"]["birth_window"] == [1, 31]
+    assert card["S2_pallet_records_first_30"]["incoming_observation_included"] is True
+    assert card["S3_same_tile_duplicates"]["duplicate_records"] == 1
+    assert card["S3_same_tile_duplicates"]["tiles"] == 1
+    assert card["S5_false_closures"]["count"] == 1
+    assert card["S5_false_closures"]["actually_closed"] == 0
+    assert card["S6_failures_not_scored_failed"]["not_scored_failed"] == 1
+    assert card["S8_prompt_max_chars"]["act_user_max_chars"] == 4
+    assert card["S8_prompt_max_chars"]["planner_user_max_chars"] == 6
+    assert card["S8_prompt_max_chars"]["act_system_plus_user_max_chars"] == 7
+    assert card["S11_unsettled_rows"]["rows"] == 3
+    assert card["S11_unsettled_rows"]["pending"] == 2
+    assert card["S11_unsettled_rows"]["timed_out"] == 1
+    assert card["S14_finished_target_readds"]["count"] == 1
+
+
 def gate_run(run, steps, acquired_after):
     places = [{"id": pid, "state": "place", "edges": edges} for pid, edges in (
         ("p26", [{"to": "p25", "ok": 1}]), ("p25", [{"to": "p00", "ok": 1}]),
@@ -549,6 +621,180 @@ def test_l1_no_effect_streak_requires_exact_effect_list(tmp_path):
     assert evaluate(run)["no_effect_streak_max"] == 3
 
 
+def test_lifecycle_replays_stuck_and_reads_v2_history(tmp_path):
+    from scripts.eval_run import _lifecycle
+
+    run = tmp_path / "lifecycle"
+    trace = [{"step": step, "screen": "world", "place": "p", "outcome": {"effects": ["no_change"]}}
+             for step in range(1, 44)]
+    trace[21]["plan"] = {"trigger": "new game text: heard a lead"}
+    write(run / "trace.jsonl", trace)
+    write(run / "memory" / "notebook.history", [
+        {"step": 2, "op": "quests", "value": [{"key": "lead", "text": "Find the guide", "source": "heard",
+                                                         "evidence": "talked to guide", "status": "active"}]},
+        {"step": 3, "op": "belief", "key": "route", "value": {"stance": "held", "reason": "saw a path"}},
+        {"step": 4, "op": "belief", "key": "route", "value": {"stance": "ruled_out", "reason": "door was locked"}},
+        {"step": 6, "op": "quests", "value": [{"key": "lead", "text": "Find the guide", "source": "heard",
+                                                         "evidence": "talked to guide", "status": "closed"}]},
+    ])
+    (run / "memory" / "notebook.json").write_text(json.dumps({
+        "quests": [{"key": "lead", "text": "Find the guide", "source": "heard", "evidence": "talked to guide", "status": "closed"},
+                   {"key": "tiny", "text": "Press A to open the door", "status": "active"}],
+        "beliefs": {"route": {"stance": "ruled_out", "reason": "door was locked"}}, "labels": ["A"], "notes": []
+    }), encoding="utf-8")
+
+    result = _lifecycle(run)
+
+    assert {row["trigger"] for row in result["trigger_replay"]["calls"]} == {
+        "T1 new game text", "T3 quest closed", "T4 no progress", "T5 empty first step"}
+    assert result["history_metrics"]["heard_leads"] == {
+        "opened": 1, "closed": 1, "parked": 0, "still_open": 0, "dropped": 0, "silently_lost": 0}
+    assert len(result["history_metrics"]["belief_revisions"]) == 1
+    assert result["history_metrics"]["belief_revisions"][0]["reason"] == "door was locked"
+    assert result["history_metrics"]["rule4_quest_matches"] == ["tiny"]
+
+
+def test_lifecycle_prioritizes_text_over_first_place_at_one_step(tmp_path):
+    from scripts.eval_run import _lifecycle
+
+    run = tmp_path / "priority"
+    trace = [
+        {"step": 1, "screen": "world", "place": "first"},
+        {"step": 2, "screen": "world", "place": "second"},
+        {"step": 4, "screen": "world", "place": "second",
+         "plan": {"trigger": "new game text: new dialogue"}},
+        {"step": 7, "screen": "world", "place": "second"},
+    ]
+    write(run / "trace.jsonl", trace)
+
+    calls = _lifecycle(run)["trigger_replay"]["calls"]
+
+    assert [(row["step"], row["trigger"]) for row in calls] == [  # one call consumes the whole queue: text and the new place together
+        (1, "T5 empty first step"), (4, "T1 new game text")]
+    assert calls[1]["kinds"] == ["T1", "T2"]
+
+
+def test_lifecycle_reads_v1_notebook_log_and_goal_history_shapes(tmp_path):
+    from scripts.eval_run import _lifecycle
+
+    run = tmp_path / "v1-history"
+    write(run / "trace.jsonl", [
+        {"step": 1, "screen": "world", "place": "a"},
+        {"step": 4, "screen": "world", "place": "a"},
+        {"step": 8, "screen": "world", "place": "b"},
+    ])
+    write(run / "memory" / "notebook.history", [
+        {"step": 2, "op": "set", "section": "goals", "key": "lead-1",
+         "value": {"text": "Find the guide", "source": "heard", "status": "active"}},
+        {"step": 3, "op": "log", "text": 'SPEAKER at tiledroom: "The road is north"'},
+        {"step": 6, "op": "set", "section": "goals", "key": "lead-1",
+         "value": {"text": "Find the guide", "source": "heard", "status": "closed"}},
+        {"step": 6, "op": "check", "key": "lead-1", "evidence": "found"},
+    ])
+    (run / "memory" / "notebook.json").write_text(json.dumps({
+        "goals": {"lead-1": {"text": "Find the guide", "source": "heard", "status": "closed"},
+                  "false-positive": {"text": "North is a town", "status": "active"},
+                  "tactical": {"text": "Go to #12", "status": "active"}},
+        "facts": {}, "beliefs": {}, "notes": []
+    }), encoding="utf-8")
+
+    result = _lifecycle(run)
+
+    assert [(c["step"], c["trigger"]) for c in result["trigger_replay"]["calls"]] == [
+        (1, "T5 empty first step"), (4, "T1 new game text"), (8, "T2 first world place")]
+    assert result["trigger_replay"]["text_event_steps"] == [3]
+    assert "notebook.history" in result["trigger_replay"]["text_event_source"]
+    assert result["history_metrics"]["heard_leads"] == {
+        "opened": 1, "closed": 1, "parked": 0, "still_open": 0, "dropped": 0, "silently_lost": 0}
+    assert result["history_metrics"]["rule4_quest_matches"] == ["tactical"]
+
+
+def test_lifecycle_reads_v2_fact_references_quest_snapshots_and_revisions(tmp_path):
+    from scripts.eval_run import _lifecycle
+
+    run = tmp_path / "v2-history"
+    write(run / "trace.jsonl", [
+        {"step": 1, "screen": "world", "place": "a"},
+        {"step": 4, "screen": "world", "place": "a",
+         "plan": {"trigger": "stuck:no_progress", "quests_changed": 0, "beliefs_changed": 0}},
+        {"step": 7, "screen": "world", "place": "a",
+         "plan": {"trigger": "stuck:no_progress", "quests_changed": 1, "beliefs_changed": 0}},
+    ])
+    heard = {"key": "lead-key", "text": "Find the path", "why": ["heard-fact"], "status": "active"}
+    lost = {"key": "lost-key", "text": "Find the other path", "why": ["heard-fact"], "status": "active"}
+    write(run / "memory" / "notebook.history", [
+        {"step": 2, "op": "migrate_fact", "fact": {"key": "heard-fact", "source": "heard"}},
+        {"step": 2, "op": "migrate_quest", "quest": heard},
+        {"step": 2, "op": "migrate_quest", "quest": lost},
+        {"step": 3, "op": "belief", "key": "route", "value": {"history": [
+            {"step": 3, "from_text": "old route", "reason": "saw sign"},
+            {"step": 5, "from_text": "new route", "reason": "door blocked"}]}},
+        {"step": 4, "op": "quests", "value": [{**heard, "status": "active"},
+                                                        {**lost, "status": "dropped"}]},
+        {"step": 6, "op": "quests", "value": [{**heard, "status": "parked"}]},
+        {"step": 6, "op": "check", "key": "lead-key", "evidence": "confirmed"},
+        {"step": 7, "op": "plan", "value": {"trigger": "stuck:no_progress"}},
+    ])
+    (run / "memory" / "notebook.json").write_text(json.dumps({
+        "quests": [{**heard, "status": "parked"}],
+        "facts": {"heard-fact": {"source": "heard"}}, "beliefs": {}, "notes": []
+    }), encoding="utf-8")
+
+    metrics = _lifecycle(run)["history_metrics"]
+
+    assert metrics["heard_leads"] == {
+        "opened": 2, "closed": 1, "parked": 0, "still_open": 0, "dropped": 1, "silently_lost": 0}  # dropped with a reference is not lost
+    assert [row["reason"] for row in metrics["belief_revisions"]] == ["saw sign", "door blocked"]
+    assert metrics["stall_calls_changed_nothing"] == 1
+    assert metrics["plan_calls_per_step"]["7"] == 1
+
+
+def test_lifecycle_counts_removed_heard_leads_as_lost_and_groups_planner_writes(tmp_path):
+    from scripts.eval_run import _lifecycle
+
+    run = tmp_path / "removed-lead"
+    write(run / "trace.jsonl", [{"step": 1, "screen": "world", "place": "p",
+                                 "plan": {"trigger": "no open quest"}}])
+    write(run / "memory" / "notebook.history", [
+        {"step": 1, "op": "set", "section": "goals", "key": "lead",
+         "value": {"text": "Find the library", "source": "heard", "status": "active"}},
+        {"step": 1, "op": "set", "section": "goals", "key": "other",
+         "value": {"text": "Find a task", "source": "assumed", "status": "active"}},
+        {"step": 1, "op": "belief", "key": "route", "value": {"stance": "held"}},
+        {"step": 2, "op": "remove", "section": "goals", "key": "lead"},
+    ])
+    (run / "memory" / "notebook.json").write_text(json.dumps({
+        "goals": {"other": {"text": "Find a task", "source": "assumed", "status": "active"}},
+        "facts": {},
+    }), encoding="utf-8")
+
+    metrics = _lifecycle(run)["history_metrics"]
+
+    assert metrics["heard_leads"] == {
+        "opened": 1, "closed": 0, "parked": 0, "still_open": 0, "dropped": 0, "silently_lost": 1}
+    assert metrics["plan_calls_per_step"]["1"] == 1
+
+
+def test_e4_reflection_attributes_v2_completion_to_opening_plan_step(tmp_path):
+    from scripts.eval_run import _e4_metrics
+
+    run = tmp_path / "e4-v2"
+    (run / "memory").mkdir(parents=True)
+    (run / "memory" / "notebook.json").write_text(json.dumps({
+        "quests": [{"key": "q", "text": "Find the guide", "status": "done", "opened": 5, "closed": 9}],
+        "facts": {}, "beliefs": {}, "notes": []
+    }), encoding="utf-8")
+    write(run / "memory" / "notebook.history", [
+        {"step": 5, "op": "plan", "value": {"trigger": "new game text"}},
+        {"step": 9, "op": "quests", "value": [{"key": "q", "text": "Find the guide",
+                                                       "status": "done", "opened": 5, "closed": 9}]},
+    ])
+
+    result = _e4_metrics(run, [{"step": 5, "plan": {"trigger": "new game text"}}], [])
+
+    assert result["reflection_usefulness"] == {"plan_calls": 1, "goals_completed": 1}
+
+
 def test_l1_health_keeps_missing_evidence_unknown(tmp_path):
     health = evaluate(tmp_path / "missing")["health"]
 
@@ -622,3 +868,44 @@ def test_execution_success_skips_pending_rows_and_counts_each_action_once(tmp_pa
 
     # actions 1 (done), 3 (blocked), 4 (zero-input select, failed though its verdict is a hit), 5 (done, resolved once at step 6)
     assert result["execution_success"] == {"done": 2, "failed": 2, "total": 4, "pending_rows": 2, "rate": 0.5}
+
+
+def test_lifecycle_truth_join_reports_place_purity_reach_closure_maps_and_quests_per_door(tmp_path):
+    from scripts.eval_run import _lifecycle
+
+    run = tmp_path / "truth-join"
+    write(run / "trace.jsonl", [
+        {"step": 1, "screen": "world", "place": "a", "next_place": "a"},
+        {"step": 2, "screen": "world", "place": "a", "next_place": "b"},
+        {"step": 3, "screen": "world", "place": "b", "next_place": "b"},
+        {"step": 4, "screen": "world", "place": "b", "next_place": "b"},
+    ])
+    # truth step S+1 is the state after trace step S: place b spans two RAM maps
+    write(run / "truth.jsonl", [{"step": 2, "map": 0x25}, {"step": 3, "map": 0x00}, {"step": 4, "map": 0x00}, {"step": 5, "map": 0x28}])
+    write(run / "memory" / "notebook.history", [
+        {"step": 1, "op": "quests", "value": [{"key": "door", "text": "Try door#4", "status": "open"}, {"key": "badge", "text": "Get Badge #1", "status": "open"}]},
+        {"step": 3, "op": "check", "key": "badge", "evidence": "check reach Town at step 3"},
+    ])
+
+    result = _lifecycle(run)
+
+    assert result["truth_join"]["place_purity"] == {"places": 2, "impure": 1, "purity": 0.5, "spanning": {"b": ["0x00", "0x28"]}}
+    assert result["truth_join"]["reach_closure_maps"] == [{"key": "badge", "step": 3, "map": "0x00", "check": "check reach Town at step 3"}]
+    assert result["history_metrics"]["quests_per_door"] == {"count": 1, "of": 2, "keys": ["door"]}
+
+
+def test_heard_leads_not_lost_when_still_present_or_parked(tmp_path):
+    from scripts.eval_run import _lifecycle
+
+    run = tmp_path / "heard-fact"
+    write(run / "trace.jsonl", [{"step": 1, "screen": "world", "place": "p", "plan": {"trigger": "x"}}])
+    heard = {"key": "q", "text": "Find the guide", "status": "open", "why": ["f"]}
+    write(run / "memory" / "notebook.history", [
+        {"step": 1, "op": "fact", "value": {"key": "f", "text": "go", "source": "heard"}},
+        {"step": 2, "op": "quests", "value": [heard, {"key": "p", "text": "Ask", "status": "parked", "why": ["f"]}]},
+    ])
+    (run / "memory" / "notebook.json").write_text(json.dumps({
+        "facts": {"f": {"source": "heard"}}, "quests": [heard, {**heard, "key": "p", "status": "parked"}]}), encoding="utf-8")
+
+    assert _lifecycle(run)["history_metrics"]["heard_leads"] == {
+        "opened": 2, "closed": 0, "parked": 1, "still_open": 1, "dropped": 0, "silently_lost": 0}

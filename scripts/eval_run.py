@@ -550,14 +550,505 @@ def _e4_metrics(run, trace, truth_rows, from_step=None):
                         str((r.get("outcome") or {}).get("to") or ""))
     ordered = sorted(trace, key=lambda x: x.get("step", 0))
     repeats = Counter((action(a), action(b), observed(a), observed(b)) for a, b in zip(ordered, ordered[1:]) if action(a)[1] and action(b)[1] and observed(a)[0] and observed(b)[0])
-    plans = [(i, r) for i, r in enumerate(trace) if r.get("wake")]
-    done_plans = {t.get("plan_step") for t in replay(run / "memory" / "tasks.jsonl") if t.get("status") == "done" and isinstance(t.get("plan_step"), int)}
+    plans = [(i, r) for i, r in enumerate(trace)
+             if isinstance(r.get("plan"), dict) and r["plan"]]
+    if not plans: plans = [(i, r) for i, r in enumerate(trace) if r.get("wake")]
+    notebook = {}
+    try: notebook = json.loads((run / "memory" / "notebook.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError): pass
+    quests = notebook.get("quests") if isinstance(notebook, dict) else None
+    if isinstance(quests, list):
+        done_plans = {step for q in quests if isinstance(q, dict) and q.get("status") in {"done", "closed"}
+                      for step in (q.get("plan_step"), q.get("opened"), q.get("closed_step"), q.get("closed"))
+                      if isinstance(step, int)}
+        history = _history(run)
+        for row in history:
+            if row.get("op") != "quests": continue
+            value = row.get("value", [])
+            if isinstance(value, dict): value = [value]
+            if isinstance(value, list):
+                done_plans.update(step for q in value if isinstance(q, dict) and q.get("status") in {"done", "closed"}
+                                  for step in (q.get("plan_step"), q.get("opened"), q.get("closed"))
+                                  if isinstance(step, int))
+    else:
+        done_plans = {t.get("plan_step") for t in replay(run / "memory" / "tasks.jsonl")
+                      if t.get("status") == "done" and isinstance(t.get("plan_step"), int)}
     completed = sum(row.get("step") in done_plans for _, row in plans)
     return {"doors_verified": len(verified - {None}),
             "patterns_promoted": sum(r.get("state") == "promoted" for r in replay(run / "memory" / "patterns.jsonl")),
             "battles": battles, "moves_selected": moves,
             "repeat_sequences": {"length": 2, "count": sum(n > 1 for n in repeats.values())},
             "reflection_usefulness": {"plan_calls": len(plans), "goals_completed": completed}}
+
+
+def _history(run):
+    path = run / "memory" / "notebook.history"
+    try:
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _lifecycle(run):
+    """Replay trigger rules and summarize notebook history without creating a model."""
+    from agent.tasks import Stuck
+
+    run = Path(run)
+    trace = sorted(read(run / "trace.jsonl"), key=lambda row: row.get("step", 0))
+    history = _history(run)
+    notebook = {}
+    try: notebook = json.loads((run / "memory" / "notebook.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError): pass
+    notebook = notebook if isinstance(notebook, dict) else {}
+    facts = notebook.get("facts", {})
+    facts = facts if isinstance(facts, dict) else {}
+
+    def quest_key(q, fallback=None):
+        return str(q.get("key") or q.get("id") or fallback or "") if isinstance(q, dict) else ""
+
+    def is_heard(q):
+        if not isinstance(q, dict): return False
+        if q.get("source") == "heard": return True
+        why = q.get("why", [])
+        refs = re.findall(r"[\w.-]+", " ".join(map(str, why)) if isinstance(why, list) else str(why))
+        return any(isinstance(facts.get(ref), dict) and facts[ref].get("source") == "heard" for ref in refs)
+
+    # A history log row is the notebook's actual note() shape. Its text is an
+    # approximation of a flushed dialogue event; a trace trigger is explicit.
+    def is_dialogue_log(row):
+        text = str(row.get("text", "")).strip()
+        return row.get("op") == "log" and bool(re.match(r"^(?:text\s+at\s+.+|.+\s+at\s+.+):\s*\".*\"\s*$", text, re.I))
+
+    text_steps = {r.get("step") for r in history if is_dialogue_log(r) and isinstance(r.get("step"), int)}
+    closed_steps = {r.get("step") for r in history if r.get("op") == "check" and isinstance(r.get("step"), int)}
+    # v1 set-goal rows store the identifier in row.key; v2 stores full snapshots.
+    for r in history:
+        value = r.get("value")
+        records = value if isinstance(value, list) else [value]
+        if r.get("op") == "set" and r.get("section") == "goals": records = [value]
+        if r.get("op") in {"quests", "set", "migrate_quest"} and any(
+                isinstance(q, dict) and q.get("status") in {"closed", "done", "completed", "dropped"}
+                for q in records):
+            if isinstance(r.get("step"), int): closed_steps.add(r["step"])
+
+    calls, marked_text, seen_world = [], set(), []
+    pending = {}  # kind -> True: the loop's event queue (T5 and T4 wait at most once); consumed whole by one call
+    log_events = sorted(s for s in text_steps if isinstance(s, int))
+    next_log = 0
+    last_call_step = None
+    stuck = Stuck()
+    for row in trace:
+        step, screen = row.get("step"), row.get("screen")
+        plan_row = row.get("plan") if isinstance(row.get("plan"), dict) else {}
+        trigger = str(plan_row.get("trigger") or row.get("trigger") or "")
+        explicit_text = trigger.casefold().startswith("new game text")
+        while next_log < len(log_events) and isinstance(step, int) and log_events[next_log] <= step:
+            log_step = log_events[next_log]
+            next_log += 1
+            if log_step not in marked_text:
+                marked_text.add(log_step)
+                pending["T1"] = True  # text is never progress (QR.1)
+        if explicit_text and step not in marked_text:
+            marked_text.add(step)
+            pending["T1"] = True
+        if step in closed_steps or str(row.get("quest_event", "")).casefold() == "closed":
+            stuck.progress()
+            pending["T3"] = True
+
+        place = row.get("place")
+        if screen == "world" and place and place not in seen_world:
+            seen_world.append(place)
+            if len(seen_world) > 1: pending["T2"] = True  # the first place is where the run starts, not an arrival
+        replay_row = dict(row)
+        if not replay_row.get("verified_edge"):
+            outcome, basis = row.get("outcome") or {}, (row.get("outcome") or {}).get("basis") or {}
+            if "place_changes" in outcome.get("effects", []) and basis.get("place_changes") == "pixel":
+                replay_row["verified_edge"] = True
+        if stuck.update(replay_row) == "no_progress": pending["T4"] = True
+        if step == 1: pending["T5"] = True
+
+        floor_ok = last_call_step is None or not isinstance(step, int) or step - last_call_step >= 3
+        ready = [k for k in ("T3", "T1", "T2", "T5", "T4") if k in pending and (k != "T1" or screen == "world")]
+        if isinstance(step, int) and ready and floor_ok and step != last_call_step:
+            names = {"T3": "T3 quest closed", "T1": "T1 new game text", "T2": "T2 first world place", "T5": "T5 empty first step", "T4": "T4 no progress"}
+            calls.append({"step": step, "trigger": names[ready[0]], "kinds": [k for k in ("T3", "T1", "T2", "T5", "T4") if k in pending]})
+            last_call_step = step
+            pending.clear()
+
+    counts = Counter(str(row.get("step")) for row in trace
+                     if isinstance(row.get("plan"), dict) and row.get("step") is not None)
+    plan_calls = {step: n for step, n in sorted(counts.items(), key=lambda x: int(x[0]) if x[0].isdigit() else -1)}
+
+    opened, closed, parked, dropped_hist = set(), set(), set(), set()
+    for r in history:
+        op = r.get("op")
+        value = r.get("quest") if op == "migrate_quest" else r.get("value")
+        records = value if isinstance(value, list) else [value]
+        if op == "set" and r.get("section") == "goals":
+            records = [value]
+        elif op not in {"quests", "migrate_quest", "set"}: records = []  # fact/belief rows are not quests
+        for q in records:
+            if not is_heard(q): continue
+            key = quest_key(q, r.get("key") if op == "set" else None)
+            if not key: continue
+            opened.add(key)
+            status = str(q.get("status", "active")).casefold()
+            if status in {"closed", "done", "completed"}: closed.add(key)
+            elif status in {"parked", "paused", "suspended"}: parked.add(key)
+            elif status == "dropped": dropped_hist.add(key)
+        if op == "check" and r.get("key"):
+            key = str(r["key"])
+            if key in opened: closed.add(key)
+    final_quests = notebook.get("quests")
+    if isinstance(final_quests, list):
+        final_quest_rows = [(q, None) for q in final_quests]
+    elif isinstance(notebook.get("goals"), dict):
+        final_quest_rows = [(q, key) for key, q in notebook["goals"].items()]
+    else:
+        final_quest_rows = []
+    final_quest_states = {}
+    for q, fallback_key in final_quest_rows:
+        key = quest_key(q, fallback_key)
+        if is_heard(q) or key in opened:
+            if key:
+                opened.add(key)
+                final_quest_states[key] = str(q.get("status", "active")).casefold()
+    still_open = {k for k, status in final_quest_states.items()
+                  if status not in {"closed", "done", "completed", "dropped", "parked", "paused", "suspended"}}
+    final_statuses = {quest_key(q, fallback): str(q.get("status", "active")).casefold()
+                      for q, fallback in final_quest_rows if isinstance(q, dict) and quest_key(q, fallback)}
+    final_open = {k for k, status in final_statuses.items()
+                  if status not in {"closed", "done", "completed", "dropped", "parked", "paused", "suspended"}}
+    final_closed = {k for k, status in final_statuses.items() if status in {"closed", "done", "completed"}}
+    dropped = {k for k, status in final_quest_states.items() if status == "dropped"}
+    closed |= {k for k, status in final_quest_states.items() if status in {"closed", "done", "completed"}}
+    parked |= {k for k, status in final_quest_states.items() if status in {"parked", "paused", "suspended"}}
+    dropped |= dropped_hist
+    still_open -= closed | parked | dropped
+    dropped -= closed
+    lost = opened - closed - parked - still_open - dropped  # a heard quest dropped with a reference is dropped, not lost
+    parked -= closed
+
+    tactical = re.compile(r"#\d|\(\s*-?\d+\s*,\s*-?\d+\s*\)|^(?:press|move|walk|go)\s+(?:up|down|left|right)\b", re.I)
+    labels = notebook.get("labels", {})
+    button_names = list(labels) if isinstance(labels, dict) else list(labels) if isinstance(labels, list) else []
+    button_re = re.compile(r"\b(?:" + "|".join(re.escape(str(b)) for b in button_names if str(b)) + r")\b", re.I) if button_names else None
+    quests = final_quests if isinstance(final_quests, list) else [dict(v, key=k) for k, v in notebook.get("goals", {}).items()
+                                                                    if isinstance(v, dict)] if isinstance(notebook.get("goals"), dict) else []
+    matches = sorted({quest_key(q) for q in quests if isinstance(q, dict) and quest_key(q) and
+                      (tactical.search(str(q.get("text", ""))) or button_re and button_re.search(str(q.get("text", ""))))})
+
+    from agent.notebook import _TACTICAL
+    created = {}
+    for r in history:
+        value = r.get("quest") if r.get("op") == "migrate_quest" else r.get("value")
+        for q in value if isinstance(value, list) else [value]:
+            if isinstance(q, dict) and r.get("op") in {"quests", "migrate_quest"} and quest_key(q): created[quest_key(q)] = str(q.get("text", ""))
+    created.update({quest_key(q): str(q.get("text", "")) for q in quests if isinstance(q, dict) and quest_key(q)})
+    door = sorted(k for k, text in created.items() if _TACTICAL.search(text) or button_re and button_re.search(text))
+    per_door = {"count": len(door), "of": len(created), "keys": door}
+
+    # A quest is a false closure only when a history snapshot marks it closed
+    # and the final notebook still leaves that same quest open.
+    closed_in_history = set()
+    note_closed = set()
+    notes = notebook.get("notes", [])
+    note_rows = [(str(n.get("text", "")), n.get("step")) for n in notes if isinstance(n, dict)]
+    note_rows += [(str((r.get("value") or {}).get("text", "")), r.get("step"))
+                  for r in history if r.get("op") == "planner_note" and isinstance(r.get("value"), dict)]
+    for r in history:
+        value = r.get("quest") if r.get("op") == "migrate_quest" else r.get("value")
+        for q in value if isinstance(value, list) else [value]:
+            if isinstance(q, dict) and str(q.get("status", "")).casefold() in {"closed", "done", "completed"}:
+                key = quest_key(q, r.get("key") if r.get("op") == "set" else None)
+                if key: closed_in_history.add(key)
+    for note, _ in note_rows:
+        if re.search(r"\b(?:clos(?:e|ed)|done|complet(?:e|ed)|finish(?:ed)?|fulfill(?:ed)?|drop(?:ped)?|obsolete)\b", note, re.I):
+            note_closed.update(key for key in final_statuses if re.search(rf"\b{re.escape(key)}\b", note, re.I))
+    said_closed = closed_in_history | note_closed
+    said_closed_open = sorted(said_closed & final_open)
+    actually_closed = sorted(final_closed)
+
+    # S14 requires explicit add operations and an explicit target (or check arg).
+    def target(q):
+        if not isinstance(q, dict): return None
+        check = q.get("check") if isinstance(q.get("check"), dict) else {}
+        value = q.get("target") or check.get("arg")
+        return str(value).strip().casefold() if value else None
+
+    targets_by_key, closed_targets, readds = {}, set(), []
+    add_rows = [r for r in history if r.get("op") == "add"]
+    for r in sorted(history, key=lambda row: row.get("step", 0)):
+        value = r.get("quest") if r.get("op") == "migrate_quest" else r.get("value")
+        quests = value if isinstance(value, list) else [value]
+        for q in quests:
+            if not isinstance(q, dict): continue
+            key, qtarget = quest_key(q), target(q)
+            if key and qtarget: targets_by_key[key] = qtarget
+            status = str(q.get("status", "")).casefold()
+            if status in {"closed", "done", "completed"} and qtarget:
+                closed_targets.add(qtarget)
+        if r.get("op") == "check" and r.get("key") in targets_by_key:
+            closed_targets.add(targets_by_key[r["key"]])
+        if r.get("op") == "add":
+            q = r.get("quest") if isinstance(r.get("quest"), dict) else value
+            qtarget = target(q)
+            if qtarget and qtarget in closed_targets:
+                readds.append({"step": r.get("step"), "target": qtarget})
+    final_target_rows = [q for q, _ in final_quest_rows]
+    target_rows = sum(target(q) is not None for q in final_target_rows)
+    history_targets = 0
+    for r in history:
+        value = r.get("quest") if r.get("op") == "migrate_quest" else r.get("value")
+        for q in value if isinstance(value, list) else [value]:
+            history_targets += isinstance(q, dict) and target(q) is not None
+
+    belief_revisions = []
+    seen_revisions = set()
+    for r in history:
+        if r.get("op") not in {"belief", "migrate_fact"}: continue
+        value = r.get("fact") if r.get("op") == "migrate_fact" else r.get("value")
+        value = value if isinstance(value, dict) else {}
+        key = r.get("key") or value.get("key")
+        for rev in value.get("history", []) if isinstance(value.get("history"), list) else []:
+            if not isinstance(rev, dict): continue
+            item = (str(key or ""), rev.get("step"), rev.get("from_text"), rev.get("reason"))
+            if key and item not in seen_revisions:
+                seen_revisions.add(item)
+                belief_revisions.append({"key": str(key), "step": rev.get("step"),
+                                         "from_text": rev.get("from_text"), "reason": rev.get("reason", "")})
+    # v1 recordings may have no revision history; retain value transitions as a fallback.
+    if not belief_revisions:
+        latest = {}
+        for r in history:
+            if r.get("op") not in {"belief", "migrate_fact"}: continue
+            value = r.get("fact") if r.get("op") == "migrate_fact" else r.get("value")
+            value = value if isinstance(value, dict) else {}
+            key = r.get("key") or value.get("key")
+            if key and key in latest and latest[key] != value:
+                belief_revisions.append({"key": str(key), "step": r.get("step"), "reason": value.get("reason", "")})
+            if key: latest[key] = value
+
+    state_ops = {"quests", "belief", "fact", "check", "chapter"}
+    changed_steps = {str(r.get("step")) for r in history if r.get("op") in state_ops}
+    stall_no_change = 0
+    for row in trace:
+        p = row.get("plan")
+        if not isinstance(p, dict) or not (re.search(r"no.progress|\bT4\b", str(p.get("trigger", "")), re.I) or any(isinstance(e, dict) and e.get("kind") == "T4" for e in p.get("events") or [])): continue
+        if "quests_changed" in p or "beliefs_changed" in p:
+            unchanged = not p.get("quests_changed") and not p.get("beliefs_changed")
+        else:
+            unchanged = str(row.get("step")) not in changed_steps
+        stall_no_change += bool(unchanged)
+    truth = {t.get("step"): t for t in read(run / "truth.jsonl")}
+    purity, closures = None, None
+    if truth:  # trace step S is the action; its after-state is truth step S+1
+        maps = defaultdict(set)
+        for row in trace:
+            place = row.get("next_place") or row.get("place")
+            actual = truth.get((row.get("step") or 0) + 1) or {}
+            if row.get("screen") == "world" and place and actual.get("map") is not None: maps[place].add(map_id(actual["map"]))
+        mixed = {place: sorted(ids) for place, ids in sorted(maps.items()) if len(ids) > 1}
+        purity = {"places": len(maps), "impure": len(mixed), "purity": rate(len(maps) - len(mixed), len(maps)), "spanning": mixed}
+        closures = [{"key": r.get("key"), "step": r.get("step"), "map": map_id(t["map"]), "check": str(r.get("evidence", ""))}
+                    for r in history if r.get("op") == "check" and str(r.get("evidence", "")).startswith("check reach")
+                    and isinstance(r.get("step"), int) and (t := truth.get(r["step"] + 1)) and t.get("map") is not None]
+    text_source = "trace plan trigger metadata + notebook.history note() dialogue-log approximation"
+    return {"trigger_replay": {"calls": calls, "count": len(calls), "text_event_steps": sorted(s for s in marked_text if isinstance(s, int)),
+                               "text_event_source": text_source},
+            "truth_join": {"place_purity": purity, "reach_closure_maps": closures},
+            "history_metrics": {"plan_calls_per_step": plan_calls,
+                                "heard_leads": {"opened": len(opened), "closed": len(closed),
+                                                "parked": len(parked), "still_open": len(still_open),
+                                                "dropped": len(dropped), "silently_lost": len(lost)},
+                                "quests_per_door": per_door,
+                                "said_closed_but_open": {"count": len(said_closed_open),
+                                                         "keys": said_closed_open,
+                                                         "actually_closed": len(actually_closed)},
+                                "finished_target_readds": {"count": len(readds), "rows": readds,
+                                                           "available": bool(add_rows and (target_rows or history_targets))},
+                                "rule4_quest_matches": matches, "belief_revisions": belief_revisions,
+                                "stall_calls_changed_nothing": stall_no_change}}
+
+
+def _scorecard(run, trace, truth_rows, entity_rows, calls, lifecycle):
+    """Offline RCR scorecard. Null values mean the recorded run lacks evidence."""
+    from agent.memory import normalize_kind
+    from agent.world import ACTOR_KINDS
+
+    truth = {r.get("step"): r for r in truth_rows}
+    actor_evidence = {str(r["id"]) for r in entity_rows if r.get("id") and
+                      normalize_kind(r.get("kind")) in ACTOR_KINDS}
+    actor_ids, ambiguous_ids = defaultdict(set), defaultdict(set)
+    actor_observations, sprite_rows, joined_frames, proximity_frames = Counter(), 0, 0, 0
+    actor_ids_seen = set()
+    for row in trace:
+        actual = truth.get(row.get("step"), {})
+        sprites = actual.get("sprites")
+        if row.get("screen") != "world" or not isinstance(sprites, list) or not sprites:
+            continue
+        if any(isinstance(sprite, dict) and isinstance(sprite.get("slot"), int) and sprite["slot"] != 0
+               for sprite in sprites):
+            sprite_rows += 1
+        matched = proximity_matched = False
+        size = _frame_size(run, row)
+        if not size or size[0] <= 0 or size[1] <= 0:
+            continue
+        for entity in row.get("entities") or []:
+            if not isinstance(entity, dict) or not entity.get("id"):
+                continue
+            entity_id = str(entity["id"])
+            is_actor = normalize_kind(entity.get("kind")) in ACTOR_KINDS or entity_id in actor_evidence
+            if is_actor: actor_ids_seen.add(entity_id)
+            at = entity.get("at")
+            if not (isinstance(at, (list, tuple)) and len(at) == 2):
+                continue
+            try: point = (float(at[0]) * size[0], float(at[1]) * size[1])
+            except (TypeError, ValueError): continue
+            candidates = []
+            for sprite in sprites:
+                if not isinstance(sprite, dict): continue
+                try:
+                    slot = int(sprite["slot"])
+                    xy = (float(sprite["x"]) + 8, float(sprite["y"]) + 8)
+                except (KeyError, TypeError, ValueError): continue
+                distance = max(abs(point[0] - xy[0]), abs(point[1] - xy[1]))
+                if distance <= 12: candidates.append((distance, slot))
+            if candidates:
+                _, slot = min(candidates)
+                if slot == 0 or actual.get("map") is None: continue
+                sprite_key = (map_id(actual["map"]), slot)
+                proximity_matched = True
+                if is_actor:
+                    actor_ids[sprite_key].add(entity_id)
+                    actor_observations[sprite_key] += 1
+                    matched = True
+                else:
+                    ambiguous_ids[sprite_key].add(entity_id)
+        joined_frames += matched
+        proximity_frames += proximity_matched
+    s1_available = bool(actor_ids)
+    matched_actor_ids = set().union(*actor_ids.values()) if actor_ids else set()
+    s1 = {"available": s1_available,
+          "ids_per_sprite": {f"{mid}:slot-{slot}": {"ids": sorted(ids), "count": len(ids),
+                                                      "matched_observations": actor_observations[(mid, slot)]}
+                             for (mid, slot), ids in sorted(actor_ids.items())} if s1_available else None,
+          "ambiguous_proximity_ids_per_sprite": {
+              f"{mid}:slot-{slot}": sorted(ids)
+              for (mid, slot), ids in sorted(ambiguous_ids.items())} or None,
+          "unmatched_actor_ids": sorted(actor_ids_seen - matched_actor_ids),
+          "max_ids": max((len(ids) for ids in actor_ids.values()), default=None),
+          "truth_sprite_rows": sprite_rows,
+          "actor_matched_trace_rows": joined_frames,
+          "proximity_matched_trace_rows": proximity_frames,
+          "coverage": rate(proximity_frames, sprite_rows),
+          "definition": "Same-step truth sprites joined to trace entities within 12 px Chebyshev distance. Only ACTOR_KINDS or IDs historically observed as actors count as confirmed; nearby other entities remain ambiguous. Truth slot 0 is excluded after nearest-sprite matching."}
+
+    target_truth = sorted((r for r in truth_rows if map_id(r.get("map")) == "0x00" and
+                           isinstance(r.get("map_h"), int) and r["map_h"] > 0 and
+                           isinstance(r.get("map_w"), int) and r["map_w"] > 0),
+                          key=lambda r: r.get("step", 0))[:30]
+    first_target_step = target_truth[0].get("step") if target_truth else None
+    last_target_step = target_truth[-1].get("step") if target_truth else None
+    arrival_step = first_target_step - 1 if isinstance(first_target_step, int) else None
+    incoming = next((r for r in trace if r.get("step") == arrival_step), None)
+    target_place = ((incoming.get("next_place") or incoming.get("place")) if incoming else None)
+    if not target_place and isinstance(first_target_step, int):
+        first_row = next((r for r in trace if r.get("step") == first_target_step), None)
+        target_place = (first_row.get("place") or first_row.get("next_place")) if first_row else None
+    entities = replay_rows(entity_rows)
+    minted = [r for r in entities if target_place and r.get("place") == target_place and
+              isinstance(r.get("first"), int) and arrival_step <= r["first"] <= last_target_step]
+    s2_available = bool(len(target_truth) == 30 and target_place and (run / "memory" / "entities.jsonl").exists())
+    s2 = {"available": s2_available, "world_steps": len(target_truth) if s2_available else None,
+          "records": len(minted) if s2_available else None,
+          "target_place": target_place if s2_available else None,
+          "birth_window": [arrival_step, last_target_step] if s2_available else None,
+          "incoming_observation_included": bool(s2_available and incoming and incoming.get("next_place") == target_place),
+          "definition": "Distinct entity IDs first seen in the place mapped to map 0, from the incoming action through the 30th valid map-0 truth row. Uses truth after-state S+1; map-0 rows without dimensions are excluded, and pending trace rows count."}
+
+    duplicate_count, deduped = _entity_duplicates(entity_rows)
+    same_tile = Counter()
+    for row in deduped:
+        tile = row.get("tile")
+        if not (isinstance(tile, (list, tuple)) and len(tile) == 2): continue
+        name = re.sub(r"(?:#\d+)+$", "", str(row.get("name", "")).casefold()).strip()
+        if name and str(row.get("kind", "")).casefold() != "player":
+            same_tile[(row.get("place"), name, tuple(tile))] += 1
+    duplicate_groups = {key: count for key, count in same_tile.items() if count > 1}
+    s3_available = any(isinstance(r.get("tile"), (list, tuple)) and len(r["tile"]) == 2 for r in deduped)
+    s3 = {"available": s3_available,
+          "duplicate_records": sum(n - 1 for n in duplicate_groups.values()) if s3_available else None,
+          "duplicate_groups": len(duplicate_groups) if s3_available else None,
+          "tiles": len({(key[0], key[2]) for key in duplicate_groups}) if s3_available else None,
+          "entity_duplicate_proxy": duplicate_count if s3_available else None,
+          "manual_reference": "MASTER §5 records 2 duplicate tiles ×2; this name/tile history proxy may differ from that inspected count.",
+          "definition": "Final entity history proxy grouped by place, normalized name, and exact stored tile; repeated rows beyond the first are duplicates. This may differ from manually identified duplicate tiles."}
+
+    history_metrics = lifecycle["history_metrics"]
+    s5 = history_metrics["said_closed_but_open"]
+    s5 = {"available": (run / "memory" / "notebook.history").exists() and
+                       (run / "memory" / "notebook.json").exists(),
+          **s5, "definition": "Explicit planner notes or history snapshots name a quest as closed/dropped, compared with all final notebook quest statuses. Note matches are a lower bound requiring the exact quest key."}
+
+    truth_by_step = {r.get("step"): r for r in truth_rows}
+    action_failures = [r for r in trace if r.get("execution") in {"failed", "blocked"} or
+                       isinstance(r.get("skill"), dict) and r["skill"].get("status") in {"failed", "blocked"}]
+    no_movement = []
+    unknown_unsettled = 0
+    for row in action_failures:
+        before, after = truth_by_step.get(row.get("step")), truth_by_step.get((row.get("step") or 0) + 1)
+        if before is None or after is None or any(before.get(k) is None or after.get(k) is None for k in ("map", "x", "y")):
+            continue
+        if (before["map"], before["x"], before["y"]) == (after["map"], after["x"], after["y"]):
+            no_movement.append(row)
+    for row in trace:
+        failed = row.get("execution") in {"failed", "blocked"} or isinstance(row.get("skill"), dict) and row["skill"].get("status") in {"failed", "blocked"}
+        if not failed and (row.get("observation_status") == "timed_out" or isinstance(row.get("skill"), dict) and row["skill"].get("settled") is False):
+            before, after = truth_by_step.get(row.get("step")), truth_by_step.get((row.get("step") or 0) + 1)
+            if before is not None and after is not None and all(before.get(k) is not None and after.get(k) is not None for k in ("map", "x", "y")) and (before["map"], before["x"], before["y"]) == (after["map"], after["x"], after["y"]):
+                unknown_unsettled += 1
+    truth_joined = [r for r in action_failures
+                    if all(truth_by_step.get(step) is not None and
+                           all(truth_by_step[step].get(k) is not None for k in ("map", "x", "y"))
+                           for step in (r.get("step"), (r.get("step") or 0) + 1))]
+    s6_available = bool(truth_rows and any("execution" in r or isinstance(r.get("skill"), dict) for r in trace) and
+                        (not action_failures or truth_joined))
+    s6 = {"available": s6_available,
+          "action_failures": len(action_failures) if truth_rows else None,
+          "truth_joined_failures": len(truth_joined) if s6_available else None,
+          "real_failures_no_movement": len(no_movement) if s6_available else None,
+          "not_scored_failed": sum(r.get("verdict") not in {"failed", "miss"} for r in no_movement) if s6_available else None,
+          "unsettled_no_movement_unknown": unknown_unsettled,
+          "steps": [r.get("step") for r in no_movement],
+          "definition": "Action/skill failed or blocked, and truth map/x/y are unchanged from step S to S+1; verdict failed or legacy miss counts as scored failed. Unsettled no-movement rows are reported separately."}
+
+    act_calls = [c for c in calls if c.get("role") == "act"]
+    plan_calls = [c for c in calls if c.get("role") in {"plan", "planner"}]
+    act_users = [len(str(c["user"])) for c in act_calls if isinstance(c.get("user"), str)]
+    plan_users = [len(str(c["user"])) for c in plan_calls if isinstance(c.get("user"), str)]
+    act_combined = [len(str(c.get("system", ""))) + len(str(c.get("user", ""))) for c in act_calls
+                    if "system" in c or "user" in c]
+    plan_combined = [len(str(c.get("system", ""))) + len(str(c.get("user", ""))) for c in plan_calls
+                     if "system" in c or "user" in c]
+    s8 = {"act_user_max_chars": max(act_users, default=None),
+          "planner_user_max_chars": max(plan_users, default=None),
+          "act_system_plus_user_max_chars": max(act_combined, default=None),
+          "planner_system_plus_user_max_chars": max(plan_combined, default=None),
+          "available": bool(act_users or plan_users),
+          "definition": "Primary values count recorded user prompt text; combined system plus user maxima are also reported."}
+
+    unsettled = [r for r in trace if r.get("observation_status") in {"pending", "timed_out", "unsettled"} or
+                 isinstance(r.get("skill"), dict) and r["skill"].get("settled") is False]
+    s11 = {"available": bool(trace), "rows": len(unsettled) if trace else None,
+           "pending": sum(r.get("observation_status") == "pending" for r in unsettled) if trace else None,
+           "timed_out": sum(r.get("observation_status") == "timed_out" for r in unsettled) if trace else None,
+           "definition": "Trace rows pending, timed out, explicitly unsettled, or whose skill settlement flag is false."}
+    s14 = history_metrics["finished_target_readds"]
+    return {"S1_ids_per_real_npc": s1, "S2_pallet_records_first_30": s2,
+            "S3_same_tile_duplicates": s3, "S5_false_closures": s5,
+            "S6_failures_not_scored_failed": s6, "S8_prompt_max_chars": s8,
+            "S11_unsettled_rows": s11, "S14_finished_target_readds": s14}
 
 
 def _repredict(run, trace, hide_memory=False):
@@ -768,6 +1259,9 @@ def evaluate(run, *, repredict=False, hide_memory=False, from_step=None):
             "probe_unmeasured_world_steps": sum(r.get("screen") == "world" and
                 (r.get("probe") or {}).get("presses", 0) > 0 for r in trace),
             "no_effect_streak_max": _no_effect_streak(trace) if (run / "trace.jsonl").exists() and trace else None}
+    lifecycle = _lifecycle(run)
+    result["rcr_scorecard"] = _scorecard(run, full_trace, truth_rows, entity_rows,
+                                        read(run / "calls.jsonl"), lifecycle)
     if repredict:
         result.update(_repredict(run, trace, hide_memory))
     world_maps = {map_id(actual["map"]) for row in trace if row.get("screen") == "world" and
@@ -780,6 +1274,9 @@ def evaluate(run, *, repredict=False, hide_memory=False, from_step=None):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--lifecycle":
+        print(json.dumps(_lifecycle(args[1]), indent=2, ensure_ascii=False))
+        raise SystemExit(0)
     flags, paths, from_step = set(), [], None
     i = 0
     while i < len(args):

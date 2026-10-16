@@ -163,7 +163,7 @@ def test_duplicate_exit_records_pick_the_observed_door_and_the_failure_note_foll
     root = tmp_path / "memory"
     loop = loop_for(env, tmp_path, [no_action()])
     loop.step()  # the room is seen once with nothing to do
-    loop.mem.upsert("places", {"id": "hall", "name": "Hall", "screen": "world", "state": "place", "first": 1, "last": 1, "edges": []})
+    loop.mem.upsert("places", {"id": "hall", "name": "Hall", "screen": "world", "state": "place", "first": 1, "last": 1})
     loop.mem.upsert("tiles", {"id": f"{loop.place}@2,0", "place": loop.place, "x": 2, "y": 0, "floor": True, "blocked": [], "pushed": [], "step": 1,
                               "exit": {"dir": "RIGHT", "to": "hall", "arrive": [0, 0], "src": "observed"}})  # the observed door
     loop.mem.upsert("tiles", {"id": f"{loop.place}@2,1", "place": loop.place, "x": 2, "y": 1, "floor": True, "blocked": [], "pushed": [], "step": 1,
@@ -191,11 +191,11 @@ def test_duplicate_exit_records_pick_the_observed_door_and_the_failure_note_foll
 
 
 # ---------------------------------------------------------------- case 4
-def dialogue_scene(): return {"screen": "dialogue", "text": ["Watch the television?"], "affordances": [], "entities": [
+def dialogue_scene(): return {"screen": "dialogue", "text": ["Watch the television?"], "entities": [
     {"name": "television", "kind": "object", "at": [.2, .3]}, {"name": "player", "kind": "player", "at": [.5, .5]}, {"name": "dialogue box", "kind": "dialogue_box", "at": [.5, .85]}]}
-def menu_scene(): return {"screen": "menu", "text": ["FIGHT BAG"], "affordances": [], "entities": [
+def menu_scene(): return {"screen": "menu", "text": ["FIGHT BAG"], "entities": [
     {"name": "FIGHT", "kind": "menu_item", "at": [.3, .4], "selectable": True}, {"name": "BAG", "kind": "menu_item", "at": [.3, .6], "selectable": True}]}
-def world_scene(): return {"screen": "world", "text": [], "affordances": [], "entities": [{"name": "player", "kind": "player", "at": [.5, .5]}]}
+def world_scene(): return {"screen": "world", "text": [], "entities": [{"name": "player", "kind": "player", "at": [.5, .5]}]}
 
 
 def test_dialogue_over_room_objects_offers_no_select_and_advance_progresses_the_text(tmp_path, monkeypatch):
@@ -235,7 +235,7 @@ def test_typing_field_on_a_name_screen_is_offered_and_typing_runs_to_the_name(tm
             for x in range(0, 160, 2): draw.line((x, 0, x, 143), fill="#666")
             draw.rectangle((8 * self.cursor[1], 8 * self.cursor[0], 8 * self.cursor[1] + 7, 8 * self.cursor[0] + 7), fill="#222")
             return image
-    keyboard = {"screen": "menu", "text": ["NAME?"], "affordances": [], "entities": [{"name": "keyboard", "kind": "keyboard", "at": [.5, .5]}]}
+    keyboard = {"screen": "menu", "text": ["NAME?"], "entities": [{"name": "keyboard", "kind": "keyboard", "at": [.5, .5]}]}
     env = Textured(menu=True); shown = []
     model = NameModel([reply(keyboard), Reply("", {"presets": ["Blue"]}, 0, None, None), Reply("", {"items": ["RED", "BLUE"], "cursor": 0, "layout": "vertical"}, 0, None, None),
                        reply(keyboard)], env)  # the last: the screen after the typing
@@ -279,13 +279,9 @@ def test_pending_crossing_resumed_from_a_checkpoint_matches_the_uninterrupted_ru
     assert resumed.fails == {} and straight.fails == {}  # no premature failure
     assert rows[-1]["execution"] == "done" and rows[-1]["verdict"] != "unobservable"
     counted = sorted((c["id"], c["n"]) for c in resumed.mem.rows("crossings"))
-    assert counted == sorted((c["id"], c["n"]) for c in straight.mem.rows("crossings")) and [n for _, n in counted] == [1, 1]  # one crossing, counted once per side
+    assert counted == sorted((c["id"], c["n"]) for c in straight.mem.rows("crossings")) and [n for _, n in counted] == [1]  # one departure crossing
     assert resumed.world.pos == straight.world.pos and resumed.place == straight.place and env.player == straight_env.player
-    assert _edges(resumed.mem) == _edges(straight.mem) and resumed.pending is None
-
-
-def _edges(mem):
-    return sorted((p["id"], e.get("verb"), e.get("via"), e.get("to"), bool(e.get("ok"))) for p in mem.rows("places") for e in p.get("edges", []))
+    assert resumed.pending is None
 
 
 # ---------------------------------------------------------------- case 6
@@ -294,26 +290,38 @@ PLAN = {"goals": [{"op": "set", "key": "g1", "value": {"text": "leave the room",
         "focus": "g1", "lesson": None, "why": "start"}
 
 
-def test_door_crossing_keeps_place_identity_heard_facts_and_the_goal_path_through_a_checkpoint(tmp_path, monkeypatch):
+def test_door_crossing_keeps_place_identity_heard_facts_and_the_top_quest_through_a_checkpoint(tmp_path, monkeypatch):
     env = Track()  # the door at (10,8) opens into scene 1
     grid_perception(monkeypatch, env)
     root = tmp_path / "memory"
-    loop = loop_for(env, tmp_path, [reply(PLAN)])
+    plan = {"quests": [{"key": "g1", "text": "Find the person next door", "why": ["find_person"], "status": "open",
+                        "done_when": "speak to them"}],
+            "facts": [{"key": "find_person", "text": "A person next door is looking for you.", "from": "MOM", "source": "heard"}],
+            "beliefs": [], "note": "Find the person who is looking for me.", "why": "heard a lead"}
+    class LocalPlanModel(StubModel):
+        def ask(self, *args, **kwargs):
+            if kwargs.get("role") == "plan":
+                self.calls += 1
+                return reply(plan)
+            return super().ask(*args, **kwargs)
+    loop = loop_for(env, tmp_path, [])
+    loop.model = LocalPlanModel([])
     monkeypatch.setattr(loop_module, "act", pick(lambda o: o["label"].startswith("possible exit door")))
 
     first = loop.step()
     monkeypatch.setattr(loop_module, "act", pick(lambda o: False))  # no further action: the next observation is only read
     second = loop.step()
 
-    assert env.scene == 1 and first["place"] != second["place"] and [c["n"] for c in loop.mem.rows("crossings")] == [1, 1]  # one crossing, counted once per side
-    assert loop.notebook.focus == "g1" and loop.notebook.data["goals"]["g1"]["status"] == "active"
+    assert env.scene == 1 and first["place"] != second["place"] and [c["n"] for c in loop.mem.rows("crossings")] == [1]  # one departure crossing
+    assert loop.notebook.focus == "g1" and loop.notebook.data["quests"][0]["key"] == "g1" and loop.notebook.data["quests"][0]["status"] == "open"
     saved = json.loads((root / "notebook.json").read_text(encoding="utf8"))
-    assert saved["hints"]["find_person"]["source"] == "heard"
+    assert saved["facts"]["find_person"]["source"] == "heard"
 
     state = json.loads(json.dumps(loop.state()))
     resumed = Loop(env, StubModel([]), Memory(root), "grid"); resumed.restore(state)
     again = resumed.step()
 
     assert again["place"] == second["place"] and resumed.place == loop.place  # the same room keeps its identity after the restore
-    assert resumed.notebook.focus == "g1" and resumed.notebook.data["goals"]["g1"]["status"] == "active"
-    assert resumed.notebook.data["hints"]["find_person"]["text"].startswith("A person next door")
+    assert resumed.notebook.focus == "g1" and resumed.notebook.data["quests"][0]["key"] == "g1" and resumed.notebook.data["quests"][0]["status"] == "open"
+    assert resumed.notebook.data["facts"]["find_person"]["source"] == "heard"
+    assert resumed.notebook.data["facts"]["find_person"]["text"].startswith("A person next door")
