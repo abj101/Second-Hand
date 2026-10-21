@@ -89,6 +89,28 @@ def test_approach_through_door_reports_cut_and_blank():
     assert result.blank_seen and env.scene == 1
 
 
+def test_interact_route_walks_beside_target_faces_and_presses_a(tmp_path):
+    import json
+    env = RecordingEnv()
+    route = {"dirs": ["RIGHT", "DOWN", "LEFT"]}
+    result = interact(ctx(env), point(env, (8, 7)), [.5, .5],
+                      route=route)
+    row = {"step": 1, "verb": "interact", "route_len": len(route["dirs"]), "keys": env.keys}
+    with (tmp_path / "presses.jsonl").open("a", encoding="utf8") as f:
+        f.write(json.dumps(row) + "\n")
+    assert result.inputs == 4
+    assert env.keys == route["dirs"] + ["A"]
+    assert len(env.keys) <= 2 * row["route_len"] + 2
+
+
+def test_interact_without_route_is_refused_without_inputs():
+    env = RecordingEnv()
+    result = interact(ctx(env), point(env, (10, 8)), [.5, .5], route=None)
+    assert result.status == "blocked" and result.reason == "no route beside target"
+    assert result.inputs == 0 and result.failure == {"stage": "route", "reason": "no route beside target"}
+    assert env.keys == []
+
+
 def test_approach_pushes_once_from_door_mat():
     env = GridEnv(); env.player = (8, 8); env.door = (10, 8); env.npc = (-5, -5)
     result = approach(ctx(env), point(env, (9, 8)), [.5, .5])
@@ -176,26 +198,28 @@ def test_exit_not_crossed_reports_crossing_failure():
     assert result.failure == {"stage": "crossing", "reason": "exit not crossed"}
 
 
-def test_exit_route_pushes_before_side_steps():
+def test_exit_route_pushes_once():
     env = RecordingEnv(); env.player = (9, 8); env.door = (10, 8); env.npc = (-5, -5)
     result = run_affordance(ctx(env), {"verb": "approach", "at": point(env, (10, 8))},
                             {"entities": [{"kind": "player", "at": [.5, .5]}]}, exit=True,
                             route={"dirs": [], "push": "RIGHT"})
-    assert result.status == "done" and env.keys[0] == "RIGHT" and result.moves[0]["dir"] == "RIGHT"
+    assert result.status == "done" and env.keys == ["RIGHT"]
+    assert result.inputs == 1 and result.moves[0]["dir"] == "RIGHT"
 
 
-def test_blocked_exit_push_continues_into_side_steps():
-    env = RecordingEnv(); env.walls.add((9, 8)); env.door = (-5, -5); env.npc = (-6, -6)
+def test_blocked_exit_route_push_is_one_recorded_press():
+    env = RecordingEnv(); env.player = (9, 8); env.walls.add((10, 8)); env.door = (-5, -5); env.npc = (-6, -6)
     result = run_affordance(ctx(env), {"verb": "approach", "at": point(env, (10, 8))},
                             {"entities": [{"kind": "player", "at": [.5, .5]}]}, exit=True,
-                            route={"dirs": [], "push": "RIGHT"})
+                            route={"dirs": ["UP", "DOWN"], "push": "RIGHT"})
     assert result.status == "blocked" and result.reason == "exit not crossed"
-    assert env.keys[:2] == ["RIGHT", "UP"]
+    assert result.inputs == 3 and env.keys == ["UP", "DOWN", "RIGHT"]
+    assert result.moves[-1] == {"dir": "RIGHT", "shift": (0, 0), "self_at": None}
 
 
 def test_interact_and_directional_press_preserve_move_records():
     env = GridEnv()
-    result = interact(ctx(env), point(env, env.npc), [.5, .5])
+    result = interact(ctx(env, tile_px=None), point(env, env.npc), [.5, .5])
     assert result.moves and all(move["dir"] in {"UP", "DOWN", "LEFT", "RIGHT"} and set(move) == {"dir", "shift", "self_at"} for move in result.moves)
     env = GridEnv(); env.player = (9, 8)
     result = run_affordance(ctx(env), {"verb": "press", "target": "RIGHT"}, {"entities": []})
@@ -239,8 +263,97 @@ def test_approach_at_player_is_blocked_without_pressing():
 
 def test_interact_opens_text_box():
     env = GridEnv()
-    result = interact(ctx(env), point(env, env.npc), [.5, .5])
+    result = interact(ctx(env, tile_px=None), point(env, env.npc), [.5, .5])
     assert result.status == "done" and env.text_box
+
+
+def test_interact_ignores_actor_motion_between_a_press_frames(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from PIL import Image
+
+    before = Image.new("RGB", (16, 16)); before.paste((255, 0, 0), (4, 4, 8, 8))
+    after = before.copy(); after.paste((0, 0, 0), (4, 4, 8, 8)); after.paste((255, 0, 0), (8, 8, 12, 12))
+    frames = iter((before, before, after))
+    monkeypatch.setattr(skills, "wait_settled", lambda _env, **_kw: SimpleNamespace(frame=next(frames), settled=True, blank_seen=False))
+    boxes = iter((((4, 4, 8, 8),), ((8, 8, 12, 12),)))
+    c = ctx(RecordingEnv(), tile_px=None); c.actor_boxes = lambda: next(boxes)
+    monkeypatch.setattr(skills, "_step", lambda _ctx, _direction, old: (SimpleNamespace(frame=old, blank_seen=False), (0, 0), False, None))
+
+    result = interact(c, [.6, .5], [.5, .5], route={"dirs": ["RIGHT"]})
+
+    assert result.status == "failed" and result.reason == "nothing changed"
+
+
+def test_interact_keeps_dialogue_text_change_after_actor_mask(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from PIL import Image
+
+    before = Image.new("RGB", (16, 16)); after = before.copy()
+    after.paste((255, 255, 255), (1, 10, 15, 15))
+    frames = iter((before, before, after))
+    monkeypatch.setattr(skills, "wait_settled", lambda _env, **_kw: SimpleNamespace(frame=next(frames), settled=True, blank_seen=False))
+    boxes = iter((((4, 4, 8, 8),), ((8, 8, 12, 12),)))
+    c = ctx(RecordingEnv(), tile_px=None); c.actor_boxes = lambda: next(boxes)
+    monkeypatch.setattr(skills, "_step", lambda _ctx, _direction, old: (SimpleNamespace(frame=old, blank_seen=False), (0, 0), False, None))
+
+    result = interact(c, [.6, .5], [.5, .5], route={"dirs": ["RIGHT"]})
+
+    assert result.status == "done" and result.reason == ""
+
+
+def test_interact_does_not_count_face_step_as_a_press_effect(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from PIL import Image
+
+    initial = Image.new("RGB", (16, 16)); faced = initial.copy()
+    faced.paste((255, 255, 0), (7, 7, 9, 9))
+    frames = iter((initial, initial, faced))
+    monkeypatch.setattr(skills, "wait_settled", lambda _env, **_kw: SimpleNamespace(frame=next(frames), settled=True, blank_seen=False))
+    c = ctx(RecordingEnv(), tile_px=None)
+    monkeypatch.setattr(skills, "_step", lambda _ctx, _direction, _old: (SimpleNamespace(frame=faced, blank_seen=False), (0, 0), False, None))
+
+    result = interact(c, [.6, .5], [.5, .5], route={"dirs": ["RIGHT"]})
+
+    assert result.status == "failed" and result.reason == "nothing changed"
+
+
+def test_interact_requires_quarter_tile_of_unmasked_pixels(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from PIL import Image
+
+    before = Image.new("RGB", (32, 32)); after = before.copy()
+    after.paste((255, 0, 0), (28, 0, 32, 3))
+    frames = iter((before, before, after))
+    monkeypatch.setattr(skills, "wait_settled", lambda _env, **_kw: SimpleNamespace(frame=next(frames), settled=True, blank_seen=False))
+    boxes = ((-20, -20, 28, 28), (16, 16, 40, 40))
+    c = ctx(RecordingEnv(), tile_px=8); c.actor_boxes = lambda: boxes
+    monkeypatch.setattr(skills, "_step", lambda _ctx, _direction, old: (SimpleNamespace(frame=old, blank_seen=False), (0, 0), False, None))
+
+    result = interact(c, [.6, .5], [.5, .5], route={"dirs": ["RIGHT"]})
+
+    assert result.status == "failed" and result.reason == "nothing changed"
+
+
+def test_interact_uses_included_pixel_count_for_overlapping_clipped_masks(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from PIL import Image
+
+    before = Image.new("RGB", (40, 40)); after = before.copy()
+    after.paste((255, 0, 0), (24, 0, 40, 16))
+    frames = iter((before, before, after))
+    monkeypatch.setattr(skills, "wait_settled", lambda _env, **_kw: SimpleNamespace(frame=next(frames), settled=True, blank_seen=False))
+    boxes = ((-20, -20, 24, 24), (16, 16, 50, 50))
+    c = ctx(RecordingEnv(), tile_px=16); c.actor_boxes = lambda: boxes
+    monkeypatch.setattr(skills, "_step", lambda _ctx, _direction, old: (SimpleNamespace(frame=old, blank_seen=False), (0, 0), False, None))
+
+    result = interact(c, [.6, .5], [.5, .5], route={"dirs": ["RIGHT"]})
+
+    assert result.status == "done" and result.reason == ""
 
 
 def test_select_uses_one_model_call_then_moves_and_confirms():

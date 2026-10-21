@@ -2,11 +2,12 @@
 from dataclasses import dataclass, field, replace; from typing import Literal
 from functools import wraps
 import re
-from PIL import Image
+from PIL import Image, ImageDraw
 from agent.env import Env
 from agent.locate import refine
 from agent.model import Ollama
 from agent.observer import _blank, _residual, changed, cut, for_model, scroll, wait_settled
+INTERACT_MIN_CHANGED_TILE_FRACTION = 0.25  # quarter-tile minimum change, calibrated on m1_building_live_150 S146-149 vs S123/S126; raise if sprite noise exceeds it
 @dataclass
 class SkillResult:
     status: Literal["done", "failed", "blocked"]
@@ -29,6 +30,7 @@ class Ctx:
     move_frames: int = 16
     max_inputs: int = 30
     settles: list = field(default_factory=list)  # every settle's flag, shared by reference through replace(ctx)
+    actor_boxes: object = None
 def _settled(ctx, **kw):
     settle = wait_settled(ctx.env, **kw); ctx.settles.append(settle.settled); return settle
 def _tracked(fn):  # a skill's settled flag: False if any settle inside it (its own, nested skills', travel legs') timed out
@@ -133,37 +135,56 @@ def approach(ctx: Ctx, target_at: list[float], player_at: list[float] | None, *,
             blocked.clear()
             if move[axis]: axis_dirs[axis] = direction
         before, last_dir = end.frame, direction
-    if route is not None and exit_target is not None and inputs < ctx.max_inputs and route.get("push"): last_dir = route["push"]
-    if exit_target is not None and inputs < ctx.max_inputs and last_dir:
-        side = ("UP", "DOWN") if last_dir in ("LEFT", "RIGHT") else ("LEFT", "RIGHT")
-        for direction in ((last_dir,) if route is not None and route.get("push") else ()) + (side[0], last_dir, side[1], side[1], last_dir):
-            if inputs >= ctx.max_inputs: break
-            old = before; end, move, saw_blank = step(direction, old); inputs += 1
-            if cut(old, end.frame, saw_blank): return result("done", "scene cut", inputs, calls, initial, end.frame, total, blank or saw_blank)
-            if move is not None: total[:] = [total[j] + move[j] for j in (0, 1)]
-            blank |= saw_blank; before = end.frame
+    if route is not None and exit_target is not None and inputs < ctx.max_inputs and route.get("push"):
+        old = before; end, move, saw_blank = step(route["push"], old); inputs += 1
+        if cut(old, end.frame, saw_blank): return result("done", "scene cut", inputs, calls, initial, end.frame, total, blank or saw_blank)
+        if move is not None: total[:] = [total[j] + move[j] for j in (0, 1)]
+        blank |= saw_blank; before = end.frame
     return result("done" if route is not None and exit_target is None and len(route.get("dirs", [])) <= inputs else "blocked", "" if route is not None and exit_target is None and len(route.get("dirs", [])) <= inputs else "exit not crossed" if exit_target is not None else "input limit", inputs, calls, initial, before, total, blank, failure=_crossing(exit_target))
 @_tracked
-def interact(ctx: Ctx, target_at: list[float], player_at: list[float] | None) -> SkillResult:
+def interact(ctx: Ctx, target_at: list[float], player_at: list[float] | None, *, route=None) -> SkillResult:
     if ctx.env.pointer: return _pointer(ctx, target_at, "")
     start = _settled(ctx)
-    moved = approach(ctx, target_at, player_at)
+    if route is None and ctx.tile_px: return _result("blocked", "no route beside target", 0, 0, start.frame, start.frame, failure={"stage": "route", "reason": "no route beside target"})
+    path = {**route, "dirs": route.get("dirs", [])[:-1]} if route is not None else None
+    moved = approach(ctx, target_at, player_at, route=path)
     if moved.status != "done" or moved.reason == "scene cut" or moved.inputs >= ctx.max_inputs: return moved
     inputs, total, face_blank = moved.inputs, list(moved.scroll), False
-    if player_at is not None:
+    before_a = moved.after
+    if route is not None:
+        face = route["dirs"][-1] if route.get("dirs") else None
+        if face and face in ctx.env.inputs() and inputs < ctx.max_inputs:
+            end, move, saw_blank, self_at = _step(ctx, face, moved.after); inputs += 1; moved.moves.append({"dir": face, "shift": move, "self_at": self_at})
+            before_a = end.frame
+            face_blank = saw_blank
+            if move is not None: total[:] = [total[i] + move[i] for i in (0, 1)]
+            if cut(moved.after, end.frame, saw_blank):
+                return _result("done", "scene cut", inputs, moved.calls, start.frame, end.frame, total, start.blank_seen or moved.blank_seen or saw_blank, moved.moves)
+    elif player_at is not None:
         dx = (target_at[0] - player_at[0]) * start.frame.width + total[0]
         dy = (target_at[1] - player_at[1]) * start.frame.height + total[1]
         face = ("RIGHT" if dx > 0 else "LEFT") if abs(dx) >= abs(dy) and dx else ("DOWN" if dy > 0 else "UP")
         if face in ctx.env.inputs() and inputs < ctx.max_inputs:
             end, move, saw_blank, self_at = _step(ctx, face, moved.after); inputs += 1; moved.moves.append({"dir": face, "shift": move, "self_at": self_at})
+            before_a = end.frame
             face_blank = saw_blank
             if move is not None: total[:] = [total[i] + move[i] for i in (0, 1)]
             if cut(moved.after, end.frame, saw_blank):
                 return _result("done", "scene cut", inputs, moved.calls, start.frame, end.frame, total, start.blank_seen or moved.blank_seen or saw_blank, moved.moves)
+    mask = tuple(ctx.actor_boxes()) if callable(ctx.actor_boxes) else ()
     if inputs < ctx.max_inputs: ctx.env.press("A", ctx.move_frames); inputs += 1
     end = _settled(ctx)
-    return _result("done" if changed(start.frame, end.frame) else "failed",
-                   "" if changed(start.frame, end.frame) else "nothing changed", inputs, moved.calls,
+    if callable(ctx.actor_boxes): mask += tuple(ctx.actor_boxes())
+    changed_a = changed(before_a, end.frame, mask=mask)
+    included = Image.new("1", before_a.size, 1)
+    draw = ImageDraw.Draw(included)
+    for x0, y0, x1, y1 in mask:
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(before_a.width, x1), min(before_a.height, y1)
+        if x0 < x1 and y0 < y1: draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=0)
+    changed_pixels = round(changed_a * included.histogram()[1])
+    changed_a = changed_pixels >= (ctx.tile_px or 8) ** 2 * INTERACT_MIN_CHANGED_TILE_FRACTION
+    return _result("done" if changed_a else "failed",
+                   "" if changed_a else "nothing changed", inputs, moved.calls,
                    start.frame, end.frame, total, start.blank_seen or moved.blank_seen or face_blank or end.blank_seen, moved.moves)
 @_tracked
 def select(ctx: Ctx, item: str) -> SkillResult:
@@ -263,7 +284,7 @@ def run_affordance(ctx: Ctx, aff: dict, perception: dict, text: str | None = Non
     verb, target, at = aff.get("verb"), aff.get("target", ""), aff.get("at")
     player = next((e.get("at") for e in perception.get("entities", []) if e.get("kind", "").lower() == "player"), None)
     if verb == "approach": return _pointer(ctx, at, target) if ctx.env.pointer else approach(ctx, at, player, exit_target=(target or "visible target") if exit else target if target.startswith("exit") else None, route=route)
-    if verb == "interact": return _pointer(ctx, at, target) if ctx.env.pointer else interact(ctx, at, player)
+    if verb == "interact": return _pointer(ctx, at, target) if ctx.env.pointer else interact(ctx, at, player, route=route)
     if verb == "select":
         if not any(str(e.get("name", "")).casefold() == target.casefold() and e.get("selectable") is True for e in perception.get("entities", [])):
             frame = ctx.env.screenshot(); return _result("failed", "not a selectable choice on this screen", 0, 0, frame, frame, failure={"stage": "interaction", "reason": "not a selectable choice on this screen"})

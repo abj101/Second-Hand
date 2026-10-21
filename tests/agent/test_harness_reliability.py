@@ -1,6 +1,6 @@
 """HF5 integrated regressions: the production Loop, World and skills on GridEnv, answered by StubModel.
 
-Only the model is faked (StubModel replies, or perceive patched to the env's own perception). Every test runs with the network
+Perception and choices are scripted; menu parser cases use StubModel replies. Every test runs with the network
 closed: any model POST or socket connect fails it at teardown."""
 import json
 import socket
@@ -48,11 +48,13 @@ def no_action(): return act_reply(None, expect="no_change", why="look")
 def pick(match, shown=None, text=None):
     """The chooser picks the first option matching `match` (none when nothing matches) and records the options it was shown;
     the real act parser and the real loop run on that choice."""
-    real = loop_module.act
-    def act(model, *args, options=None, **kwargs):
+    from agent.act import act as real
+    def act(model, per, focus, options, buttons, controls):
         if shown is not None: shown.append(options)
         n = next((o["n"] for o in options if match(o)), None)
-        return real(StubModel([act_reply({"i": n, "text": text} if n is not None else None, why="pick")]), *args, options=options, **kwargs)
+        replies = [reply({"i": n, "why": "pick"})] if n is not None else [reply({}), reply({})]
+        if text is not None: replies.append(reply({"text": text}))
+        return real(StubModel(replies), per, focus, options, buttons, controls)
     return act
 
 
@@ -92,8 +94,13 @@ def bfs(env, start, goal, avoid=()):
     return None
 
 
-def loop_for(env, tmp_path, replies, *, root="memory"):
-    loop = Loop(env, StubModel(replies), Memory(tmp_path / root), "grid")
+def loop_for(env, tmp_path, replies, monkeypatch, *, root="memory"):
+    actions = iter(replies)
+    def act(*args):
+        data = next(actions).data
+        return SimpleNamespace(action=data["action"], text=None, why=data["why"], option=None)
+    monkeypatch.setattr(loop_module, "act", act)
+    loop = Loop(env, StubModel([]), Memory(tmp_path / root), "grid")
     loop.world.self_spot, loop.world._self_from_motion = at(env, env.player), True  # no self-locating probe presses: every press is the action's
     return loop
 
@@ -115,7 +122,7 @@ def test_known_actor_between_player_and_goal_is_walked_around_within_a_shortest_
     env = Track(); env.npc, env.door = (6, 8), (-5, -5)  # the npc stands on the straight way to the sign, two tiles west of the player
     sign, npc = (4, 8), (6, 8)
     grid_perception(monkeypatch, env, [("sign", "object", sign)])
-    loop = loop_for(env, tmp_path, [go_to("sign")])
+    loop = loop_for(env, tmp_path, [go_to("sign")], monkeypatch)
 
     row = loop.step()
 
@@ -134,7 +141,7 @@ def test_actor_in_a_one_tile_corridor_is_a_route_failure_then_the_same_goal_succ
         env.walls.add((x, 9))
     env.npc = (6, 8); sign = (4, 8)
     grid_perception(monkeypatch, env, [("sign", "object", sign)])
-    loop = loop_for(env, tmp_path, [no_action(), go_to("sign"), go_to("sign")])
+    loop = loop_for(env, tmp_path, [no_action(), go_to("sign"), go_to("sign")], monkeypatch)
     loop.step()  # the first observation creates the place (nothing to do); the fixture grid is then the agent's map of it
     seed_known_grid(loop, env)
 
@@ -161,7 +168,7 @@ def test_duplicate_exit_records_pick_the_observed_door_and_the_failure_note_foll
     env = Track(); env.door = (-5, -5)  # the observed door leads nowhere: every crossing attempt fails
     grid_perception(monkeypatch, env)
     root = tmp_path / "memory"
-    loop = loop_for(env, tmp_path, [no_action()])
+    loop = loop_for(env, tmp_path, [no_action()], monkeypatch)
     loop.step()  # the room is seen once with nothing to do
     loop.mem.upsert("places", {"id": "hall", "name": "Hall", "screen": "world", "state": "place", "first": 1, "last": 1})
     loop.mem.upsert("tiles", {"id": f"{loop.place}@2,0", "place": loop.place, "x": 2, "y": 0, "floor": True, "blocked": [], "pushed": [], "step": 1,
@@ -174,7 +181,10 @@ def test_duplicate_exit_records_pick_the_observed_door_and_the_failure_note_foll
 
     key = first["choice"]["intent"]
     assert ("RIGHT", (10, 8)) in env.presses and all(p[1] != (10, 9) for p in env.presses)  # crossed from the observed door only
-    assert "failed at crossing" in loop.cause and loop.fails[key]["n"] == 1
+    assert first["verdict"] == "progress" and key not in loop.fails
+
+    retry = loop.step()  # repeat the same blocked crossing after its first view exposed new rows
+    assert retry["choice"]["intent"] == key and retry["verdict"] == "failed" and loop.fails[key]["n"] == 1
 
     loop.mem.upsert("places", {**loop.mem.get("places", "hall"), "name": "Hallway"})  # the destination is renamed
     second = loop.step()
@@ -187,7 +197,8 @@ def test_duplicate_exit_records_pick_the_observed_door_and_the_failure_note_foll
 
     assert third["choice"]["intent"] == key and resumed.fails[key]["n"] == 3 and resumed.place == loop.place
     noted = next(o for o in resumed.world.options(env.perception(), resumed.place, resumed.fails, 9, inputs=list(env.inputs())) if o.get("intent_key") == key)
-    assert noted["label"].startswith("exit RIGHT → Hallway") and noted["notes"] == ["tried here 3×, last: travel: leg 1 exit mismatch"]
+    assert noted["label"].startswith("go through RIGHT,") and noted["state"] == "failed"
+    assert "exit mismatch 3×" in "; ".join(noted["notes"])
 
 
 # ---------------------------------------------------------------- case 4
@@ -208,7 +219,7 @@ def test_dialogue_over_room_objects_offers_no_select_and_advance_progresses_the_
     assert [o["tool"] for o in shown[0]][:2] == ["advance", "cancel"] and not [o for o in shown[0] if o["tool"] == "select"]
     assert "select television" not in [o["label"] for o in shown[0]]  # furniture is never a choice on a modal screen
     assert [p[0] for p in env.presses] == ["A"] and row["execution"] == "done"  # one press: the text moves on
-    assert row["choice"]["verb"] == "advance" and row["verdict"] == "hit"
+    assert row["choice"]["verb"] == "advance" and row["verdict"] == "progress"
 
 
 def test_flagged_menu_choice_is_selected_by_its_own_name_and_the_menu_is_read_once(tmp_path, monkeypatch):
@@ -255,33 +266,29 @@ class TrackBusy(Busy):
 
 
 def crossing_run(tmp_path, name, monkeypatch, *, checkpoint):
-    """Two presses: the first walks, the second steps onto the door and the scene keeps changing for 20 ticks after it.
-    With checkpoint, the run is saved while the action is pending and resumed in a new Loop on the same memory root."""
+    """Two presses cross the door while the scene keeps changing for 20 ticks after the second press.
+    With checkpoint, save and restore after the timed-out action row."""
     short_settle(monkeypatch)
     env = TrackBusy(plan=[0, 20]); grid_perception(monkeypatch, env)
-    loop = loop_for(env, tmp_path, [act_reply({"buttons": ["RIGHT", "RIGHT"]})], root=f"{name}/memory")
+    loop = loop_for(env, tmp_path, [act_reply({"buttons": ["RIGHT", "RIGHT"]})], monkeypatch, root=f"{name}/memory")
     rows = [loop.step()]
     if checkpoint:
         state = json.loads(json.dumps(loop.state()))
         loop = Loop(env, StubModel([]), Memory(tmp_path / name / "memory"), "grid"); loop.restore(state)
-    while loop.pending is not None and len(rows) < 30: rows.append(loop.step())
     return loop, env, rows
 
 
-def test_pending_crossing_resumed_from_a_checkpoint_matches_the_uninterrupted_run_with_one_input_sequence(tmp_path, monkeypatch):
+def test_timed_out_crossing_checkpoint_matches_without_replaying_inputs(tmp_path, monkeypatch):
     straight, straight_env, _ = crossing_run(tmp_path, "straight", monkeypatch, checkpoint=False)
     resumed, env, rows = crossing_run(tmp_path, "resumed", monkeypatch, checkpoint=True)
 
-    assert rows[0]["observation_status"] == "pending" and rows[0]["execution"] == "done"  # the inputs were sent before the checkpoint
-    assert len(rows) >= 2 and rows[-1]["observation_status"] == "settled" and rows[-1]["action_step"] == rows[0]["step"]
-    assert [r["observation_status"] for r in rows].count("settled") == 1  # resolved once
+    assert len(rows) == 1 and rows[0]["observation_status"] == "timed_out" and rows[0]["execution"] == "done"
     assert env.keys == ["RIGHT", "RIGHT"] == straight_env.keys  # one input sequence, never replayed after the checkpoint
     assert resumed.fails == {} and straight.fails == {}  # no premature failure
-    assert rows[-1]["execution"] == "done" and rows[-1]["verdict"] != "unobservable"
+    assert rows[0]["verdict"] != "unobservable"
     counted = sorted((c["id"], c["n"]) for c in resumed.mem.rows("crossings"))
     assert counted == sorted((c["id"], c["n"]) for c in straight.mem.rows("crossings")) and [n for _, n in counted] == [1]  # one departure crossing
     assert resumed.world.pos == straight.world.pos and resumed.place == straight.place and env.player == straight_env.player
-    assert resumed.pending is None
 
 
 # ---------------------------------------------------------------- case 6
@@ -294,19 +301,18 @@ def test_door_crossing_keeps_place_identity_heard_facts_and_the_top_quest_throug
     env = Track()  # the door at (10,8) opens into scene 1
     grid_perception(monkeypatch, env)
     root = tmp_path / "memory"
-    plan = {"quests": [{"key": "g1", "text": "Find the person next door", "why": ["find_person"], "status": "open",
-                        "done_when": "speak to them"}],
-            "facts": [{"key": "find_person", "text": "A person next door is looking for you.", "from": "MOM", "source": "heard"}],
-            "beliefs": [], "note": "Find the person who is looking for me.", "why": "heard a lead"}
+    plan = {"ops": [{"op": "add", "key": "g1", "text": "Find the person next door", "why": ["t1"]},
+                    {"op": "top", "key": "g1"}], "why": "heard a lead"}
     class LocalPlanModel(StubModel):
         def ask(self, *args, **kwargs):
             if kwargs.get("role") == "plan":
                 self.calls += 1
                 return reply(plan)
             return super().ask(*args, **kwargs)
-    loop = loop_for(env, tmp_path, [])
+    loop = loop_for(env, tmp_path, [], monkeypatch)
     loop.model = LocalPlanModel([])
-    monkeypatch.setattr(loop_module, "act", pick(lambda o: o["label"].startswith("possible exit door")))
+    assert loop.notebook.heard(0, "MOM", "room", "A person next door is looking for you.") == "t1"
+    monkeypatch.setattr(loop_module, "act", pick(lambda o: o["tool"] == "approach"))
 
     first = loop.step()
     monkeypatch.setattr(loop_module, "act", pick(lambda o: False))  # no further action: the next observation is only read
@@ -315,7 +321,7 @@ def test_door_crossing_keeps_place_identity_heard_facts_and_the_top_quest_throug
     assert env.scene == 1 and first["place"] != second["place"] and [c["n"] for c in loop.mem.rows("crossings")] == [1]  # one departure crossing
     assert loop.notebook.focus == "g1" and loop.notebook.data["quests"][0]["key"] == "g1" and loop.notebook.data["quests"][0]["status"] == "open"
     saved = json.loads((root / "notebook.json").read_text(encoding="utf8"))
-    assert saved["facts"]["find_person"]["source"] == "heard"
+    assert saved["text"][0]["key"] == "t1" and saved["text"][0]["speaker"] == "MOM"
 
     state = json.loads(json.dumps(loop.state()))
     resumed = Loop(env, StubModel([]), Memory(root), "grid"); resumed.restore(state)
@@ -323,5 +329,5 @@ def test_door_crossing_keeps_place_identity_heard_facts_and_the_top_quest_throug
 
     assert again["place"] == second["place"] and resumed.place == loop.place  # the same room keeps its identity after the restore
     assert resumed.notebook.focus == "g1" and resumed.notebook.data["quests"][0]["key"] == "g1" and resumed.notebook.data["quests"][0]["status"] == "open"
-    assert resumed.notebook.data["facts"]["find_person"]["source"] == "heard"
-    assert resumed.notebook.data["facts"]["find_person"]["text"].startswith("A person next door")
+    assert resumed.notebook.data["text"][0]["text"].startswith("A person next door")
+    assert "Goal: Find the person next door" in resumed.notebook.render_focus(resumed.world.label)

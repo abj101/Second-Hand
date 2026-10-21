@@ -138,6 +138,37 @@ def test_place_names_are_write_only_and_never_merge(tmp_path):
     assert mem.get("places", "old").get("state") != "merged"
 
 
+def test_leads_to_returns_only_observed_live_other_places_and_canonicalizes_merges(tmp_path):
+    mem = Memory(tmp_path)
+    place(mem, "room", "Room"); place(mem, "old", "Old"); place(mem, "live", "Live")
+    mem.upsert("places", {**mem.get("places", "old"), "state": "merged", "into": "live", "offset": [0, 0]})
+    entity(mem, "building", "Building", "room", [2, 2])
+    mem.upsert("entities", {"id": "building_alias", "name": "Old building", "kind": "object", "place": "room", "state": "merged", "into": "building"})
+    place(mem, "elsewhere", "Elsewhere"); place(mem, "model_place", "Model place"); place(mem, "disputed_place", "Disputed place")
+    rows = [
+        {"id": "yes", "s": "building_alias", "p": "leads_to", "o": "old", "src": "observed", "state": "live", "sup": 2, "con": 1},
+        {"id": "disputed", "s": "building", "p": "leads_to", "o": "disputed_place", "src": "observed", "state": "live", "sup": 2, "con": 2},
+        {"id": "own", "s": "building", "p": "leads_to", "o": "room", "src": "observed", "state": "live", "sup": 2, "con": 0},
+        {"id": "model", "s": "building", "p": "leads_to", "o": "model_place", "src": "model", "state": "live", "sup": 2, "con": 0},
+        {"id": "unobserved", "s": "building", "p": "leads_to", "o": "elsewhere", "src": "model", "state": "live", "sup": 2, "con": 0},
+        {"id": "gone", "s": "building", "p": "leads_to", "o": "gone", "src": "observed", "state": "live", "sup": 2, "con": 0},
+    ]
+    for row in rows: mem.upsert("relations", row)
+    world = World(mem, 16)
+
+    assert world.leads_to("thing:building_alias") == ["place:live"]
+
+
+def test_here_names_the_thing_that_leads_into_the_place(tmp_path):
+    mem = Memory(tmp_path)
+    place(mem, "outside", "Outside"); place(mem, "inside", "Room with counters")
+    entity(mem, "door", "large house door", "outside", [2, 2])
+    mem.upsert("relations", {"id": "entry", "s": "door", "p": "leads_to", "o": "inside", "src": "observed", "state": "live", "sup": 1, "con": 0})
+    world = World(mem, 16)
+
+    assert world.here("inside") == "Room with counters, entered through large house door"
+
+
 def test_world_before_does_not_store_a_dialogue_place_name(tmp_path):
     mem = Memory(tmp_path); place(mem, "room", "Room")
     world = World(mem, 16)
@@ -188,6 +219,34 @@ def test_title_screen_things_get_no_tiles_so_the_first_map_does_not_inherit_them
     assert tiles == {0: (2, 0)} and room_ids[0] != ids[0]
 
 
+def test_pre_map_things_are_no_refs_and_reentry_lands_on_the_matched_exit_arrival(tmp_path):
+    mem = Memory(tmp_path); world = World(mem, 16)
+    start = mem.match_place({"screen": "title"}, 1, prev=None, cut=True)
+    mem.observe({"entities": [{"name": "Professor Oak", "kind": "character"}]}, start, 1)
+    room = mem.match_place({"screen": "world", "entities": []}, 2, prev=start, cut=False)
+    assert room != start and world.ref("Professor Oak") is None and world.resolve("Professor Oak", {"entities": []}, room) is None
+    hall = mem.match_place({"screen": "world", "entities": []}, 3, prev=room, cut=True)
+    mem.upsert("tiles", {"id": f"{hall}@3,0", "place": hall, "x": 3, "y": 0, "floor": True, "blocked": [], "pushed": [],
+                         "exit": {"dir": "UP", "to": room, "arrive": [4, -5], "src": "observed"}})
+    world.current_place, world.pos = hall, (2, 0)  # drifted one tile, pressed another way: the within-1 exit match still says room
+    skill = SimpleNamespace(moves=[{"dir": "LEFT"}], scroll=None, after=None)
+    world.prepare(skill, hall, True, 4)
+    assert mem.match_place({"screen": "world", "entities": []}, 4, prev=hall, cut=True, exit=(2, 0, "LEFT")) == room
+    world.after(skill, hall, room, True, 4)
+    assert world.pos == (4, -5) and mem.unplaced is None
+
+
+def test_known_place_without_arrival_evidence_is_unplaced_until_a_view_matches(tmp_path):
+    mem = Memory(tmp_path); place(mem, "a", "A"); place(mem, "b", "B")
+    world = World(mem, 16); world.self_spot, world._self_from_motion = [.5, .5], True
+    skill = SimpleNamespace(moves=[{"dir": "UP"}], scroll=None, after=None)
+    world.current_place, world.pos = "a", (3, 3); world.prepare(skill, "a", True, 1); mem.arrival = None
+    world.after(skill, "a", "b", True, 1)
+    assert mem.unplaced == "b"
+    _, tiles, _ = world.before({"screen": "world", "entities": [{"name": "desk", "kind": "object", "at": [.7, .5]}]}, "b", "b", (160, 144), 2)
+    assert tiles == {}  # no guessed tile: nothing is placed at a wrong position
+
+
 def test_place_refs_round_trip_printed_labels(tmp_path):
     mem = Memory(tmp_path); place(mem, "p_room", "Name"); place(mem, "p_x", "Name"); place(mem, "p_place_3", "", 3)
     place(mem, "p_unique", "Only"); place(mem, "p_old", "Old")
@@ -230,7 +289,7 @@ def test_inferred_exit_keeps_destination_and_is_routable_without_a_departure(tmp
     exit = next(row for row in world._exits("room", live) if row["tile"] == (8, 0))
 
     assert exit["dest"] == "bedroom" and exit["status"] == "unverified" and exit["uses"] == 0
-    assert exit["label"] == "possible exit UP → Bedroom (unverified, never crossed)"
+    assert "label" not in exit and exit["head"] == "UP"
     assert "bedroom" in world._paths("room")
     assert "UP → Bedroom: possible exit, unverified (never crossed)" in world.view("", "room")
 
@@ -271,6 +330,65 @@ def test_resolve_and_plan_skip_merged_history_and_plan_entity_facing(tmp_path):
     assert legs[-1]["dirs"] == ["RIGHT"]
     world.current_place = "old"
     assert world.plan({**target, "place": "c"}) is None
+
+
+def test_plan_unknown_exit_pushes_outward_and_travel_reports_uncrossed(tmp_path, monkeypatch):
+    from agent import world as world_module
+    from agent.skills import Ctx, SkillResult
+    from tests.agent.fakes import StubModel
+
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    entity(mem, "door", "exit: doorway", "room", (-5, 6))
+    mem.upsert("entities", {**mem.get("entities", "door"), "kind": "exit"})
+    mem.upsert("tiles", {"id": "room@-5,0", "place": "room", "x": -5, "y": 0, "floor": True,
+                          "blocked": [], "pushed": [], "exit": None, "step": 1})
+    world = World(mem, 16); world.current_place, world.pos = "room", (-5, 6)
+    target = world.resolve("exit:-5,6", {"screen": "world", "entities": []}, "room")
+
+    legs = world.plan(target)
+
+    assert legs[-1] == {"place": "room", "dirs": [], "push": "DOWN", "expect": None,
+                        "cross": True, "exit_tile": (-5, 6), "target": target}
+    attempted = {}
+    def no_cut(ctx, _target, _player, *, exit_target=None, route=None):
+        attempted.update(exit_target=exit_target, route=route)
+        frame = ctx.env.screenshot()
+        return SkillResult("blocked", "exit not crossed", 1, 0, frame, frame, (0, 0), False,
+                           failure={"stage": "crossing", "reason": "exit not crossed"})
+    monkeypatch.setattr(world_module, "approach", no_cut)
+    result = world.travel(Ctx(GridEnv(), StubModel([]), 16), legs, 2)
+
+    assert attempted == {"exit_target": "exit", "route": {"dirs": [], "push": "DOWN"}}
+    assert result.status == "blocked" and result.failure == {"stage": "crossing", "reason": "exit not crossed", "place": "room", "tile": (-5, 6)}
+
+
+def test_plan_unknown_exit_scene_cut_is_open_travel(tmp_path, monkeypatch):
+    from agent import world as world_module
+    from agent.skills import Ctx, SkillResult
+    from tests.agent.fakes import StubModel
+
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    entity(mem, "door", "exit: doorway", "room", (-5, 6))
+    mem.upsert("entities", {**mem.get("entities", "door"), "kind": "exit"})
+    mem.upsert("tiles", {"id": "room@-5,0", "place": "room", "x": -5, "y": 0, "floor": True,
+                          "blocked": [], "pushed": [], "exit": None, "step": 1})
+    world = World(mem, 16); world.current_place, world.pos = "room", (-5, 6)
+    target = world.resolve("exit:-5,6", {"screen": "world", "entities": []}, "room")
+    legs = world.plan(target)
+    assert legs[-1] == {"place": "room", "dirs": [], "push": "DOWN", "expect": None,
+                        "cross": True, "exit_tile": (-5, 6), "target": target}
+
+    frame = GridEnv().screenshot(); marked = []
+    monkeypatch.setattr(world_module, "approach", lambda *_a, **_k: SkillResult(
+        "done", "scene cut", 1, 0, frame, frame, (0, 0), False,
+        [{"dir": "DOWN", "shift": (0, 0), "self_at": None}]))
+    monkeypatch.setattr(world_module, "mark_exit", lambda *args: marked.append(args))
+    result = world.travel(Ctx(GridEnv(), StubModel([]), 16), legs, 2)
+
+    assert result.status == "done" and world._travel_open
+    assert marked == [] and world.current_place == "room"
+    assert [row["id"] for row in mem.rows("places")] == ["room"]
+    assert mem.get("tiles", "room@-5,0")["exit"] is None
 
 
 def test_plan_routes_to_unknown_entity_neighbor_around_blocked_edges(tmp_path):
@@ -511,57 +629,6 @@ def test_world_view_is_bounded_deterministic_promotes_goal_and_caps_landmark_map
     assert view.index("Place: Kitchen") < view.index("Edges:")
 
 
-def test_compact_view_drops_what_the_options_say_and_draws_no_letters(tmp_path):
-    mem = Memory(tmp_path); place(mem, "here", "Atrium"); place(mem, "other", "Kitchen")
-    for x in range(-2, 3):
-        for y in range(-2, 3):
-            mem.upsert("tiles", {"id": f"here@{x},{y}", "place": "here", "x": x, "y": y, "floor": True, "blocked": [], "pushed": [],
-                                 "exit": {"dir": "UP", "to": "other", "arrive": [0, 0]} if (x, y) == (0, -1) else None, "step": 1})
-    for n in range(19):
-        mem.upsert("entities", {"id": f"lamp{n}", "name": f"Lamp {n}", "kind": "object", "place": "here", "tile": [n % 5 - 2, n // 5 - 2], "seen": 2, "tier": "interest"})
-    world = World(mem, 16); world.current_place, world.pos = "here", (0, 0)
-
-    default, compact = world.view("", "here"), world.view("", "here", compact=True)
-    lines = compact.splitlines()
-
-    assert "Thing " in default and "E at (0,-1) UP → Kitchen: possible exit, unverified (never crossed)" in default and "Landmark " not in default
-    assert lines[0].startswith("Here: Atrium (0,0)  map: ") and lines[16] == "Map: . walked, , seen, # blocked side, E exit already used, @ you"
-    assert not [l for l in lines if l.lstrip().startswith(("Thing", "Landmark", "Everything", "Edges"))]
-    assert "E at (0,-1) UP: possible, never crossed, 1 up" in lines and [l for l in lines if l.startswith("E at")] == ["E at (0,-1) UP: possible, never crossed, 1 up"]
-    assert "E" in "".join(lines[1:16]) and set("".join(lines[1:16])) <= set("@E.,# ")
-    assert "Place: Kitchen" in compact and len(compact) < len(default)
-
-
-def test_compact_view_says_where_each_exit_is_from_you_and_whether_it_was_used(tmp_path):
-    mem = Memory(tmp_path); place(mem, "here", "Atrium"); place(mem, "other", "Kitchen")
-    for x in range(-2, 3):
-        for y in range(-2, 3):
-            exit = {"dir": "LEFT", "to": "other", "arrive": [0, 0], "src": "observed"} if (x, y) == (-2, -1) else \
-                {"dir": "RIGHT", "to": "other", "arrive": [0, 0]} if (x, y) == (2, 1) else None
-            mem.upsert("tiles", {"id": f"here@{x},{y}", "place": "here", "x": x, "y": y, "floor": True, "blocked": [], "pushed": [], "exit": exit, "step": 1})
-    world = World(mem, 16); world.current_place, world.pos = "here", (0, 0)
-
-    compact = world.view("", "here", compact=True)
-
-    assert "E at (-2,-1) LEFT: used, 2 left, 1 up" in compact.splitlines()
-    assert "E at (2,1) RIGHT: possible, never crossed, 2 right, 1 down" in compact.splitlines()
-
-
-def test_compact_view_strips_map_trailing_spaces_flag_lines_and_name_only_aliases(tmp_path):
-    mem = Memory(tmp_path); place(mem, "here", "Atrium")
-    mem.upsert("places", {"id": "other", "name": "Kitchen", "screen": "world", "state": "place", "first": 1, "last": 1, "edges": [], "visits": 1, "aliases": ["kitchen"]})
-    for x in range(-2, 3):
-        for y in range(-2, 3):
-            mem.upsert("tiles", {"id": f"here@{x},{y}", "place": "here", "x": x, "y": y, "floor": True, "blocked": [], "pushed": [],
-                                 "exit": {"dir": "UP", "to": "other", "arrive": [0, 0]} if (x, y) == (0, -1) else None, "step": 1})
-    world = World(mem, 16); world.current_place, world.pos = "here", (0, 0); world.view_flags = ["stuck"]
-
-    default, compact = world.view("", "here"), world.view("", "here", compact=True)
-
-    assert not any(line.endswith(" ") for line in compact.splitlines()) and "Flag: stuck" in default and "Flag: stuck" not in compact
-    assert "Place: Kitchen aliases: kitchen" in default and "Place: Kitchen" in compact and "aliases:" not in compact
-
-
 def test_world_view_place_ranking_prefers_goal_overlap_and_keeps_duplicate_labels_unique(tmp_path):
     mem = Memory(tmp_path); place(mem, "here", "Town"); place(mem, "p_world", "Town"); place(mem, "goal", "Forest")
     place(mem, "recent", "Cave", first=9)
@@ -599,6 +666,62 @@ def test_world_view_groups_entities_and_hides_unseen_model_stubs(tmp_path):
     assert mem.rows("entities") == before and model.calls == 0 and env.player == (8, 8)
 
 
+def _legend_world(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    ids = ["a", "b", "c", "d", "f", "g", "h", "i", "j"]
+    for n, ident in enumerate(ids):
+        entity(mem, ident, f"Object {ident}", "room", (n - 4, 0), n + 1)
+        mem.upsert("entities", {**mem.get("entities", ident), "tier": "landmark" if n == 8 else "interest"})
+    world = World(mem, 16); world.current_place = "room"
+    return mem, world
+
+
+def test_world_view_legend_handles_resolve_and_persist(tmp_path):
+    mem, world = _legend_world(tmp_path)
+
+    view = world.view("", "room")
+
+    assert "Thing C Object c (-2, 0) object remembered step 0" in view
+    assert "Landmark J Object j (4, 0) object remembered step 0" in view
+    assert world.ref("Thing C") == world.ref("C") == "thing:c"
+    assert world.ref("landmark J") == "thing:j"
+    assert world.ref("Thing Z") is None
+    restored = World(mem, 16); restored.restore(json.loads(json.dumps(world.state())))
+    assert restored.ref("Thing C") == "thing:c" and restored.ref("landmark J") == "thing:j"
+
+    for row in mem.rows("entities"):
+        mem.upsert("entities", {**row, "tier": "transient"})
+    world.view("", "room")
+    assert world.legend == {} and world.ref("C") is None
+
+
+def test_world_view_legend_exit_resolves_to_exit_thing(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room"); place(mem, "hall", "Hall")
+    entity(mem, "stairs", "exit: stairs", "room", (1, 0))
+    mem.upsert("entities", {**mem.get("entities", "stairs"), "kind": "exit", "tier": "interest"})
+    mem.upsert("tiles", {"id": "room@1,0", "place": "room", "x": 1, "y": 0, "floor": True,
+                          "blocked": [], "pushed": [], "exit": {"dir": "RIGHT", "to": "hall", "arrive": [0, 0]}, "step": 1})
+    world = World(mem, 16); world.current_place = "room"
+
+    view = world.view("", "room")
+
+    assert "Thing A stairs (1, 0) exit remembered step 0" in view
+    assert world.legend["A"] == "thing:stairs" and world.ref("Thing A") == "thing:stairs"
+
+
+def test_exact_thing_name_precedes_legend_symbol(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    entity(mem, "a", "B", "room", (0, 0)); entity(mem, "b", "Other", "room", (1, 0))
+    for ident in ("a", "b"):
+        mem.upsert("entities", {**mem.get("entities", ident), "tier": "interest"})
+    world = World(mem, 16); world.current_place = "room"
+
+    world.view("", "room")
+
+    assert world.legend["B"] == "thing:b"
+    assert world.ref("B") == "thing:a" and world.ref("Thing B") == "thing:b"
+
+
 def test_world_view_lists_all_place_exits_before_any_other_place_things(tmp_path):
     mem = Memory(tmp_path); place(mem, "here", "Atrium")
     for name in ("North", "South", "West"):
@@ -629,11 +752,14 @@ def test_world_view_labels_other_place_detail_bundle(tmp_path):
                               "blocked": [], "pushed": [], "exit": {"dir": direction, "to": target, "arrive": [0, 0]}, "step": 1})
     entity(mem, "chest", "Chest", "hall", [1, 0])
     mem.upsert("entities", {**mem.get("entities", "chest"), "tier": "interest"})
+    entity(mem, "lamp", "Lamp", "here", [1, 0])
+    mem.upsert("entities", {**mem.get("entities", "lamp"), "tier": "interest"})
     world = World(mem, 16); world.current_place = "here"
 
     view = world.view("", "here")
 
     lines = view.splitlines()
+    assert "Things here: Atrium" in lines
     assert lines.index("Place: Hall") < lines.index("  Exit LEFT → Atrium: possible exit, unverified (never crossed)") < lines.index("Things: Hall")
     assert lines[lines.index("Things: Hall") + 1] == "  Thing: Chest remembered"
 
@@ -666,18 +792,17 @@ def test_loop_act_uses_world_facts_active_quests_and_labels(tmp_path, monkeypatc
     env = GridEnv(); model = StubModel([SimpleNamespace(data=per), SimpleNamespace(data=per)]); loop = Loop(env, model, mem, "grid")
     loop.place, loop.prev_frame = "home", env.screenshot()
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
-    loop.notebook.data["quests"] = [{"key": "find_chest", "text": "Find Chest", "status": "open"}]
-    loop.notebook.data["facts"] = {"chest": {"key": "chest", "text": "Chest is in Home", "from": "world", "source": "saw"}}
+    t1 = loop.notebook.heard(0, None, "Home", "Chest is in Home.")
+    loop.notebook.apply_ops([{"op": "add", "key": "find_chest", "text": "Find Chest", "why": [t1]}, {"op": "top", "key": "find_chest"}], 0)
     seen = {}
-    monkeypatch.setattr(loop_module, "act", lambda *args, **kwargs: (seen.update(notebook=args[3], view=args[4], places=kwargs["places"]) or
+    monkeypatch.setattr(loop_module, "act", lambda *args, **kwargs: (seen.update(focus=args[2], options=args[3]) or
                       SimpleNamespace(place="Home", ops=[], action=None, expect="none", why="test", text=None)))
 
     loop.step()
 
-    assert "Focus: find_chest" in seen["notebook"] and "Find Chest" in seen["notebook"] and "Chest is in Home" in seen["notebook"]
-    assert "Here: Home" in seen["view"] and "Thing" not in seen["view"]  # the ACT facts are compact: the options name the things
-    assert "Thing" in loop.world.view(loop._goal_text(), "home") and "chest" in loop.world.view(loop._goal_text(), "home").casefold()  # the planner's view keeps them
-    assert "Town [p_world]" in seen["places"] and "Town [p_world2]" in seen["places"]
+    assert "Goal: Find Chest" in seen["focus"] and "Chest is in Home" in seen["focus"]
+    assert "Here: Home" in seen["focus"]
+    assert any(row["label"].startswith("check Chest,") and row["action"] == {"thing": 1, "verb": "interact"} for row in seen["options"])
     assert mem.get("entities", "chest")["tier"] == "interest" and mem.get("entities", "oak")["tier"] == "landmark"
 
 
@@ -729,6 +854,51 @@ def test_evidence_actor_is_remembered_then_stale_after_twenty_steps(tmp_path):
     assert mem.get("entities", ident)["status"] == "remembered"
     world.observe_after({"screen": "world", "entities": [player]}, Image.new("RGB", (160, 144), "green"), False, "room", (160, 144), 21)
     assert mem.get("entities", ident)["status"] == "stale"
+
+
+def _drift_world(tmp_path):
+    from PIL import Image
+
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    world = World(mem, 16)
+    player = {"name": "Player", "kind": "player", "at": [.5, .5]}
+    thing = {"name": "Coin", "kind": "object", "at": [.55, .5]}
+    world.before({"screen": "world", "entities": [player, thing]}, "room", None, SIZE, 1)
+    shifted = {"screen": "world", "entities": [player, {**thing, "at": [.65, .5]}]}
+    return world, shifted, Image.new("RGB", (160, 144))
+
+
+def test_drift_fix_requires_two_world_observations(tmp_path):
+    world, shifted, frame = _drift_world(tmp_path)
+
+    world.observe_after(shifted, frame, False, "room", SIZE, 2)
+    assert world.drift == (-1, 0) and world.pos == (0, 0)
+    drift_ref = world.drift_ref
+    dialogue = {**shifted, "screen": "dialogue"}
+    assert world.observe_after(dialogue, frame, False, "room", SIZE, 3) is None
+    assert world.drift == (-1, 0) and world.drift_ref is drift_ref and world.pos == (0, 0)
+
+
+def test_dialogue_between_world_frames_preserves_drift_confirmation(tmp_path):
+    world, shifted, frame = _drift_world(tmp_path)
+
+    world.observe_after(shifted, frame, False, "room", SIZE, 2)
+    drift_ref = world.drift_ref
+    assert world.observe_after({**shifted, "screen": "dialogue"}, frame, False, "room", SIZE, 3) is None
+    assert world.drift == (-1, 0) and world.drift_ref is drift_ref and world.pos == (0, 0)
+    assert world.observe_after(shifted, frame, False, "room", SIZE, 4) == (-1, 0)
+    assert world.pos == (-1, 0) and world.drift is None and world.drift_ref is None
+
+
+def test_modal_world_frame_does_not_change_pending_drift(tmp_path):
+    world, shifted, frame = _drift_world(tmp_path)
+
+    world.observe_after(shifted, frame, False, "room", SIZE, 2)
+    drift_ref = world.drift_ref
+    modal = {"name": "Text box", "kind": "dialogue_box", "at": [.5, .9]}
+    with_modal = {**shifted, "entities": [*shifted["entities"], modal]}
+    assert world.observe_after(with_modal, frame, False, "room", SIZE, 3) is None
+    assert world.drift == (-1, 0) and world.drift_ref is drift_ref and world.pos == (0, 0)
 
 
 def test_tiers_preserve_transient_interest_and_promote_offscreen_text_names(tmp_path):
@@ -802,7 +972,7 @@ def test_anchor_stand_in_applies_only_while_anchor_unknown(tmp_path):
     _, tiles, _ = world.before(per, "room", "room", SIZE, 2)
     assert tiles[1] not in world.actor_tiles and tiles[2] in world.actor_tiles
 
-def test_probe_locks_after_a_move_and_here_flag_uses_tile_facts(tmp_path, monkeypatch):
+def test_probe_locks_after_a_move(tmp_path, monkeypatch):
     from agent import world as world_module
     from agent.skills import Ctx
     from tests.agent.fakes import StubModel
@@ -813,7 +983,6 @@ def test_probe_locks_after_a_move_and_here_flag_uses_tile_facts(tmp_path, monkey
     mem.upsert("tiles", {"id": "room@0,1", "place": "room", "x": 0, "y": 1,
                          "floor": True, "blocked": [], "pushed": [], "exit": None, "step": 1})
     world.self_spot = [.5, .5]  # legacy spot is present but has no motion evidence
-    assert world.here_flag() == "here: blocked RIGHT; open DOWN; untried UP, LEFT; self unlocked"
     original = world_module.press
 
     def lock_after_press(ctx, direction):
@@ -1032,19 +1201,6 @@ def test_view_exit_lines_say_status_and_the_dead_end_line_names_the_through_exit
     assert "E at (1,2) not an exit: hatch (walked into 3×, steps 104–107)" in c and "E at (0,0) LEFT -> Room B used 1×" in c
     assert "Everything unexplored from here is through" not in c  # its own unverified exit is unexplored ground
 
-def test_here_flag_lists_failed_button_combos_and_drops_them_from_untried(tmp_path):
-    mem = Memory(tmp_path); world = World(mem, 16); world.current_place = "room"
-    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0,
-                         "floor": True, "blocked": [], "pushed": [], "exit": None, "step": 1})
-    fails = {"room|buttons|up": {"n": 4, "why": "x", "step": 9, "act": "buttons UP A"},
-             "other|buttons|up": {"n": 1, "why": "x", "step": 10, "act": "buttons UP"}}
-    base = world.here_flag()
-    assert base == "here: blocked none; open none; untried UP, DOWN, LEFT, RIGHT; self unlocked"
-    assert world.here_flag({}) == base
-    flag = world.here_flag(fails)
-    assert "untried DOWN, LEFT, RIGHT;" in flag and "failed here: UP A x4; self unlocked" in flag
-
-
 def test_open_screen_edges_count_unseen_cells_past_them_until_seen(tmp_path):
     from PIL import Image, ImageDraw
     from agent.world import _open_edge, open_cells
@@ -1055,6 +1211,50 @@ def test_open_screen_edges_count_unseen_cells_past_them_until_seen(tmp_path):
     assert edge["LEFT"] == [] and edge["RIGHT"] == list(range(9)) and edge["UP"] == edge["DOWN"] == list(range(1, 10))
     mem = Memory(tmp_path); mem.upsert("seen", {"id": "p", "cells": ["5,0"], "open": ["5,0", "5,1"]})
     assert open_cells(mem, "p") == {"5,1"}
+
+
+def test_explore_dirs_routes_to_open_cells_and_extends_half_a_view(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    mem.upsert("seen", {"id": "room", "cells": [], "open": ["2,0", "0,-3"]})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+
+    routes = world.explore_dirs("room")
+
+    assert routes == {"UP": {"dirs": ["UP"] * 7, "to": (0, -3)},
+                      "RIGHT": {"dirs": ["RIGHT"] * 7, "to": (2, 0)}}
+    assert World(mem, None).explore_dirs("room") == {}
+
+
+def test_explore_dirs_routes_to_seen_boundary_and_extends(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    floor = {(0, 0), (1, 0), (2, 0)}
+    walls = {(x + dx, y + dy) for x, y in floor for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))} - floor - {(3, 0)}
+    for x, y in floor | walls:
+        mem.upsert("tiles", {"id": f"room@{x},{y}", "place": "room", "x": x, "y": y,
+                             "floor": (x, y) in floor, "blocked": [], "pushed": [], "exit": None, "step": 1})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+
+    routes = world.explore_dirs("room")
+
+    assert routes == {"RIGHT": {"dirs": ["RIGHT"] * 8, "to": (3, 0)}}
+
+
+def test_record_view_counts_only_new_seen_cells(tmp_path):
+    from PIL import Image
+
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    world = World(mem, 16); frame = Image.new("RGB", (160, 144), "black")
+    per = {"screen": "world", "entities": []}
+
+    world._record_view(per, frame, False, "room", (160, 144), 1, [.5, .5], {})
+    assert world.novel == 90
+    world._record_view(per, frame, False, "room", (160, 144), 2, [.5, .5], {})
+    assert world.novel == 0
+    world.pos = (1, 0)
+    world._record_view(per, frame, False, "room", (160, 144), 3, [.5, .5], {})
+    assert world.novel == 9
+    world._record_view({"screen": "menu", "entities": []}, frame, False, "room", (160, 144), 4, [.5, .5], {})
+    assert world.novel == 0
 
 
 SYMMETRIES = [lambda x, y: (x, y), lambda x, y: (y, x), lambda x, y: (-x, y), lambda x, y: (x, -y),
@@ -1124,6 +1324,23 @@ def test_plan_memory_target_stands_on_a_free_tile_beside_it_and_faces_it(tmp_pat
     assert (visited[-1][0] + DIRS[facing][0], visited[-1][1] + DIRS[facing][1]) == tile
 
 
+def test_beside_routes_to_free_neighbor_of_solid_block(tmp_path):
+    from agent.space import DIRS
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    block = {(x, y) for x in range(1, 4) for y in range(0, 2)}
+    free = {(-2, 0), (-1, 0), (0, 0), (1, -1), (2, -1), (3, -1), (1, 2), (2, 2), (3, 2), (4, 0), (4, 1)}
+    _rooms(mem, "room", free)
+    world = World(mem, 16); world.current_place = "room"; world.pos = (-2, 0)
+
+    found = world.beside("room", world.pos, (1, 0))
+
+    assert found is not None
+    stand, facing, dirs = found
+    assert stand in free and stand not in block
+    assert (stand[0] + DIRS[facing][0], stand[1] + DIRS[facing][1]) == (1, 0)
+    assert _walk(world.pos, dirs)[-1] == stand
+
+
 def test_plan_ignores_actors_of_another_place_on_later_legs(tmp_path):
     from agent.space import mark_exit
     mem = Memory(tmp_path); place(mem, "room", "room"); place(mem, "other", "other")
@@ -1160,3 +1377,48 @@ def test_travel_leg_that_cuts_into_another_place_is_done_and_left_open_for_reide
     world = World(mem, 16); world.current_place = "out"
     result = world.travel(Ctx(GridEnv(), StubModel([]), 16), [{"place": "out", "dirs": ["UP", "RIGHT"], "push": None}], 3)
     assert result.status == "done" and result.failure is None and world._travel_open and world._travel_cut
+
+
+def _remembered_scene(tmp_path, cells):
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    _rooms(mem, "room", cells)
+    entity(mem, "fern", "fern", "room", (1, 0))  # reachable: stands on (0, 0)
+    entity(mem, "rock", "rock", "room", (0, 2))  # every neighbour is wall
+    for x, y in ((0, 1), (0, 3), (-1, 2), (1, 2)):
+        mem.upsert("tiles", {"id": f"room@{x},{y}", "place": "room", "x": x, "y": y, "floor": False, "blocked": [], "pushed": [], "exit": None, "step": 1})
+    world = World(mem, 16); world.current_place, world.pos = "room", (-2, 0)
+    return mem, world, {"screen": "world", "text": [], "entities": []}
+
+
+def test_offered_remembered_rows_resolve_and_plan(tmp_path):
+    mem, world, per = _remembered_scene(tmp_path, {(-2, 0), (-1, 0), (0, 0), (1, 0)})
+    opts = world.options(per, "room", {}, 5, targets=("thing:fern",))  # an off-screen static thing with no history is offered only as a goal
+    labels = [o["label"] for o in opts]
+
+    assert not any(label.startswith("go to rock") for label in labels)
+    assert any(label.startswith("go to fern") for label in labels)
+    for o in opts:
+        if o["action"] and o["action"].get("go_to") not in (None, "unexplored"):  # explore rows target a direction, not a ref
+            assert world.reachable(o["action"]["go_to"], per, "room")
+
+
+def test_actor_in_the_way_keeps_a_remembered_row(tmp_path):
+    mem, world, per = _remembered_scene(tmp_path, {(-2, 0), (-1, 0), (0, 0), (1, 0)})
+    world.actor_tiles = frozenset({(-1, 0)})  # the only corridor is held by an actor
+
+    assert any(o["label"].startswith("go to fern") for o in world.options(per, "room", {}, 5, targets=("thing:fern",)))
+    assert world.reachable("thing:fern", per, "room") and world.actor_tiles == frozenset({(-1, 0)})
+
+
+def test_tied_exit_names_are_no_ref_but_list_candidates_and_route_through_their_door(tmp_path):
+    mem = Memory(tmp_path); place(mem, "p_tiled", "tiled room"); place(mem, "p_room", "room")
+    entity(mem, "e_exit_stairs", "exit: stairs", "p_tiled", (4, -4)); entity(mem, "e_exit_stairs_2", "exit: stairs", "p_room", (0, 0))
+    mem.upsert("tiles", {"id": "p_tiled@3,-4", "place": "p_tiled", "x": 3, "y": -4, "floor": True, "blocked": [], "pushed": ["RIGHT"],
+                         "exit": {"dir": "RIGHT", "to": "p_room", "arrive": [0, 0], "src": "observed"}, "step": 1})
+    world = World(mem, 16)
+
+    assert world.ref("exit: stairs") is None
+    assert world.ties("exit: stairs") == [("thing:e_exit_stairs", "tiled room"), ("thing:e_exit_stairs_2", "room")]
+    assert world.ties("door") == []
+    assert world.exit_route("thing:e_exit_stairs") == ("place:p_tiled", "place:p_room")
+    assert world.exit_route("thing:e_exit_stairs_2") is None

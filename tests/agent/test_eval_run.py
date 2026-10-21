@@ -19,7 +19,7 @@ def test_eval_run_metrics_and_excludes_candidates(tmp_path):
     ]
     trace = [
         {"step": 1, "place": "p26", "frame": "same.png", "frame_hash": "h1", "choice": {"verb": "approach", "target": "door"}, "verdict": "miss"},
-        {"step": 2, "place": "p26", "frame": "same.png", "frame_hash": "h1", "choice": {"verb": "approach", "target": "door"}, "verdict": "miss",
+        {"step": 2, "place": "p26", "frame": "same.png", "frame_hash": "h1", "choice": {"verb": "approach", "target": "door"}, "verdict": "surprise",
          "scene_cut": True, "next_place": "p25",
          "outcome": {"effects": ["screen_changes"], "basis": {"screen_changes": "pixel"}}},
         {"step": 3, "place": "p25", "frame": "next.png", "frame_hash": "h2", "choice": {"verb": "advance", "target": "text"}, "verdict": "hit",
@@ -29,7 +29,9 @@ def test_eval_run_metrics_and_excludes_candidates(tmp_path):
          "scene_cut": True, "next_place": "p28",
          "outcome": {"effects": ["screen_changes"], "basis": {"screen_changes": "pixel"}}},
         {"step": 5, "place": "p28", "frame": "lab.png", "choice": {"verb": "interact", "target": "Oak"}, "verdict": "hit"},
-        {"step": 6, "place": "candidate", "frame": "candidate.png", "choice": {"verb": "wait", "target": ""}, "verdict": "hit"},
+        {"step": 6, "place": "candidate", "frame": "candidate.png", "frame_hash": "h4", "choice": {"verb": "wait", "target": ""}, "verdict": "failed"},
+        {"step": 7, "place": "candidate", "frame": "candidate.png", "frame_hash": "h4", "choice": {"verb": "wait", "target": ""}, "verdict": "no_change"},
+        {"step": 8, "place": "candidate", "frame": "candidate.png", "frame_hash": "h4", "choice": {"verb": "wait", "target": ""}, "verdict": "hit"},
     ]
     truth = [
         {"step": 1, "map": "0x26", "party": 0}, {"step": 2, "map": "0x26", "party": 0},
@@ -58,13 +60,33 @@ def test_eval_run_metrics_and_excludes_candidates(tmp_path):
     assert result["places_matched"] is True
     assert result["place_mapping"]["Red's house 2F"]["place"] == "p26"
     assert result["m1_starter"] is True and result["steps_to_starter"] == 4
-    assert result["prediction_accuracy"]["overall"] == 0.5
-    assert result["repeated_mistakes"]["count"] == 1
+    assert result["repeated_mistakes"]["count"] == 3
     assert all(result["edges_found"].values())
     assert result["knowledge_game_text"] == 10
     assert result["poison_rate"] == {"refuted_model_claims": 1, "model_claims": 2, "rate": 0.5}
     assert result["cost"]["http_attempts"] == 2
     assert result["m1_gate_pass"] is True
+
+
+def test_novel_blocked_repeats_ignore_frame_hash_and_success_clears(tmp_path):
+    run = tmp_path / "repeats"
+    write(run / "trace.jsonl", [
+        {"step": s, "place": "room", "frame_hash": f"frame-{s}", "verdict": "progress",
+         "choice": {"verb": "approach", "target": "renamed" if s > 1 else "door", "intent": "room|exit"},
+         "skill": {"status": "blocked" if s < 3 else "done"}}
+        for s in range(1, 5)])
+    assert evaluate(run)["repeated_mistakes"]["count"] == 2
+
+
+def test_verified_trace_edge_counts_without_legacy_place_edges(tmp_path):
+    run = tmp_path / "edge"
+    write(run / "memory" / "places.jsonl", [{"id": p, "state": "place"} for p in ("up", "down")])
+    write(run / "trace.jsonl", [
+        {"step": 1, "place": "up", "next_place": "down", "scene_cut": True, "verified_edge": True,
+         "outcome": {"effects": ["place_changes"], "basis": {"place_changes": "pixel"}}},
+        {"step": 2, "place": "down"}])
+    write(run / "truth.jsonl", [{"step": 1, "map": "0x26"}, {"step": 2, "map": "0x25"}])
+    assert evaluate(run)["edges_found"]["0x26->0x25"] is True
 
 
 def test_rcr_scorecard_uses_recorded_sprite_history_prompts_and_settlement(tmp_path):
@@ -157,6 +179,17 @@ def gate_run(run, steps, acquired_after):
     write(run / "memory" / "knowledge.jsonl", [{"id": f"k{i}", "src": "game_text"} for i in range(10)])
     write(run / "trace.jsonl", trace)
     write(run / "truth.jsonl", truth)
+
+
+def test_preset_names_and_legacy_names_pass_only_when_different(tmp_path):
+    for player, rival, expected in (("RED", "BLUE", True), ("GARY", "JOHN", True),
+                                    ("RED", "RED", False), ("HAND", "BLUE", True)):
+        run = tmp_path / f"{player}-{rival}"
+        gate_run(run, 6, 5)
+        rows = [dict(row, player_name=player, rival_name=rival)
+                for row in map(json.loads, (run / "truth.jsonl").read_text().splitlines())]
+        write(run / "truth.jsonl", rows)
+        assert evaluate(run)["m1_gate_pass"] is expected
 
 
 def test_starter_steps_uses_before_action_truth_and_terminal_row(tmp_path):
@@ -407,7 +440,7 @@ def test_from_step_scopes_battles_and_calls_but_keeps_starter_progress(tmp_path)
     assert resumed["steps_to_starter"] == 0
 
 
-def test_e4_metrics_and_offline_repredict_preserve_chooser_guess(tmp_path):
+def test_e4_metrics_preserve_other_evaluator_results(tmp_path):
     run = tmp_path / "e4"
     trace = [
         {"step": 1, "place": "p", "frame_hash": "same", "wake": "periodic", "task": "goal",
@@ -415,7 +448,6 @@ def test_e4_metrics_and_offline_repredict_preserve_chooser_guess(tmp_path):
          "outcome": {"effects": ["place_changes"], "basis": {"place_changes": "pixel"}, "to": "p2"}},
         {"step": 2, "place": "p", "frame_hash": "same", "task": "goal",
          "choice": {"verb": "approach", "target": "door", "id": "door1"},
-         "pred": {"basis": "instance", "id": "future", "effect": "screen_changes", "detail": None},
          "skill": {"status": "done"},
          "outcome": {"effects": ["place_changes"], "basis": {"place_changes": "pixel"}, "to": "p2"}},
         {"step": 3, "place": "p2", "frame_hash": "other",
@@ -441,13 +473,9 @@ def test_e4_metrics_and_offline_repredict_preserve_chooser_guess(tmp_path):
         {"id": "table1", "kind": "furniture", "name": "Table", "place": "p", "first": 3, "last": 3}])
     write(run / "memory" / "tasks.jsonl", [{"id": "planned-goal", "plan_step": 1, "status": "active"}])
     write(run / "memory" / "patterns.jsonl", [{"id": "pat1", "state": "promoted"}])
-    write(run / "chooser.jsonl", [{"step": 2, "choice": {"effect": "no_change", "detail": None}},
-                                   {"step": 5, "choice": {"effect": "screen_changes", "detail": None}}])
-
     before_done = evaluate(run)
     write(run / "memory" / "tasks.jsonl", [{"id": "planned-goal", "plan_step": 1, "status": "done"}])
-    full = evaluate(run, repredict=True)
-    hidden = evaluate(run, repredict=True, hide_memory=True)
+    full = evaluate(run)
 
     assert full["doors_verified"] == 1
     assert full["patterns_promoted"] == 1
@@ -455,9 +483,6 @@ def test_e4_metrics_and_offline_repredict_preserve_chooser_guess(tmp_path):
     assert before_done["reflection_usefulness"]["goals_completed"] == 0
     assert full["repeat_sequences"] == {"length": 2, "count": 0}
     assert full["reflection_usefulness"] == {"plan_calls": 1, "goals_completed": 1}
-    assert (full["acc_first"], full["acc_repeat"], full["n_first"], full["n_repeat"]) == (None, 1.0, 0, 1)
-    assert hidden["acc_repeat"] == 0.0 and hidden["n_repeat"] == full["n_repeat"]
-    assert hidden["n"] == full["n"] == 1 and full["excluded"] == 5
 
 
 def test_repeat_sequences_count_repeated_verified_action_pairs(tmp_path):

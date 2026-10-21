@@ -1,6 +1,6 @@
 import json
 
-from agent.memory import Memory, conf
+from agent.memory import TRANSIENT, Memory, conf, normalize_kind
 
 
 def test_upsert_restart_replay_and_unknown_store(tmp_path):
@@ -33,16 +33,15 @@ def test_places_cut_mints_and_modal_keeps_place(tmp_path):
     assert mem.get("places", a)["state"] == "place"
 
 
-def test_run_start_placeholder_becomes_world_place_without_cut(tmp_path):
+def test_first_map_is_minted_and_the_run_start_place_keeps_only_pre_map_screens(tmp_path):
     mem = Memory(tmp_path)
     placeholder = mem.match_place({"screen": "dialogue"}, 1, prev=None, cut=True)
     assert mem.get("places", placeholder).get("screen") is None
 
     place = mem.match_place({"screen": "world", "entities": []}, 2, prev=placeholder, cut=False)
 
-    assert place == placeholder
-    assert mem.get("places", place)["screen"] == "world"
-    assert len(mem.rows("places")) == 1
+    assert place != placeholder and mem.get("places", place)["screen"] == "world" and mem.arrival == (place, (0, 0))
+    assert mem.get("places", placeholder).get("screen") is None  # title and intro records never become things of the first map
 
 
 def test_identity_kind_drift_edit_distance_tie_and_recurring(tmp_path):
@@ -72,8 +71,12 @@ def test_position_identity_relabels_co_visible_things_and_keeps_tracks(tmp_path)
 
     frame = {"entities": [{"name": "post", "kind": "object"}, {"name": "barrel", "kind": "object"}]}
     pair = mem.observe(frame, "q", 1, {0: (4, 4), 1: (4, 4)})
-    assert pair[0] != pair[1]
-    assert mem.observe(frame, "q", 2, {0: (4, 4), 1: (4, 4)}) == pair
+    assert pair[0] == pair[1] and len(mem.rows("entities")) == 2  # a tile holds one static thing: the co-visible second label is projection noise
+    assert mem.observe(frame, "q", 2, {0: (4, 4), 1: (4, 4)}) == pair and "barrel" in mem.get("entities", pair[0])["aliases"]
+    two = {"entities": [{"name": "post", "kind": "object"}, {"name": "sign", "kind": "object"}]}
+    sign = mem.observe(two, "q", 3, {0: (4, 4), 1: (5, 4)})[1]
+    assert mem.observe(two, "q", 4, {0: (4, 4), 1: (4, 4)}) == {0: pair[0], 1: pair[0]}  # both on one tile in one frame: one thing, not the neighbour's record
+    assert tuple(mem.get("entities", sign)["tile"]) == (5, 4)  # the neighbour keeps its tile
 
     actor = mem.observe({"entities": [{"name": "guard", "kind": "npc"}]}, "r", 1, {0: (0, 0)})[0]
     assert mem.observe({"entities": [{"name": "person", "kind": "npc"}]}, "r", 5, {0: (2, 0)})[0] == actor
@@ -81,6 +84,25 @@ def test_position_identity_relabels_co_visible_things_and_keeps_tracks(tmp_path)
     assert mem.observe({"entities": [{"name": "player", "kind": "player"}]}, "s", 2,
                        {0: (8, 8)}, {0: track})[0] == track
     assert mem.get("entities", track)["kind"] == "npc"
+
+
+def test_normalize_kind_folds_spaces_and_ui_and_marks_transient_kinds():
+    assert normalize_kind("dialogue box") == "dialogue_box" and normalize_kind("UI") == "ui_element" and normalize_kind("menu items") == "menu_item"
+    assert {"dialogue_box", "ui_element", "menu_item"} <= TRANSIENT
+
+
+def test_exit_and_wall_on_one_tile_are_two_things(tmp_path):
+    mem = Memory(tmp_path)
+    ids = mem.observe({"entities": [{"name": "stone wall", "kind": "scenery"}, {"name": "exit: path", "kind": "exit"}]}, "p", 1, {0: (3, 3), 1: (3, 3)})
+    wall = ids[0]
+    assert ids[0] != ids[1]
+    assert not any("exit" in k for k in mem.get("entities", wall)["kinds"] + mem.get("entities", wall)["aliases"])
+
+
+def test_exit_landing_on_a_wall_tile_does_not_join_the_wall(tmp_path):
+    mem = Memory(tmp_path)
+    wall = mem.observe({"entities": [{"name": "stone wall", "kind": "scenery"}]}, "p", 1, {0: (3, 3)})[0]
+    assert mem.observe({"entities": [{"name": "exit: path", "kind": "exit"}]}, "p", 2, {0: (3, 3)})[0] != wall
 
 
 def test_tile_identity_survives_scrolling_and_separates_same_name(tmp_path):
@@ -217,7 +239,7 @@ def test_revisit_recognised_by_stored_view_with_tile_scroll(tmp_path):
     mem.remember_view(up, (0, 0), view(0, 0))
     down = mem.match_place({"screen": "world", "entities": [{"name": "table", "kind": "object"}]}, 2, prev=up, cut=True,
                            frame=Image.fromarray(rng.integers(1, 4, (144, 160), dtype=np.uint8) * 80), tile_px=16)
-    assert down != up and mem.arrival is None
+    assert down != up and mem.arrival == (down, (0, 0))  # a new place starts where you stand
     # back upstairs, one tile right of the stored view, perceiver names differ: pixels still say it's `up`
     back = mem.match_place({"screen": "world", "entities": [{"name": "machine", "kind": "object"}]}, 3, prev=down, cut=True,
                            frame=view(1, 0), tile_px=16)
@@ -341,3 +363,30 @@ def test_new_record_is_logged_with_the_records_it_did_not_match(tmp_path):
     rows = [json.loads(line) for line in (tmp_path / "mints.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["name"] for r in rows] == ["girl", "girl"]
     assert rows[1]["near"][0]["name"] == "girl" and rows[1]["near"][0]["tile_d"] == 7 and rows[1]["near"][0]["name_d"] == 0
+
+
+def test_normalize_kind_folds_spaces_and_ui():
+    from agent.memory import normalize_kind
+    assert normalize_kind("dialogue box") == "dialogue_box"
+    assert normalize_kind("Menu Items") == "menu_item"
+    assert normalize_kind("ui") == "ui_element"
+    assert normalize_kind("exit: door") == "exit"
+
+
+def test_exit_perception_never_joins_a_wall_on_its_tile(tmp_path):
+    from agent.memory import normalize_kind
+    mem = Memory(tmp_path)
+    wall = {"name": "stone wall", "kind": "wall", "at": [.5, .5]}
+    wall_id = mem.observe({"entities": [wall]}, "p", 1, {0: (3, 3)})[0]
+
+    both = mem.observe({"entities": [dict(wall), {"name": "exit: path", "kind": "exit", "at": [.5, .5]}]}, "p", 2, {0: (3, 3), 1: (3, 3)})
+    assert both[0] == wall_id and both[1] != wall_id
+    record = mem.get("entities", wall_id)
+    assert not any(str(a).casefold().startswith("exit:") for a in record.get("aliases", []))
+    assert "exit" not in [normalize_kind(k) for k in record.get("kinds", [])]
+
+    assert mem.observe({"entities": [{"name": "exit: path", "kind": "exit", "at": [.5, .5]}]}, "p", 3, {0: (3, 3)}) == {0: both[1]}
+
+    other = Memory(tmp_path / "wall_only")
+    other_wall = other.observe({"entities": [wall]}, "p", 1, {0: (3, 3)})[0]
+    assert other.observe({"entities": [{"name": "exit: path", "kind": "exit", "at": [.5, .5]}]}, "p", 2, {0: (3, 3)})[0] != other_wall
