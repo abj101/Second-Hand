@@ -82,8 +82,8 @@ class Notebook:
                 return f"why must cite game-text keys, newest: {', '.join(newest)}" if newest else "why must cite game-text keys, none heard yet"
             if sum(q.get("status") == "open" for q in quests) >= MAX_OPEN: return "maximum open quests reached"
             target = op_data.get("target")
-            resolved = self._resolve(target) if target is not None else None
-            if target is not None and resolved is None: return self._no_target(target)
+            resolved = self._resolve(target) if target is not None else None  # an add whose target names nothing known keeps its text and why: the quest just has no target
+            if target is not None and resolved is None and self.ties(target): return self._no_target(target)
             value = {"key": key, "text": text, "why": refs, "target": resolved,
                      "status": "open", "opened": step, "closed": None, "reason": None}
             quests.append(value)
@@ -156,16 +156,22 @@ class Notebook:
                  "who": self.canon(who) if who else None}
         self.data["text"].append(value)
         events = [{"step": step, "op": "text", "value": value}]
+        events.extend(self.talked(step, who))
+        self._save(events)
+        return key
+
+    def talked(self, step: int, who) -> list[dict]:
+        who = self.canon(who) if who else None
+        events = []
         for quest in self.data["quests"]:
             target = quest.get("target")
             since = quest.get("retargeted") or quest.get("opened")
-            if quest.get("status") != "open" or not target or value["who"] is None or target.partition(":")[0] != "thing": continue
-            if self.canon(target) != value["who"] or (type(since) is int and step < since): continue
+            if quest.get("status") != "open" or not target or who is None or target.partition(":")[0] != "thing": continue
+            if self.canon(target) != who or (type(since) is int and step < since): continue
             quest.update(status="done", closed=step, reason="talked", by="observe")
             self._heard_closed.append(quest["key"])
             events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
-        self._save(events)
-        return key
+        return events
 
     def observe(self, step: int, place: str | None) -> list[str]:
         """Close place quests on arrival (here changed to the target) after the target was set; heard closures come first. Crossings are kept for _close_crossed."""
@@ -276,7 +282,14 @@ class Notebook:
             lines.append(f"- {q['key']} \"{q['text']}\": {q.get('status')} at step {q.get('closed')} — {self._evidence(q)}{retarget}")
         lines.append("Game text:")
         lines.extend(self._text_line(row) for row in cited)
-        lines.extend(self._text_line(row, 160) for row in recent if row.get("key") not in cited_keys)
+        uncited = [row for row in recent if row.get("key") not in cited_keys]
+        whole, total = 0, 0
+        for row in reversed(uncited):  # newest first: whole while the total stays within 1000 characters; the rest keep the 160 cut
+            total += len(self._text_line(row))
+            if total > 1000: break
+            whole += 1
+        cut = len(uncited) - whole
+        lines.extend(self._text_line(row) if i >= cut else self._text_line(row, 160) for i, row in enumerate(uncited))
         return "\n".join(lines)
 
     def render_focus(self, label) -> str:
@@ -293,12 +306,13 @@ class Notebook:
                                  f" (done when: {label(target)} speaks to you)")
                 else: done_when = f" (done when: you enter {label(target)})"
             lines.extend([f"Goal: {quest['text']}{done_when}", "Because:"])
-            lines.extend(
-                f"{row.get('speaker') or 'text'}, step {row.get('step', '?')}: \"{row.get('text', '')}\""[:160]
-                for row in self._game_text_for([quest])[:3]
-            )
+            rows = self._game_text_for([quest])[:3]
         else:
             lines.extend(["Goal: (none)", "Because:"])
-        lines.append("Recent:")
-        lines.extend(f"- step {entry.get('step')}: {entry.get('text')}"[:120] for entry in self.log[-4:])
-        return "\n".join(lines)
+            rows = []
+        text = lambda row, limit: f"{row.get('speaker') or 'text'}, step {row.get('step', '?')}: \"{row.get('text', '')}\""[:limit]
+        newest = max(rows, key=lambda row: row.get("step", 0), default=None)
+        cited = [text(row, None if row is newest else 160) for row in rows]  # newest whole while the focus block stays within 600 characters
+        tail = ["Recent:"] + [f"- step {entry.get('step')}: {entry.get('text')}"[:120] for entry in self.log[-4:]]
+        if len("\n".join(lines + cited + tail)) > 600: cited = [text(row, 160) for row in rows]
+        return "\n".join(lines + cited + tail)

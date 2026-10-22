@@ -6,7 +6,7 @@ from agent.brief import GENERAL, _load, load_brief
 from agent.decide import Choice
 from agent.memory import _key
 from agent.notebook import Notebook
-from agent.observer import _blank, cut, for_model, wait_settled
+from agent.observer import _blank, cut, for_model, snap, wait_settled
 from agent.perceive import perceive
 from agent.plan import plan
 from agent.predict import PRED, effects, result as action_result
@@ -156,7 +156,10 @@ class Loop:
             results = self.notebook.apply_ops(p.ops, self.step_no + 1, p.why)
             if p.ops and self.notebook.focus is None and any(r["result"] != "ok" or r["op"] in ("done", "drop") for r in results):
                 p = plan(self.model, "no open quest", self.notebook, self.world.view("", place), per.get("text", []), recent)
-                results += self.notebook.apply_ops(p.ops, self.step_no + 1, p.why)
+                more = self.notebook.apply_ops(p.ops, self.step_no + 1, p.why); results += more
+                if p.ops and self.notebook.focus is None and all(r["result"] == "ok" for r in more):  # ok, but its quest was already accomplished
+                    p = plan(self.model, "no open quest", self.notebook, self.world.view("", place), per.get("text", []), recent)
+                    results += self.notebook.apply_ops(p.ops, self.step_no + 1, p.why)
             changed = any(r["result"] == "ok" for r in results)
             if trigger.startswith("stuck:"): self.stuck.replanned(changed)
             self.last_plan = self.step_no + 1
@@ -190,10 +193,20 @@ class Loop:
             affs.append({"verb": "buttons", "target": " ".join(action["buttons"])}); targets.append(None); intents.append(self._fail_key(place, "buttons", affs[-1]["target"])); i = len(affs) - 1
         if action and "thing" in action:
             n, verb = action["thing"], action.get("verb")
-            if type(n) is int and 0 <= n < len(per.get("entities", [])) and verb in ("approach", "interact", "select", "click"):
-                entity = per["entities"][n]
+            ident, entity = None, None
+            if type(n) is int and 0 <= n < len(per.get("entities", [])):
+                entity, ident = per["entities"][n], self.world.entity_ids.get(n)
+            elif isinstance(n, str) and n.startswith("thing:"):
+                ref = self.world.canon(n)
+                if ref and ref.startswith("thing:"):
+                    ident = ref.partition(":")[2]; row = self.mem.get("entities", ident)
+                    if row and row.get("place") == place and row.get("status") != "gone":
+                        anchor = snap(self.world.pa, self.world.size, self.tile_px) if row.get("tile") and self.world.pa and self.tile_px and self.world.size else None
+                        at = [anchor[i] + (row["tile"][i] - self.world.pos[i]) * self.tile_px / self.world.size[i] for i in (0, 1)] if anchor else None
+                        entity = {**row, "at": at}
+            if entity and verb in ("approach", "interact", "select", "click"):
                 aff = {"verb": verb, "target": entity.get("name", ""), "at": entity.get("at")}
-                affs.append(aff); targets.append((ident := self.world.entity_ids.get(n))); intents.append(self._fail_key(place, verb, aff["target"], ref=f"thing:{ident}" if ident else None)); i = 0
+                affs.append(aff); targets.append(ident); intents.append(self._fail_key(place, verb, aff["target"], ref=f"thing:{ident}" if ident else None)); i = 0
                 if verb == "approach":
                     t, act_route, refused = self._approach_route(place, entity, player, proj, intents[-1])
                 elif verb == "interact" and self.tile_px and player and not self.env.pointer:
@@ -272,17 +285,20 @@ class Loop:
         world_exit = bool(scene_cut and next_place != place and cut_dir and per.get("screen") == after_per.get("screen") == "world")
         outcome = effects(per, after_per, skill, place, next_place, place_after_candidate=not world_exit and self.mem.get("places", next_place).get("state") == "candidate", scene_cut=scene_cut and next_place != place)
         route =(getattr(skill, "failure", None) or {}).get("stage") in ("route", "interaction")  # never reached the thing (a route stopped short, a choice refused before any press): no evidence about it
+        said_step, repeated = None, False
         if choice and tid and not route:  # a route that never reached the thing says nothing about it
             new_text = next((t for t in after_per.get("text", []) if t not in per.get("text", [])), "")
             for effect in outcome["effects"]:
                 detail = outcome.get("to") if effect == "place_changes" else new_text if effect == "text_appears" else s["detail"] or effect
                 said = next((r for r in self.mem.rows("relations") if (r.get("s"), r.get("p"), r.get("o")) == (tid, PRED[effect], detail)), None) if effect == "text_appears" else None
                 said_step = said["step"] if said else None  # relate() updates the stored row in place
+                repeated |= said_step is not None
                 rel = self.mem.relate(tid, PRED[effect], str(detail or ""),
                     src=outcome["basis"].get(effect, "model"), step=self.step_no + 1,
                     hit=True if outcome["basis"].get(effect) == "pixel" else None,
                     verb=aff["verb"])
-                if said_step is not None: self.mem.upsert("relations", {**rel, "why": f"says the same as before (step {said_step})"})  # a note on the says row, not a new relation kind
+                if said_step is not None:
+                    self.mem.upsert("relations", {**rel, "why": f"says the same as before (step {said_step})"})  # a note on the says row, not a new relation kind
                 if effect == "text_appears":
                     self.conversation["who"] = f"thing:{tid}"  # the dialogue it starts is that thing's
                     entity = self.mem.get("entities", tid)
@@ -316,6 +332,8 @@ class Loop:
         first_visit = (self.mem.get("places", next_place) or {}).get("first") == self.step_no
         novel = bool(closed) or self.world.novel > 0 or verified_edge or (next_place != place and first_visit)
         idle = bool((choice or s.get("pick_key")) and not skill.inputs and skill.status == "done")  # a picked option that sent no input yet "succeeded" did nothing: a failure of that option, so the menu changes (blocked/failed keep their own reason)
+        idle |= bool(choice and skill.status == "done" and next_place == place and not scene_cut and sum((r.get("choice") or {}).get("intent") == intent and r.get("frame_hash") == s["frame_hash"] and r.get("execution") == "done" for r in self.recent) >= 2)  # the same action from the same screen for the third time in five steps changed nothing that lasts
+        idle |= repeated  # this reply said the same thing as before
         v = "progress" if closed else "failed" if idle else action_result(skill.status, outcome["effects"], novel) if choice else "unobservable"
         row["verdict"] = v
         row["tile"], row["drift_fix"] = self.world.pos if self.tile_px else None, list(drift_fix) if drift_fix else None
@@ -344,7 +362,7 @@ class Loop:
                 held = tuple(prior["avoid"]) if reuse else (self.world.pos[0] + DIRS[step_dir][0], self.world.pos[1] + DIRS[step_dir][1]) if step_dir in DIRS else None  # the tile a route stopped at
                 blocker = prior.get("blocker") if reuse else next((r["id"] for r in self.mem.rows("entities") if r.get("place") == place and r.get("tile") and held and tuple(r["tile"]) == held and r["id"] != tid), None) if stage == "route" else None
                 self.cause = failure_cause(intent, f"{verb} {target}".strip(), stage, skill.reason or ("no change" if "no_change" in outcome.get("effects", []) else f"verdict {v}"), held if stage == "route" else None, blocker)
-                f = self.fails.setdefault(intent, {"n": 0}); f.update(n=f["n"] + 1, why=("did nothing" if idle else skill.reason or f"verdict {v}")[:40], step=self.step_no, act=f"{verb} {target}".strip())
+                f = self.fails.setdefault(intent, {"n": 0}); f.update(n=f["n"] + 1, why=("same reply" if repeated else "did nothing" if idle else skill.reason or f"verdict {v}")[:40], step=self.step_no, act=f"{verb} {target}".strip())
                 if stage == "route" and blocker and held and not refused and blocker != tid: f.update(avoid=list(held), blocker=blocker)  # the next route goes around it
                 if thing and not route: self.mem.relate(thing, PRED["no_change"], "", src="observed", step=self.step_no, hit=False, verb=verb)  # the thing itself is contradicted; never deleted
             else:
@@ -495,12 +513,13 @@ class Loop:
             if at <= since: continue
             exits = moved.setdefault(self.world.place_label(src), {})
             exits[via or "unknown"] = exits.get(via or "unknown", 0) + 1
-        def fit(label, items, cap, sep=", "):  # whole entries only, newest first, the line within cap characters
+        def fit(label, items, cap, sep=", "):  # whole entries newest first within cap characters; if none fits, the newest cut with …
             kept, n = [], len(label) + 1
             for item in items:
                 if n + len(item) > cap: break
                 kept.append(item); n += len(item) + len(sep)
-            return f"{label} {sep.join(kept) or ('none' if not items else f'({len(items)} too long)')}"
+            if not kept and items: kept = [items[0][:max(0, cap - len(label) - 2)] + "…"]
+            return f"{label} {sep.join(kept) or 'none'}"
         dump = lambda k, v: f"{k}:{json.dumps(v, ensure_ascii=False, separators=(',', ':'))}"
         lines = [fit("new places:", places[::-1], 60), fit("tried by place:", [dump(k, v) for k, v in reversed(tried.items())], 100),
                  fit("moves:", [dump(k, v) for k, v in reversed(moved.items())], 60), fit("failed attempts:", failed[::-1], 60, "; "),

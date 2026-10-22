@@ -522,9 +522,10 @@ def test_evidence_counts_distinct_world_frames_and_restores_seen_entities(tmp_pa
     assert mem.get("entities", ident)["misses"] == 3 and mem.get("entities", ident)["status"] == "stale"
     world.observe_after({"screen": "world", "entities": [player, item]}, Image.new("RGB", (160, 144), "black"), False, "room", (160, 144), 7)
     assert mem.get("entities", ident)["status"] == "seen" and mem.get("entities", ident)["misses"] == 0
-    for step, color in zip(range(8, 12), ("white", "orange", "cyan", "gray")):
+    for step, color in zip(range(8, 14), ("white", "orange", "cyan", "gray", "pink", "brown")):
         world.observe_after({"screen": "world", "entities": [player]}, Image.new("RGB", (160, 144), color), False, "room", (160, 144), step)
-    assert mem.get("entities", ident)["misses"] == 4 and mem.get("entities", ident)["status"] == "gone"
+    assert mem.get("entities", ident)["misses"] == 6 and mem.get("entities", ident)["status"] == "stale"
+    assert any(o["ref"] == f"thing:{ident}" for o in world.options({"screen": "world", "entities": [player]}, "room", {}, 13, targets=[f"thing:{ident}"]))
 
 
 def test_seen_cells_union_the_full_view_rectangles(tmp_path):
@@ -722,6 +723,30 @@ def test_exact_thing_name_precedes_legend_symbol(tmp_path):
     assert world.ref("B") == "thing:a" and world.ref("Thing B") == "thing:b"
 
 
+def test_called_thing_name_resolves_and_ties(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    entity(mem, "scientist", "scientist", "room", (0, 0))
+    mem.upsert("entities", {**mem.get("entities", "scientist"), "called": "OAK"})
+    world = World(mem, 16)
+
+    assert world.ref("OAK") == world.ref("oak") == "thing:scientist"
+
+    entity(mem, "scientist_2", "scientist", "room", (1, 0))
+    mem.upsert("entities", {**mem.get("entities", "scientist_2"), "called": "OAK"})
+    assert {ident for ident, _ in world.ties("oak")} == {"thing:scientist", "thing:scientist_2"}
+
+
+def test_name_shared_across_places_resolves_to_the_one_here(tmp_path):
+    mem = Memory(tmp_path); place(mem, "town", "Town"); place(mem, "lab", "Lab")
+    for ident, at in (("e_oak", "town"), ("e_customer", "lab")):
+        entity(mem, ident, "man", at, (0, 0)); mem.upsert("entities", {**mem.get("entities", ident), "called": "OAK"})
+    world = World(mem, 16); world.current_place = "lab"
+
+    assert world.ref("OAK") == "thing:e_customer" and world.ties("OAK") == []
+    entity(mem, "e_oak_2", "man", "lab", (1, 0)); mem.upsert("entities", {**mem.get("entities", "e_oak_2"), "called": "OAK"})
+    assert world.ref("OAK") is None and len(world.ties("OAK")) == 3
+
+
 def test_world_view_lists_all_place_exits_before_any_other_place_things(tmp_path):
     mem = Memory(tmp_path); place(mem, "here", "Atrium")
     for name in ("North", "South", "West"):
@@ -787,11 +812,11 @@ def test_loop_act_uses_world_facts_active_quests_and_labels(tmp_path, monkeypatc
     mem.upsert("tiles", {"id": "home@0,0", "place": "home", "x": 0, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": {"dir": "RIGHT", "to": "p_world", "arrive": [1, 0]}, "step": 1})
     entity(mem, "chest", "Chest", "home", [1, 0]); mem.upsert("entities", {**mem.get("entities", "chest"), "tier": "landmark"})
     entity(mem, "oak", "Oak", "home", [2, 0]); mem.upsert("entities", {**mem.get("entities", "oak"), "tier": "landmark"})
-    per = {"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [.5, .5]},
-                                                                  {"name": "Chest", "kind": "object", "at": [.6, .5]}]}
-    env = GridEnv(); model = StubModel([SimpleNamespace(data=per), SimpleNamespace(data=per)]); loop = Loop(env, model, mem, "grid")
+    per = {"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [550, 500]},
+                                                                  {"name": "Chest", "kind": "object", "at": [650, 500]}]}
+    env = GridEnv(wander=True); model = StubModel([SimpleNamespace(data=per), SimpleNamespace(data=per)]); loop = Loop(env, model, mem, "grid")
     loop.place, loop.prev_frame = "home", env.screenshot()
-    loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
+    loop.world.self_spot, loop.world._self_from_motion = [.55, .5], True
     t1 = loop.notebook.heard(0, None, "Home", "Chest is in Home.")
     loop.notebook.apply_ops([{"op": "add", "key": "find_chest", "text": "Find Chest", "why": [t1]}, {"op": "top", "key": "find_chest"}], 0)
     seen = {}
