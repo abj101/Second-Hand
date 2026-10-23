@@ -13,6 +13,33 @@ from agent.model import ModelUnavailable
 
 def reply(data): return type("Reply", (), {"data": data})()
 
+def approach_stub(monkeypatch, run):
+    from agent import world as module
+    from agent import loop as loop_module
+    from agent.skills import SkillResult
+    def normalize(result):
+        return result if isinstance(result, SkillResult) else SkillResult(result.status, result.reason, result.inputs, result.calls, result.before, result.after, result.scroll, result.blank_seen, getattr(result, "moves", []), getattr(result, "self_at", None), getattr(result, "failure", None), getattr(result, "settled", None))
+    def approach(ctx, target, player, *, exit_target=None, route=None):
+        return normalize(run(ctx, {"verb": "approach", "target": ""}, {"screen": "world", "entities": []}, exit=exit_target, route=route))
+    monkeypatch.setattr(loop_module, "run_affordance", lambda ctx, aff, per, **kwargs: normalize(run(ctx, aff, per, **kwargs)))
+    monkeypatch.setattr(module, "approach", approach)
+
+def test_uncrossed_screen_route_records_the_callers_push(tmp_path, monkeypatch):
+    from agent import loop as module
+    from agent.skills import SkillResult
+    env = GridEnv(); model = StubModel([])
+    per = {"screen": "world", "text": [], "entities": [{"name": "player", "kind": "player", "at": [.5, .5]}, {"name": "exit: doorway", "kind": "exit", "at": [.6, .5], "placement": "left wall"}]}
+    monkeypatch.setattr(module, "perceive", lambda *_: (per, reply({})))
+    monkeypatch.setattr(module, "act", lambda *a, **k: SimpleNamespace(place="", ops=[], action={"thing": 1, "verb": "approach"}, why="test", text=None))
+    def use(ctx, aff, per, **kwargs):
+        assert kwargs["route"]["push"] == "LEFT"
+        frame = env.screenshot()
+        return SkillResult("blocked", "exit not crossed", 2, 0, frame, frame, (0, 0), False, [{"dir": "RIGHT", "shift": (-16, 0)}, {"dir": "LEFT", "shift": (16, 0)}], failure={"stage": "crossing", "reason": "exit not crossed"})
+    approach_stub(monkeypatch, use)
+    loop = Loop(env, model, Memory(tmp_path / "memory"), "grid"); loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
+    row = loop.step()
+    assert loop.mem.get("tiles", f"{row['place']}@1,0")["pushed"] == ["LEFT"]
+
 def act_reply(i=0, expect="screen_changes", verb="approach"):
     return reply({"i": 2 if i is None else 1, "why": "test"})
 def fake_act(i=0, expect="screen_changes", verb="approach"):
@@ -57,11 +84,13 @@ def test_thing_approach_to_wall_exit_routes_and_records_blocked_push(tmp_path, m
     loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     routed = {}
-    run = module.run_affordance
-    def capture(ctx, aff, *args, **kwargs):
-        routed["route"] = kwargs.get("route")
-        return run(ctx, aff, *args, **kwargs)
-    monkeypatch.setattr(module, "run_affordance", capture)
+    from agent import world as world_module
+    monkeypatch.setattr(world_module, "route", lambda *_a, **_k: None)  # keep this fixture's single blocked push; detour behavior is tested separately
+    approach = world_module.approach
+    def capture(ctx, target, player, *, exit_target=None, route=None):
+        routed["route"] = route
+        return approach(ctx, target, player, exit_target=exit_target, route=route)
+    monkeypatch.setattr(world_module, "approach", capture)
 
     row = loop.step()
 
@@ -157,6 +186,13 @@ def test_position_checkpoint_defaults_and_restores(tmp_path):
     state = loop.state(); resumed = Loop(loop.env, loop.model, loop.mem, "grid"); resumed.restore(state)
     assert resumed.pos == (4, -2)
     resumed.restore({}); assert resumed.pos == (0, 0)
+
+def test_checkpoint_keeps_excursion_and_unplaced(tmp_path):
+    loop = Loop(GridEnv(), StubModel([]), Memory(tmp_path/"memory"), "grid"); loop.mem.excursion, loop.mem.unplaced = "p_x", "p_y"
+    state = json.loads(json.dumps(loop.state()))
+    resumed = Loop(loop.env, loop.model, Memory(tmp_path/"memory"), "grid"); resumed.restore(state)
+    assert (resumed.mem.excursion, resumed.mem.unplaced) == ("p_x", "p_y")
+    resumed.restore({}); assert (resumed.mem.excursion, resumed.mem.unplaced) == (None, None)
 
 def test_marked_perception_uses_raw_hash_and_restores_mark_state(tmp_path, monkeypatch):
     from PIL import Image
@@ -312,7 +348,7 @@ def test_stationary_two_fresh_frames_confirm_drift(tmp_path, monkeypatch, views)
     def still(*a,**k):
         before=env.screenshot(); env.phase+=1; after=env.screenshot()
         return SimpleNamespace(status="done",reason="",inputs=0,calls=0,before=before,after=after,scroll=(0,0),blank_seen=False,moves=[])
-    monkeypatch.setattr(module, "run_affordance", still)
+    approach_stub(monkeypatch, still)
     loop = Loop(env, StubModel([]), Memory(tmp_path/"memory"), "grid")
     if not views: monkeypatch.setattr(loop.mem, "seen_view", lambda *a, **k: None)  # no stored view matches: entity drift decides
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
@@ -450,10 +486,10 @@ def test_interact_scroll_with_new_text_is_not_a_cut(tmp_path, monkeypatch):
 def test_modal_overlay_at_step_start_keeps_place(tmp_path, monkeypatch):
     from agent import loop as loop_module
     env = GridEnv()
-    world = perception(); world["screen"] = "world"
+    world = {"screen": "world", "text": [], "entities": [{"kind": "player", "name": "Hand", "at": [.5, .5]}, {"kind": "object", "name": "Lamp", "at": [.6, .5]}]}
     dialogue = perception(); dialogue["screen"] = "dialogue"
     model = StubModel([reply(world), reply(world), reply(dialogue)])
-    monkeypatch.setattr(loop_module, "act", fake_act(0))
+    monkeypatch.setattr(loop_module, "act", fake_act(1))
     loop = Loop(env, model, Memory(tmp_path/"memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     monkeypatch.setattr(loop_module, "cut", lambda *args: True)
@@ -464,7 +500,7 @@ def test_modal_overlay_at_step_start_keeps_place(tmp_path, monkeypatch):
         moves[0] += 1; frame = env.screenshot()
         return SimpleNamespace(status="done", reason="", inputs=1, calls=0,
                                before=before, after=frame, scroll=(0, 0), blank_seen=False)
-    monkeypatch.setattr(loop_module, "run_affordance", stay)
+    approach_stub(monkeypatch, stay)
     first = loop.step()
     env.scene = 0
     second = loop.step()
@@ -473,17 +509,17 @@ def test_modal_overlay_at_step_start_keeps_place(tmp_path, monkeypatch):
 def test_explicit_transition_into_dialogue_keeps_place(tmp_path, monkeypatch):  # was ..._creates_place: dialogue is a state, not a place
     from agent import loop as loop_module
     env = GridEnv()
-    world = perception(); world["screen"] = "world"
+    world = {"screen": "world", "text": [], "entities": [{"kind": "player", "name": "Hand", "at": [.5, .5]}, {"kind": "exit", "name": "exit: door", "at": [.6, .5]}]}
     dialogue = perception(); dialogue["screen"] = "dialogue"
     model = StubModel([reply(world), reply(dialogue)])
-    monkeypatch.setattr(loop_module, "act", fake_act(0))
+    monkeypatch.setattr(loop_module, "act", fake_act(1))
     loop = Loop(env, model, Memory(tmp_path/"memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     def transition(ctx, aff, per, text=None, exit=False, route=None):
         before = env.screenshot(); env.scene = 1; after = env.screenshot()
         return SimpleNamespace(status="done", reason="scene cut", inputs=1, calls=0,
                                before=before, after=after, scroll=(0, 0), blank_seen=False)
-    monkeypatch.setattr(loop_module, "run_affordance", transition)
+    approach_stub(monkeypatch, transition)
     row = loop.step()
     assert row["scene_cut"] and row["next_place"] == row["place"] and "place_changes" not in row["outcome"]["effects"]
 
@@ -491,17 +527,17 @@ def test_explicit_transition_into_dialogue_keeps_place(tmp_path, monkeypatch):  
 def test_directional_world_exit_into_new_place_is_place_changes(tmp_path, monkeypatch, screen, moves, expect):
     from agent import loop as loop_module
     env = GridEnv()
-    world = perception(); world["screen"] = "world"
+    world = {"screen": "world", "text": [], "entities": [{"kind": "player", "name": "Hand", "at": [.5, .5]}, {"kind": "exit", "name": "exit: door", "at": [.6, .5]}]}
     dest = perception(); dest["screen"] = screen; dest["entities"] = [{"kind": "tree", "name": "Oak", "at": [500, 500]}]
     model = StubModel([reply(world), reply(dest)])
-    monkeypatch.setattr(loop_module, "act", fake_act(0))
+    monkeypatch.setattr(loop_module, "act", fake_act(1))
     loop = Loop(env, model, Memory(tmp_path/"memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     def transition(ctx, aff, per, text=None, exit=False, route=None):
         before = env.screenshot(); env.scene = 1; after = env.screenshot()
         return SimpleNamespace(status="done", reason="scene cut", inputs=1, calls=0, moves=moves,
                                before=before, after=after, scroll=(0, 0), blank_seen=False)
-    monkeypatch.setattr(loop_module, "run_affordance", transition)
+    approach_stub(monkeypatch, transition)
     row = loop.step()
     assert row["scene_cut"] and (row["next_place"] != row["place"]) == (screen == "world")  # only a navigable screen is a new place
     assert ("place_changes" in row["outcome"]["effects"]) == expect
@@ -520,7 +556,7 @@ def test_blocked_exit_without_novelty_reports_failed(tmp_path, monkeypatch):
         before = env.screenshot(); env.scene = 1; after = env.screenshot()
         return SimpleNamespace(status="blocked", reason="exit not crossed", inputs=8, calls=0,
                                before=before, after=after, scroll=(0, 0), blank_seen=False)
-    monkeypatch.setattr(loop_module, "run_affordance", blocked)
+    approach_stub(monkeypatch, blocked)
     row = loop.step()
     assert row["pred"] is None and row["used"] == []
     assert "screen_changes" in row["outcome"]["effects"] and row["verdict"] == "failed"
@@ -548,9 +584,9 @@ def test_blocked_with_novelty_still_counts_as_failure(tmp_path, monkeypatch):
 
     first = loop.step()
     intent = first["choice"]["intent"]
-    assert first["verdict"] == "progress" and intent not in loop.fails
+    assert first["verdict"] == "changed" and intent not in loop.fails
     second = loop.step()
-    assert second["verdict"] == "progress" and loop.fails[intent]["n"] == 1
+    assert second["verdict"] == "changed" and loop.fails[intent]["n"] == 1
     options = loop.world.options(per, loop.place, loop.fails, 3, inputs=list(loop.env.inputs()))
     option = next(o for o in options if o.get("intent_key") == intent)
     assert option["state"] == "failed" and any("1×" in note for note in option["notes"])
@@ -617,13 +653,26 @@ def test_malformed_parse_gets_one_repair_and_resumes(tmp_path, monkeypatch):
     restored=Loop(loop.env,model,loop.mem,"grid"); restored.restore(loop.state()); row=restored.step()
     # One repair gets a call; the repair stays malformed and is not repeated.
     assert row["options"] == 0 and not restored.state()["repair_pending"] and restored.state()["repair_used"]
-    assert len(model.perceiver_prompts) == 2 and "previous JSON was empty or malformed" in model.perceiver_prompts[-1]
+    assert len(model.perceiver_prompts) == 3 and "previous JSON was empty or malformed" in model.perceiver_prompts[-1]
 
 def test_string_text_is_valid_perception(tmp_path):
     data=perception(); data["text"]="A visible dialogue line"
     loop=Loop(GridEnv(),StubModel([reply(data)]),Memory(tmp_path/"memory"),"grid")
     parsed,_,_,_=loop._see(loop.env.screenshot(),None)
     assert parsed["text"] == ["A visible dialogue line"] and not loop.parse_failed
+
+@pytest.mark.parametrize("second_data,failed", [({"screen":"world", "text":[], "entities":[{"kind":"player", "name":"Player", "at":[.5,.5]}]}, False), (None, True)])
+def test_malformed_perception_gets_one_reask(tmp_path, second_data, failed):
+    class Replies:
+        calls=0
+        def __init__(self): self.prompts=[]
+        def ask(self, system, prompt, *args, **kwargs):
+            self.calls += 1; self.prompts.append(prompt)
+            return SimpleNamespace(data=None if self.calls == 1 else second_data, text="not json")
+    model=Replies(); loop=Loop(GridEnv(),model,Memory(tmp_path/"memory"),"grid")
+    per, *_ = loop._see(loop.env.screenshot(),None)
+    assert model.calls == 2 and "Your last reply was not valid JSON:" in model.prompts[1]
+    assert loop.parse_failed is failed and per["screen"] == ("other" if failed else "world")
 
 def test_failed_parse_repair_is_not_repeated(tmp_path):
     class AlwaysMalformed(StubModel):
@@ -710,12 +759,11 @@ def test_tracked_approach_scroll_does_not_split_but_real_cuts_do(tmp_path, monke
 
     def run_case(root, verb="approach", reason="", blank=False):
         env = GridEnv(); before = env.screenshot()
-        start = perception(); start["screen"] = "world"
-        destination = perception(); destination["screen"] = "world"
-        destination["entities"] += [{"kind":"object", "name":"new landmark", "at":[.2,.2]}, {"kind":"exit", "name":"exit: door", "at":[500,500]}]
+        start = {"screen": "world", "text": [], "entities": [{"kind": "player", "name": "Hand", "at": [.5, .5]}, {"kind": "exit", "name": "exit: door", "at": [.6, .5]}]}
+        destination = {"screen": "world", "text": [], "entities": [{"kind": "player", "name": "Hand", "at": [.5, .5]}, {"kind":"object", "name":"new landmark", "at":[.2,.2]}, {"kind":"exit", "name":"exit: door", "at":[500,500]}]}
         if verb == "interact": destination["text"] = ["Visible dialogue"]
         model = StubModel([reply(start), reply(destination)])
-        monkeypatch.setattr(loop_module, "act", fake_act(0, verb=verb))
+        monkeypatch.setattr(loop_module, "act", fake_act(1, verb=verb))
         mem = Memory(root/"memory"); loop = Loop(env, model, mem, "grid")
         loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True  # no self-locating probe presses
 
@@ -723,9 +771,10 @@ def test_tracked_approach_scroll_does_not_split_but_real_cuts_do(tmp_path, monke
             env.scene = 1; after = env.screenshot()
             assert observer_cut(before, after)
             return SimpleNamespace(status="done", reason=reason, inputs=7, calls=0,
-                                   before=before, after=after, scroll=(112,0), blank_seen=blank)
+                                   before=before, after=after, scroll=(112,0), blank_seen=blank, moves=[(route.get("push") or route["dirs"][-1], (0, 0))] if reason == "scene cut" or blank else [])
 
-        monkeypatch.setattr(loop_module, "run_affordance", move)
+        if verb == "approach": approach_stub(monkeypatch, move)
+        else: monkeypatch.setattr(loop_module, "run_affordance", move)
         return loop, mem, loop.step()
 
     loop, mem, row = run_case(tmp_path/"tracked")
@@ -856,7 +905,7 @@ def test_stage_b_override_reaches_invocation_guard(tmp_path, monkeypatch):
         def __init__(self): super().__init__([])
         def _post(self,payload): self.calls+=1
     class ManyRequests:
-        def __init__(self,env,model,mem,game): self.env,self.model,self.mem=env,model,mem; self.step_no=0
+        def __init__(self,env,model,mem,game,looks=None): self.env,self.model,self.mem=env,model,mem; self.step_no=0
         def step(self):
             for _ in range(181): self.model._post({})
             self.step_no+=1
@@ -926,7 +975,7 @@ def test_probe_stage_stops_at_thirty_invocations(tmp_path, monkeypatch):
         def __init__(self): super().__init__([])
         def _post(self, payload): self.calls += 1
     class ManyRequests:
-        def __init__(self, env, model, mem, game): self.env, self.model, self.mem = env, model, mem; self.step_no = 0
+        def __init__(self, env, model, mem, game, looks=None): self.env, self.model, self.mem = env, model, mem; self.step_no = 0
         def step(self):
             for _ in range(31): self.model._post({})
             self.step_no += 1
@@ -945,7 +994,7 @@ def test_probe_stage_stops_after_reaching_town(tmp_path, monkeypatch):
         def save(self, path): Path(path).write_text("state")
         def close(self): pass
     class OneStep:
-        def __init__(self, env, model, mem, game): self.env, self.mem, self.step_no = env, mem, 0
+        def __init__(self, env, model, mem, game, looks=None): self.env, self.mem, self.step_no = env, mem, 0
         def step(self): self.step_no += 1; return {"step": self.step_no, "place": "p", "task": "t", "choice": {}, "verdict": ""}
         def state(self): return {"step": self.step_no}
     steps = []
@@ -1011,7 +1060,7 @@ def test_place_target_closes_after_observation_without_planner_call(tmp_path, mo
     assert row["verdict"] == "progress" and loop.stuck.progress_n == 0
 
 
-def test_text_from_target_thing_closes_talk_quest(tmp_path, monkeypatch):
+def test_text_from_target_thing_keeps_talk_quest_open_and_records_who(tmp_path, monkeypatch):
     from agent import loop as module
     per = {"screen": "world", "text": [], "entities": [
         {"kind": "player", "name": "player", "at": [.5, .5]},
@@ -1033,7 +1082,8 @@ def test_text_from_target_thing_closes_talk_quest(tmp_path, monkeypatch):
     assert any(r.get("s") == "e_guide" and r.get("p") == "says" and r.get("step") == 1 for r in loop.mem.rows("relations"))
     loop.conversation = {"place": None, "lines": ["Guide: Welcome."], "who": "thing:e_guide"}
     loop._flush_conversation(2)
-    assert loop.notebook.data["quests"][0]["status"] == "done" and loop.notebook.observe(3, None) == ["guide"]
+    assert loop.notebook.data["quests"][0]["status"] == "open" and loop.notebook.observe(3, None) == []
+    assert loop.notebook.data["text"][-1]["text"] == "Welcome." and loop.notebook.data["text"][-1]["who"] == "thing:e_guide"
 
 
 def test_act_ops_never_change_notebook(tmp_path, monkeypatch):
@@ -1142,9 +1192,9 @@ def test_in_view_remembered_thing_ref_executes_beside_and_keeps_its_id(tmp_path,
     monkeypatch.setattr(module, "act", lambda *_a, **_k: SimpleNamespace(
         place="", ops=[], action={"thing": "thing:shelf1", "verb": "interact"}, expect="screen_changes", why="check", text=None))
     seen, run = {}, module.run_affordance
-    def capture(ctx, aff, *args, **kwargs):
-        seen.update(aff=aff, route=kwargs.get("route"))
-        return run(ctx, aff, *args, **kwargs)
+    def capture(ctx, aff, per, *, route=None, **kwargs):
+        seen.update(aff=aff, route=route)
+        return run(ctx, aff, per, route=route, **kwargs)
     monkeypatch.setattr(module, "run_affordance", capture)
 
     row = loop.step()
@@ -1295,7 +1345,25 @@ def test_actor_speaker_name_attaches_after_new_text(tmp_path, monkeypatch):
     loop.step()
 
     actor = next(row for row in loop.mem.rows("entities") if row.get("name") == "person")
-    assert actor["called"] == "MOM"
+    assert "called" not in actor
+    loop.mem.call(actor["id"], "TEACHER", 1, tier="text")
+    loop.conversation = {"place": None, "lines": ["MOM: Hello", "there."], "who": f"thing:{actor['id']}"}
+    loop._flush_conversation(2)
+    actor = loop.mem.get("entities", actor["id"])
+    assert actor["called"] == "MOM" and actor["called_src"] == {"tier": "said", "step": 2, "key": None}
+
+
+def test_conversation_without_speaker_keeps_a_text_name_as_a_guess(tmp_path):
+    from agent.loop import Loop
+    loop = Loop(GridEnv(), StubModel([]), Memory(tmp_path / "memory"), "grid")
+    loop.mem.upsert("entities", {"id": "person", "name": "person", "kind": "npc", "place": "room"})
+    loop.mem.call("person", "PROF", 1, tier="text")
+    loop.conversation = {"place": None, "lines": ["Hello there.", "How are you?"], "who": "thing:person"}
+
+    loop._flush_conversation(2)
+
+    assert loop.mem.get("entities", "person")["called"] == "PROF"
+    assert loop.mem.get("entities", "person")["called_src"]["tier"] == "text"
 
 
 
@@ -1339,9 +1407,36 @@ def test_option_pick_drives_grid_through_its_exit(tmp_path, monkeypatch):
     row = loop.step()
 
     assert row["option"]["n"] == 1 and row["option"]["state"] == "new"
-    assert row["option"]["label"].startswith("go to ") and row["option"]["notes"] == ["exit, never crossed"]
+    assert row["option"]["label"].startswith("walk onto ") and row["option"]["notes"] == ["exit, never crossed"]
     assert row["act"]["action"]["thing"] == 2 and row["choice"]["verb"] == "approach" and row["choice"]["target"] == "exit: door"
+    assert row["act"]["action"].get("onto") is True
     assert env.scene == 1
+
+
+def test_route_failure_marks_target_unreached_and_later_arrival_clears_it(tmp_path, monkeypatch):
+    from agent import loop as module
+    env = GridEnv()
+    def perceive(*_):
+        per = {"screen": "world", "text": [], "entities": [{"name": "player", "kind": "player", "at": [.5, .5]}, {"name": "Fern", "kind": "object", "at": [.6, .5]}]}
+        return per, reply(per)
+    monkeypatch.setattr(module, "perceive", perceive)
+    loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
+    loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
+    def act(*_args, **_kwargs): return SimpleNamespace(option=1, action={"thing": 1, "verb": "approach"}, why="test", text=None)
+    monkeypatch.setattr(module, "act", act)
+    monkeypatch.setattr(loop, "_approach_route", lambda place, entity, player, proj, intent, **kwargs: (proj(entity["at"]), None, True))
+    row = loop.step(); tile = tuple(loop.world._tile(loop.world.entity_ids[1]))
+    reach = loop.mem.get("reach", f"{row['place']}@{tile[0]},{tile[1]}")
+    assert row["skill"]["failure"]["stage"] == "route" and reach["n"] == 1 and reach["at"] == list(loop.world.pos)
+    monkeypatch.setattr(module, "act", lambda *_args, **_kwargs: SimpleNamespace(option=None, action=None, why="", text=None))
+    loop.world.pos = (tile[0] - 1, tile[1] - 1)
+    loop.step()
+    reach = loop.mem.get("reach", f"{row['place']}@{tile[0]},{tile[1]}")
+    assert reach["n"] == 1 and reach["step"] == 1
+    loop.world.pos = tile
+    loop.step()
+    reach = loop.mem.get("reach", f"{row['place']}@{tile[0]},{tile[1]}")
+    assert reach["n"] == 0 and reach["step"] == reach["reached"] == 3
 
 def test_picking_unknown_exit_on_player_tile_sends_outward_key(tmp_path, monkeypatch):
     from agent import loop as module
@@ -1414,7 +1509,7 @@ def test_repeated_failure_flags_act_and_replans_once_on_new_evidence(tmp_path, m
     monkeypatch.setattr(module, "act", act)
     def blocked(ctx, aff, per, **k):
         frame = env.screenshot(); return SimpleNamespace(status="blocked", reason="wall", inputs=1, calls=0, before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=[])
-    monkeypatch.setattr(module, "run_affordance", blocked)
+    approach_stub(monkeypatch, blocked)
     loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     loop.notebook.data["quests"] = [{"key": "q", "text": "explore", "status": "open"}]
@@ -1422,8 +1517,9 @@ def test_repeated_failure_flags_act_and_replans_once_on_new_evidence(tmp_path, m
     row = loop.step()  # ordinary failures remain visible to act and evidence, not triggers
     assert row["plan"] is None
     row = loop.step(); assert row["plan"] is None
-    failed = [o for o in seen_options[-1] if o["tool"] == "approach"]
-    assert failed and all(o["state"] == "failed" and "2×" in "; ".join(o["notes"]) for o in failed)
+    picked = {next(o["intent_key"] for o in opts if o["tool"] == "approach") for opts in seen_options}
+    approaches = [o for o in loop.world.options(loop.prev, loop.place, loop.fails, loop.step_no + 1, inputs=INPUTS) if o["tool"] == "approach"]
+    assert picked and all(o["state"] == "failed" and f"{loop.fails[o['intent_key']]['n']}×" in "; ".join(o["notes"]) if o["intent_key"] in picked else o["state"] == "new" for o in approaches)
 
 
 def test_act_known_places_are_navigable_named_places_only(tmp_path, monkeypatch):
@@ -1442,6 +1538,26 @@ def test_act_known_places_are_navigable_named_places_only(tmp_path, monkeypatch)
     loop.mem.match_place = lambda *args, **kwargs: "p_hall"
     loop.step()
     assert "Here: Hall" in seen["focus"] and all(o.get("ref") != "place:p_menu" for o in seen["options"])
+
+
+@pytest.mark.parametrize("place_name,marked", [("Hall", True), (None, False)])
+def test_act_focus_marks_picture_names_and_uses_recent_trace(tmp_path, monkeypatch, place_name, marked):
+    from agent import loop as module
+    seen = {}; mem = Memory(tmp_path / "memory")
+    mem.upsert("places", {"id":"p_hall", **({"name":place_name} if place_name else {}), "screen":"world", "state":"place", "visits":1, "last":1})
+    per = {"screen":"world", "place":place_name, "text":[], "entities":[{"name":"Player", "kind":"player", "at":[.5,.5]}]}
+    monkeypatch.setattr(module, "perceive", lambda *_: (per, reply(per)))
+    monkeypatch.setattr(module, "act", lambda model, per, focus, options, inputs, controls:
+                        (seen.update(focus=focus) or SimpleNamespace(action=None, why="", text=None, option=None)))
+    monkeypatch.setattr(module, "_load", lambda _game: {"notes": ["When asked for a name, prefer a preset or default name over typing one.", "When asked whether to give a nickname, answer no.", "To leave a name keyboard, choose its end key."]})
+    loop = Loop(GridEnv(), StubModel([]), mem, "grid"); loop.mem.match_place = lambda *a, **k: "p_hall"
+    loop.recent = [{"step":n, "choice":{"verb":"approach", "target":"door"}, "verdict":"blocked"} for n in range(1, 7)]
+
+    loop.step()
+
+    assert ("(a name read from the picture)" in seen["focus"]) is marked
+    assert "- step 3: approach door -> blocked" in seen["focus"] and "step 2: approach door" not in seen["focus"]
+    assert "Game notes: When asked for a name, prefer a preset or default name over typing one. When asked whether to give a nickname, answer no. To leave a name keyboard, choose its end key." in seen["focus"]
 
 
 def test_fail_key_merges_rewordings(tmp_path):
@@ -1523,6 +1639,33 @@ def test_repeated_reply_counts_as_did_nothing_for_the_interact_option(tmp_path, 
     assert loop.fails[second["choice"]["intent"]]["why"] == "same reply"
 
 
+@pytest.mark.parametrize(("first_text", "second_text", "same"), [
+    ("OAK: Now, RED, which POKéMON do", "OAK: Now, RED, which POKéMON do ▼", True),
+    ("A reply long enough to be cut off", "A reply long enough", True),
+    ("Oak: NEW   reply▶", "oak: new reply", True),
+    ("12345 different first", "12345 different second", False),
+    ("A reply that was shown", "", False),
+])
+def test_reply_matching_normalizes_pages_and_rejects_short_or_empty_text(tmp_path, monkeypatch, first_text, second_text, same):
+    from agent import loop as module
+    env, state = GridEnv(), {"text": []}
+    monkeypatch.setattr(module, "perceive", lambda *_: ({"screen": "world", "text": list(state["text"]), "entities": [
+        {"name": "player", "kind": "player", "at": [.5, .5]}, {"name": "sign", "kind": "object", "at": [.6, .5]}]}, reply({})))
+    monkeypatch.setattr(module, "act", lambda *a, **k: SimpleNamespace(place="", ops=[], action={"thing": 1, "verb": "interact"}, expect="text_appears", why="t", text=None))
+    responses = iter((first_text, second_text))
+    def read(ctx, aff, per, text=None, exit=False, **kwargs):
+        before = env.screenshot(); env.text_box = True; value = next(responses); state["text"] = [value] if value else []; after = env.screenshot()
+        return SimpleNamespace(status="done", reason="", inputs=1, calls=0, before=before, after=after, scroll=(0, 0), blank_seen=False, moves=[])
+    monkeypatch.setattr(module, "run_affordance", read)
+    loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
+    loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
+    loop.step()
+    env.text_box, state["text"] = False, []
+    second = loop.step()
+    if same: assert second["verdict"] == "failed"
+    assert (loop.fails.get(second["choice"]["intent"], {}).get("why") == "same reply") is same
+
+
 def test_repeated_reply_does_not_close_a_targeted_quest(tmp_path, monkeypatch):
     from agent import loop as module
     env, state = GridEnv(), {"text": []}
@@ -1559,7 +1702,7 @@ def test_successful_use_clears_a_refuted_thing_in_place(tmp_path, monkeypatch):
     def use(ctx, aff, per, text=None, exit=False, **kwargs):  # the thing works this time: the screen changes
         before = env.screenshot(); env.text_box = True; after = env.screenshot()
         return SimpleNamespace(status="done", reason="", inputs=1, calls=0, before=before, after=after, scroll=(0, 0), blank_seen=False, moves=[])
-    monkeypatch.setattr(module, "run_affordance", use)
+    approach_stub(monkeypatch, use)
     loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     for _ in range(3): loop.step()
@@ -1666,7 +1809,7 @@ def test_go_to_unexplored_direction_walks_route_and_marks_new_view(tmp_path, mon
     monkeypatch.setattr(module, "perceive", lambda *_: (per, reply({})))
     monkeypatch.setattr(module, "act", lambda *a, **k: SimpleNamespace(place="", ops=[], action={"go_to": "unexplored", "dir": "RIGHT"}, expect="screen_changes", why="explore", text=None))
     loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
-    loop.world._self_from_motion = True
+    loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     route = {"dirs": ["RIGHT"] * 4, "to": (0, 0)}
     loop.world.explore_dirs = lambda place: {"RIGHT": route}
 
@@ -1693,7 +1836,8 @@ def test_on_screen_npc_routes_beside_it_facing_it_around_another_actor(tmp_path,
         frame = ctx.env.screenshot()
         return SimpleNamespace(status="done", reason="", inputs=0, calls=0,
                                before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=[])
-    monkeypatch.setattr(module, "run_affordance", run)
+    if action.get("verb") == "interact": monkeypatch.setattr(module, "run_affordance", run)
+    else: approach_stub(monkeypatch, run)
 
     loop.step()
 
@@ -1724,7 +1868,7 @@ def fail_affordance(monkeypatch, env, *, status="blocked", reason="wall", failur
     def run(ctx, aff, per, **kwargs):
         frame = env.screenshot()
         return SimpleNamespace(status=status, reason=reason, inputs=1, calls=0, before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=[], failure=failure)
-    monkeypatch.setattr(module, "run_affordance", run)
+    approach_stub(monkeypatch, run)
 
 
 def npc_scene(monkeypatch, env, **result):
@@ -1747,11 +1891,10 @@ def scripted_act(monkeypatch, script):
     return seen
 
 
-@pytest.mark.parametrize("decide", [False, True])
-def test_equivalent_resolved_intents_share_one_counter_and_interaction_is_its_own(tmp_path, monkeypatch, decide):
+def test_equivalent_resolved_intents_share_one_counter_and_interaction_is_its_own(tmp_path, monkeypatch):
     env = GridEnv(); npc_scene(monkeypatch, env)
     seen = scripted_act(monkeypatch, [("action", {"thing": 1, "verb": "approach"}), ("action", {"thing": 1, "verb": "approach"}), ("action", {"go_to": "npc"}), ("option", "talk to npc")])
-    loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid", decide=decide)
+    loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     for _ in range(4): loop.step()
     ident = loop.world.entity_ids[1]
@@ -1803,7 +1946,7 @@ def test_route_stage_failure_is_no_evidence_about_the_exit(tmp_path, monkeypatch
     def use(ctx, aff, per, **kwargs):  # the crossing works this time: the screen changes
         before = env.screenshot(); env.text_box = True; after = env.screenshot()
         return SimpleNamespace(status="done", reason="", inputs=1, calls=0, before=before, after=after, scroll=(0, 0), blank_seen=False, moves=[], failure=None)
-    monkeypatch.setattr(module, "run_affordance", use)
+    approach_stub(monkeypatch, use)
     row = loop.step()
     assert row["outcome"]["effects"] != ["no_change"]
     assert next(r for r in loop.mem.rows("relations") if r["id"] == dn[0]["id"])["state"] == "live"
@@ -1830,16 +1973,21 @@ def crate_scene(monkeypatch, tmp_path, goals=("sign",), crate_seen=True):
         seen["flags"].append(focus); seen["options"].append([o["label"] for o in options]); seen["rows"].append(options)
         goal = goals[min(seen["acts"], len(goals) - 1)]; seen["acts"] += 1
         return SimpleNamespace(place="", ops=[], action={"go_to": goal}, expect="place_changes", why="t", text=None)
+    at = [8, 8]; crate = (8, 7)
     def run(ctx, aff, per, *, route=None, **kwargs):
-        frame = ctx.env.screenshot(); seen["routes"].append(route); at = (0, 0)
+        frame = ctx.env.screenshot(); seen["routes"].append(route); moves = []
         for direction in route["dirs"]:
             step = (at[0] + DIRS[direction][0], at[1] + DIRS[direction][1])
             if step == crate:
-                return SimpleNamespace(status="blocked", reason="route blocked", inputs=1, calls=0, before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=[],
+                moves.append({"dir": direction, "shift": (0, 0)})
+                return SimpleNamespace(status="blocked", reason="route blocked", inputs=len(moves), calls=0, before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=moves,
                                        failure={"stage": "route", "reason": "route blocked", "direction": direction})
-            at = step
-        return SimpleNamespace(status="done", reason="", inputs=len(route["dirs"]), calls=0, before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=[], failure=None)
-    monkeypatch.setattr(module, "act", act); monkeypatch.setattr(module, "run_affordance", run)
+            at[:] = step; moves.append({"dir": direction, "shift": (-16 * DIRS[direction][0], -16 * DIRS[direction][1])})
+        return SimpleNamespace(status="done", reason="", inputs=len(route["dirs"]), calls=0, before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=moves, failure=None)
+    monkeypatch.setattr(module, "act", act); approach_stub(monkeypatch, run)
+    if not crate_seen:
+        from agent import world as world_module
+        monkeypatch.setattr(world_module, "route", lambda *_a, **_k: None)
     model = PlanRecorder()
     loop = Loop(env, model, Memory(tmp_path / "memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
@@ -1939,7 +2087,8 @@ def test_evidence_omits_removed_planner_reconciliation_fields(tmp_path):
 
     assert len(packet) <= 600
     assert "new places: p" in packet and "tried by place:" in packet
-    assert "steps since last progress: 20 (stall at 20)" in packet
+    from agent.tasks import STALL
+    assert f"steps since last progress: 20 (stall at {STALL * 2 ** loop.stuck.u})" in packet
     assert all(text not in packet for text in ("reconcile flags", "closed checks", "new text since last plan", "last stall changed nothing"))
 
 
@@ -2048,6 +2197,21 @@ def test_flagged_menu_choice_picked_by_number_reads_menu_once_and_selects(tmp_pa
     assert row["skill"]["status"] == "done" and row["skill"]["calls"] == 1
 
 
+def test_selected_non_world_item_records_new_screen_reply(tmp_path, monkeypatch):
+    from agent import loop as module
+    env = Keys(); menu = {"screen": "battle", "text": ["SCORE 01 READY"], "entities": [
+        {"name": "RUN", "kind": "menu_item", "at": [.3, .4], "selectable": True},
+    ]}; after = {**menu, "text": ["SCORE 01", "Choice unavailable."]}
+    model = Roles([pick_reply(1), reply({"items": ["RUN"], "cursor": 0, "layout": "vertical"})])
+    loop = Loop(env, model, Memory(tmp_path / "memory"), "grid")
+    seen = iter([menu, after])
+    monkeypatch.setattr(loop, "_see", lambda *_a, **_k: (next(seen), "frame", False, []))
+    row = loop.step()
+    screen = loop.mem.get("screens", "battle|RUN")
+    assert row["choice"]["verb"] == "select" and row["choice"]["target"] == "RUN"
+    assert screen["replies"]["RUN"] == [{"step": 1, "text": "Choice unavailable."}]
+
+
 def chosen(action, expect="screen_changes", why="test"):
     return SimpleNamespace(place="", ops=[], action=action, expect=expect, why=why, text=None)
 
@@ -2109,16 +2273,14 @@ class Asks:
     def ask(self, *args, **kwargs): self.seq += 1; return SimpleNamespace(data={"goals": [], "focus": "", "why": "stub"}, text="")
 
 
-def test_checkpoint_modes_round_trip_and_a_legacy_state_is_marked_incomplete(tmp_path):
+def test_saved_modes_are_ignored_and_legacy_state_is_marked_incomplete(tmp_path):
     env = GridEnv(); mem = Memory(tmp_path / "memory")
-    decided = Loop(env, StubModel([]), mem, "grid", decide=True)
-    state = json.loads(json.dumps(decided.state()))
-    assert state["modes"] == {"decide": True, "act_text": False}
-    resumed = Loop(env, StubModel([]), mem, "grid", decide=True); resumed.restore(state)
-    assert resumed.provenance_incomplete is False and resumed.state()["modes"] == state["modes"]
-
     plain = json.loads(json.dumps(Loop(env, StubModel([]), mem, "grid").state()))
-    legacy = {k: v for k, v in plain.items() if k != "modes"}  # a checkpoint written before modes were recorded
+    saved = {**plain, "modes": {"decide": True, "act_text": True}}
+    resumed = Loop(env, StubModel([]), mem, "grid"); resumed.restore(saved)
+    assert resumed.provenance_incomplete is False and "modes" not in resumed.state()
+
+    legacy = {k: v for k, v in plain.items() if k != "provenance_incomplete"}  # a checkpoint written before provenance was recorded
     old = Loop(GridEnv(), StubModel([reply(perception()), act_reply(None)]), Memory(tmp_path / "old" / "memory"), "grid"); old.restore(legacy)
     assert old.provenance_incomplete is True and "modes" not in old.state()
     row = old.step()
@@ -2126,18 +2288,6 @@ def test_checkpoint_modes_round_trip_and_a_legacy_state_is_marked_incomplete(tmp
 
     fresh = Loop(GridEnv(), StubModel([reply(perception()), act_reply(None)]), Memory(tmp_path / "fresh" / "memory"), "grid"); fresh.restore(plain)
     assert fresh.provenance_incomplete is False and "provenance_incomplete" not in fresh.step()
-
-def test_restore_rejects_constructor_modes_that_conflict_with_the_checkpoint_before_any_press(tmp_path):
-    class Recording(GridEnv):
-        def __init__(self): super().__init__(); self.presses = []
-        def press(self, key, *args, **kwargs): self.presses.append(key)
-    saved = json.loads(json.dumps(Loop(GridEnv(), StubModel([]), Memory(tmp_path / "saved" / "memory"), "grid", decide=True).state()))
-    env = Recording(); loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid", decide=False)
-    before = json.dumps(loop.state(), sort_keys=True, default=str)
-
-    with pytest.raises(ValueError, match="conflicts with checkpoint modes"): loop.restore(saved)
-
-    assert env.presses == [] and json.dumps(loop.state(), sort_keys=True, default=str) == before and loop.provenance_incomplete is False
 
 def test_trace_rows_list_the_model_calls_of_their_own_step(tmp_path):
     model = Counting([reply(perception()), act_reply(None), reply(perception()), act_reply(None)])

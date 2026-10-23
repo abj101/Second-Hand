@@ -1,8 +1,29 @@
 import pytest
 
-from agent.memory import Memory
+from agent.memory import Looks, Memory
 from agent.space import DIRS, exit_to, fold, frontier, mark_exit, outward, route, tile_of
 from agent.world import World
+
+
+def test_push_dirs_prioritizes_wall_then_neighbour_exit_then_unknown_floor(tmp_path):
+    from agent.space import push_dirs
+    mem = Memory(tmp_path)
+    for pos in ((0, 0), (-1, 0), (1, 0), (0, -1)): tile(mem, "room", pos)
+    assert push_dirs(mem, "room", (0, 0))[0] == "DOWN"
+    tile(mem, "room", (1, 0), exit={"dir": "RIGHT", "src": "inferred"})
+    assert push_dirs(mem, "room", (0, 0))[:2] == ["RIGHT", "DOWN"]
+    assert push_dirs(mem, "room", (0, 0), "left wall")[:3] == ["LEFT", "RIGHT", "DOWN"]
+    tile(mem, "room", (0, 0), pushed=["RIGHT"], blocked=["DOWN"])
+    assert set(push_dirs(mem, "room", (0, 0))) == {"UP", "LEFT"}
+    tile(mem, "room", (0, 0), pushed=["RIGHT", "LEFT"], blocked=["DOWN", "UP"])
+    assert push_dirs(mem, "room", (0, 0)) == []
+
+
+def test_plan_exit_with_no_push_directions_has_no_route(tmp_path):
+    mem = Memory(tmp_path); mem.upsert("places", {"id": "room", "screen": "world", "state": "place"})
+    tile(mem, "room", (0, 0), blocked=list(DIRS))
+    world = World(mem, 16); world.current_place = "room"
+    assert world.plan({"kind": "exit", "place": "room", "tile": (0, 0)}) is None
 
 
 def tile(mem, place, pos, **values):
@@ -57,6 +78,29 @@ def test_route_detours_around_wall_and_allows_unknown_goal(tmp_path):
     assert route(mem, "hall", (0, 0), (2, 0))[0] != "RIGHT"
     mem.get("tiles", "hall@0,0")["blocked"] = ["RIGHT", "UP", "DOWN", "LEFT"]
     assert route(mem, "hall", (0, 0), (2, 0)) is None
+
+
+def test_same_look_bump_avoids_wall_and_walking_makes_it_mixed(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "game.jsonl", "run")
+    for x in range(3):
+        for y in (-1, 0, 1): tile(mem, "hall", (x, y), floor=None if (x, y) == (1, 0) else True)
+    mem.upsert("looks", {"id": "hall@1,0", "place": "hall", "x": 1, "y": 0, "look": "wall-look", "step": 1})
+    mem.upsert("looks", {"id": "hall@1,1", "place": "hall", "x": 1, "y": 1, "look": "wall-look", "step": 1})
+    mem.learn_look("hall", (1, 0), "wall", 2)
+    assert route(mem, "hall", (0, 0), (2, 0))[0] != "RIGHT"
+    mem.learn_look("hall", (1, 1), "floor", 3)
+    assert mem.looks.says("wall-look") == "mixed"
+    assert route(mem, "hall", (0, 0), (2, 0))[0] == "RIGHT"
+
+
+def test_look_wall_fallback_keeps_a_route_when_it_is_the_only_corridor(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "game.jsonl", "run")
+    for x in range(-1, 4):
+        for y in range(-1, 2): tile(mem, "hall", (x, y), floor=None if y == 0 and 0 <= x <= 2 and x != 1 else False)
+    tile(mem, "hall", (1, 0), floor=None)
+    mem.upsert("looks", {"id": "hall@1,0", "place": "hall", "x": 1, "y": 0, "look": "wall-look", "step": 1})
+    mem.learn_look("hall", (1, 0), "wall", 2)
+    assert route(mem, "hall", (0, 0), (2, 0)) == ["RIGHT", "RIGHT"]
 
 
 def test_outward_and_frontier_skip_pushed_and_blocked(tmp_path):
@@ -207,3 +251,32 @@ def test_route_ignores_non_static_or_inactive_entities(tmp_path, entity):
     mem = Memory(tmp_path)
     mem.upsert("entities", {"id": "thing", "place": "room", "tile": [2, 0], **entity})
     assert route(mem, "room", (0, 0), (4, 0)) == ["RIGHT"] * 4
+
+
+def test_failed_push_is_recorded_on_departure_and_next_plan_tries_another_direction(tmp_path):
+    from types import SimpleNamespace
+    from agent.space import push_failed
+    mem = Memory(tmp_path); mem.upsert("places", {"id": "room", "screen": "world", "state": "place"})
+    tile(mem, "room", (0, 0)); tile(mem, "room", (-1, 0))
+    world = World(mem, 16); world.current_place, world.pos = "room", (-1, 0)
+    target = {"kind": "exit", "place": "room", "tile": (0, 0), "exit": {"placement": "left wall"}}
+    assert world.plan(target)[-1]["push"] == "LEFT"
+    skill = SimpleNamespace(failure={"stage": "crossing", "push": "LEFT"}, moves=[{"dir": "RIGHT", "shift": (-16, 0)}, {"dir": "LEFT", "shift": (16, 0)}])
+    world.failed_push(skill, "room", (-1, 0), "LEFT", 2)
+    assert mem.get("tiles", "room@0,0")["pushed"] == ["LEFT"] and mem.get("tiles", "room@-1,0")["pushed"] == []
+    assert world.plan(target)[-1]["push"] != "LEFT"
+    before = (tmp_path / "tiles.jsonl").read_text()
+    push_failed(mem, "room", (0, 0), "LEFT", 3)
+    assert (tmp_path / "tiles.jsonl").read_text() == before
+    mark_exit(mem, "room", (0, 0), "LEFT", "hall", (0, 0), 4)
+    assert Memory(tmp_path).get("tiles", "room@0,0")["pushed"] == []
+
+
+def test_blocked_push_keeps_only_blocked_evidence(tmp_path):
+    from types import SimpleNamespace
+    from agent.space import push_dirs
+    mem = Memory(tmp_path); world = World(mem, 16)
+    skill = SimpleNamespace(failure={"stage": "crossing", "push": "LEFT"}, moves=[{"dir": "LEFT", "shift": (0, 0)}])
+    world.prepare(skill, "room", False, 1); world.failed_push(skill, "room", (0, 0), "LEFT", 1)
+    assert mem.get("tiles", "room@0,0")["blocked"] == ["LEFT"] and mem.get("tiles", "room@0,0")["pushed"] == []
+    assert "LEFT" not in push_dirs(mem, "room", (0, 0))

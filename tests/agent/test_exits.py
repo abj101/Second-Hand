@@ -9,6 +9,31 @@ INFERRED = (2, 1, {"dir": "DOWN", "to": "hall", "arrive": [1, 0], "src": "inferr
 HALL = {"kind": "place", "place": "hall", "tile": (0, 0), "id": "hall", "stale": False}
 
 
+@pytest.mark.parametrize("misses", [1, 2])
+def test_crossed_exit_is_demoted_after_two_misses_and_crossing_resets_it(tmp_path, monkeypatch, misses):
+    from agent import world as module
+    from agent.skills import Ctx, SkillResult
+    from tests.agent.fakes import GridEnv, StubModel
+    mem = Memory(tmp_path); rooms_with(mem, [OBSERVED]); world, per = setup(mem, [])
+    env = GridEnv(); frame = env.screenshot(); ctx = Ctx(env, StubModel([]), 16)
+    monkeypatch.setattr(module, "approach", lambda *_a, **_k: SkillResult("blocked", "exit not crossed", 1, 0, frame, frame, (-16, 0), False, [{"dir": "RIGHT", "shift": (-16, 0)}], failure={"stage": "crossing", "reason": "exit not crossed"}))
+    leg = {"place": "room", "dirs": [], "push": "RIGHT", "expect": "hall", "exit_tile": (2, 0)}
+    for step in range(misses):
+        world.pos = (2, 0); world.travel(ctx, [leg], step + 2)
+    assert mem.get("crossings", "room@2,0>hall")["miss"] == misses and mem.get("tiles", "room@2,0")["pushed"] == ["RIGHT"]
+    assert world._exits("room", {"room", "hall"})[0]["status"] == ("refuted" if misses == 2 else "verified")
+    assert ("hall" in world._paths("room")) == (misses < 2)
+    assert any(o["label"].startswith("go through") for o in world.options(per, "room", {}, 5, inputs=INPUTS))
+    world._cross("room", (2, 0), "hall", (0, 0), 6)
+    assert mem.get("crossings", "room@2,0>hall")["miss"] == 0 and world._exits("room", {"room", "hall"})[0]["status"] == "verified"
+
+
+def test_exit_record_carries_perceived_wall(tmp_path):
+    mem = Memory(tmp_path); room(mem)
+    world, per = setup(mem, [{"name": "exit: doorway", "kind": "exit", "at": at(2, 0), "placement": "bottom wall"}])
+    assert world._exits("room", {"room"})[0]["placement"] == "bottom wall"
+
+
 def rooms_with(mem, doors):  # only the room and hall places, then the room's door tiles in the given order (insertion order is row order)
     mem.upsert("places", {"id": "room", "name": "Room", "screen": "world", "state": "place", "first": 1, "last": 1, "edges": []})
     mem.upsert("places", {"id": "hall", "name": "Hall", "screen": "world", "state": "place", "first": 1, "last": 1, "edges": []})
@@ -62,7 +87,7 @@ def test_unverified_exit_three_tiles_away_stays_a_separate_possible_exit(tmp_pat
     mark_exit(mem, "room", (2, 0), "RIGHT", "hall", (0, 0), 1)
     world, per = setup(mem, [{"name": "exit: stairs", "kind": "exit", "at": at(-1, 0)}])
     labels = [o["label"] for o in world.options(per, "room", {}, 3, inputs=INPUTS)]
-    assert any(l.startswith("go through RIGHT,") for l in labels) and any(l.startswith("go to stairs,") for l in labels)
+    assert any(l.startswith("go through RIGHT,") for l in labels) and any(l.startswith("walk onto stairs,") for l in labels)
 
 
 def test_two_verified_exits_with_different_destinations_next_to_each_other_stay_two(tmp_path):
@@ -143,7 +168,7 @@ def test_wall_neighbour_bump_refutes_exit_tile(tmp_path):
 
 def test_blocked_outward_push_refutes_floor_exit_tile(tmp_path):
     mem = Memory(tmp_path); room(mem)
-    mem.upsert("tiles", {"id": "room@4,0", "place": "room", "x": 4, "y": 0, "floor": True, "blocked": ["RIGHT"], "pushed": [], "exit": None, "step": 1})
+    mem.upsert("tiles", {"id": "room@4,0", "place": "room", "x": 4, "y": 0, "floor": True, "blocked": ["UP", "DOWN", "LEFT", "RIGHT"], "pushed": [], "exit": None, "step": 1})
     world, per = setup(mem, [])
     assert world._refuted("room", (4, 0)) == 1
 
@@ -154,3 +179,12 @@ def test_departure_crossing_prevents_refutation(tmp_path):
     world, per = setup(mem, [])
     world._cross("room", (2, 0), "hall", (0, 0), 2)
     assert world._refuted("room", (2, 0)) == 0
+
+
+def test_floor_exit_is_refuted_only_after_all_pushes_are_tried(tmp_path):
+    mem = Memory(tmp_path); room(mem); world, per = setup(mem, [])
+    row = {"id": "room@4,0", "place": "room", "x": 4, "y": 0, "floor": True, "blocked": ["RIGHT"], "pushed": [], "exit": None, "step": 1}
+    mem.upsert("tiles", row)
+    assert world._refuted("room", (4, 0)) == 0
+    mem.upsert("tiles", {**row, "pushed": ["UP", "DOWN", "LEFT"]})
+    assert world._refuted("room", (4, 0)) == 1

@@ -145,8 +145,9 @@ def test_observe_closes_canonical_place_on_arrival_and_thing_only_via_heard(tmp_
     assert nb.data["quests"][0]["reason"] == "reached" and nb.data["quests"][0]["by"] == "observe"
     assert nb.observe(4, "place:new") == []
     assert nb.heard(5, "Mira", "Library", "Here I am.", who="thing:merged") == "t2"
-    assert nb.data["quests"][1]["reason"] == "talked"
-    assert nb.observe(6, "place:new") == ["person"]
+    assert nb.data["quests"][1]["status"] == "open"
+    assert nb.data["text"][-1]["text"] == "Here I am." and nb.data["text"][-1]["who"] == "thing:mira"
+    assert nb.observe(6, "place:new") == []
     assert nb.data["quests"][2]["status"] == "open"
 
 
@@ -190,8 +191,9 @@ def test_observe_ignores_thing_quest_until_heard_from_target(tmp_path):
 
     nb.heard(4, "Mira", "Hall", "Hello.", who="thing:mira")
 
-    assert nb.data["quests"][0]["reason"] == "talked" and nb.data["quests"][0]["closed"] == 4
-    assert nb.observe(4, "place:hall") == ["q"]
+    assert nb.data["quests"][0]["status"] == "open"
+    assert nb.data["text"][-1]["text"] == "Hello." and nb.data["text"][-1]["who"] == "thing:mira"
+    assert nb.observe(4, "place:hall") == []
     assert nb.observe(5, "place:hall") == []
 
 
@@ -208,7 +210,7 @@ def test_place_quest_targeted_while_in_place_closes_only_on_arrival(tmp_path):
 
 
 @pytest.mark.parametrize(("target", "name", "done_when"), [
-    ("thing:person", "Mira", "Mira speaks to you"),
+    ("thing:person", "Mira", "target: Mira; close this quest with done when it is achieved"),
     ("thing:exit", "doorway", "you go through doorway"),
     ("thing:building", "large house", "you enter large house"),
     ("place:hall", "Hall", "you enter Hall"),
@@ -225,10 +227,39 @@ def test_render_focus_labels_target_and_limits_cited_text(tmp_path, target, name
     rendered = nb.render_focus(lambda ref: name)
     because = rendered.split("Because:\n", 1)[1].split("\nRecent:", 1)[0].splitlines()
 
-    assert f"Goal: Quest q (done when: {done_when})" in rendered
+    expected = f"Goal: Quest q ({done_when})" if target == "thing:person" else f"Goal: Quest q (done when: {done_when})"
+    assert expected in rendered
     assert len(because) == 1 and because[0] == f'Mira, step 1: "{cited}"'
     assert "Uncited text" not in rendered
     assert "Recent note" in rendered
+
+
+def test_plain_thing_focus_stays_open_until_done(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value)
+    key = nb.heard(0, None, "here", "Look at Mira.")
+    nb.apply_ops([{**add("q", target="thing:person"), "why": [key]}], 1)
+
+    rendered = nb.render_focus(lambda ref: "Mira")
+
+    assert "speaks to you" not in rendered
+    assert "(target: Mira; close this quest with done when it is achieved)" in rendered
+
+
+def test_focus_target_shows_a_text_name_as_a_guess(tmp_path):
+    from agent.loop import Loop
+    from agent.memory import Memory
+    from tests.agent.fakes import GridEnv, StubModel
+    mem = Memory(tmp_path / "memory")
+    mem.upsert("places", {"id": "hall", "name": "Hall", "screen": "world", "state": "place"})
+    mem.upsert("entities", {"id": "person", "name": "NPC", "kind": "npc", "place": "hall"})
+    loop = Loop(GridEnv(), StubModel([]), mem, "grid")
+    key = loop.notebook.heard(1, None, "Hall", "The sign says PROF.")
+    loop.notebook.apply_ops([{**add("q", target="thing:person"), "why": [key]}], 2)
+    mem.call("person", "PROF", 3, tier="text")
+
+    rendered = loop.notebook.render_focus(loop.world.label)
+
+    assert "(target: NPC, maybe PROF; close this quest with done when it is achieved)" in rendered
 
 
 def test_render_focus_shows_newest_cited_text_whole_and_cuts_older(tmp_path):
@@ -282,6 +313,15 @@ def test_render_focus_limits_recent_to_four_lines_of_120_chars(tmp_path):
     assert "note 0" not in "\n".join(recent) and "note 1" not in "\n".join(recent)
 
 
+def test_render_focus_uses_supplied_recent_trace_rows(tmp_path):
+    nb = notebook(tmp_path); nb.note(1, "Notebook log")
+
+    recent = nb.render_focus(lambda ref: ref, recent=["step 4: approach door -> blocked"])
+
+    assert "- step 4: approach door -> blocked" in recent
+    assert "Notebook log" not in recent
+
+
 def test_render_focus_empty_notebook_has_no_goal(tmp_path):
     nb = notebook(tmp_path)
 
@@ -328,7 +368,7 @@ def test_closed_thing_quest_shows_current_label_and_who_said(tmp_path):
     nb.heard(1, "MOM", "kitchen", "Go find the professor.", who="thing:a")
     assert nb.apply_ops([add("q", target="person")], 2)[0]["result"] == "ok"
     nb.heard(39, "MOM", "kitchen", "Ah, you came back.", who="thing:a")
-    assert nb.observe(39, None) == ["q"]
+    assert nb.apply_ops([{"op": "done", "key": "q", "reason": "talked to MOM, who said t1"}], 39)[0]["result"] == "ok"
     nb.heard(44, "MOM", "room", "PROF next door is looking for you.", who="thing:a")
 
     rendered = nb.render()
@@ -336,31 +376,6 @@ def test_closed_thing_quest_shows_current_label_and_who_said(tmp_path):
     assert '- q "Quest q": done at step 39 — talked to MOM, who said t' in rendered
     assert "PROF next door" in rendered
     assert "talked to person" not in rendered
-
-
-def test_talked_closes_targeted_thing_quest(tmp_path):
-    nb = notebook(tmp_path, ref=lambda value: value if str(value).startswith("thing:") else None,
-                  canon=lambda value: value.lower() if isinstance(value, str) else value)
-    nb.heard(1, "Guide", "Hall", "The door is open.", who="thing:guide")
-    assert nb.apply_ops([add("q", target="thing:GUIDE")], 2)[0]["result"] == "ok"
-
-    events = nb.talked(3, "thing:GUIDE")
-
-    assert [event["op"] for event in events] == ["observe"]
-    assert events[0]["key"] == "q"
-    assert nb.data["quests"][0]["status"] == "done"
-    assert nb.data["quests"][0]["reason"] == "talked"
-    assert nb.observe(3, None) == ["q"]
-
-
-def test_talked_does_not_close_for_reply_before_retarget(tmp_path):
-    nb = notebook(tmp_path, ref=lambda value: value if str(value).startswith("thing:") else None)
-    nb.heard(1, "Guide", "Hall", "The door is open.", who="thing:guide")
-    assert nb.apply_ops([add("q")], 2)[0]["result"] == "ok"
-    assert nb.apply_ops([{"op": "target", "key": "q", "target": "thing:guide"}], 3)[0]["result"] == "ok"
-
-    assert nb.talked(2, "thing:guide") == []
-    assert nb.data["quests"][0]["status"] == "open"
 
 
 def test_ambiguous_target_lists_each_candidate_ref(tmp_path):
@@ -431,3 +446,30 @@ def test_thing_quest_closes_entered_on_later_linked_move_but_ignores_other_place
     assert nb.observe(4, "place:inside") == ["q"]
     quest = nb.data["quests"][0]
     assert quest["status"] == "done" and quest["reason"] == "entered" and quest["closed"] == 4 and quest["by"] == "observe"
+
+
+def test_name_op_names_a_thing_from_cited_text(tmp_path):
+    named = []
+    nb = notebook(tmp_path, ref=lambda t: "thing:e1" if t == "e1" else None, name=lambda ref, text, key, step: named.append((ref.partition(":")[2], text, key, step)))
+    key = nb.heard(3, "Sign", "here", "A BALL OF FIRE")
+    rows = nb.apply_ops([{"op": "name", "key": "e1", "text": "Fire ball", "why": [key]}, {"op": "name", "key": "e1", "text": "Nope"},
+                         {"op": "name", "key": "zzz", "text": "X", "why": [key]}, {"op": "name", "key": "e1", "text": "", "why": [key]}], 4)
+    assert [r["result"] for r in rows][0] == "ok" and all(r["result"].startswith("error") for r in rows[1:])
+    assert named == [("e1", "Fire ball", key, 4)]
+
+
+def test_name_op_names_a_place_and_resolves_its_guess(tmp_path):
+    from agent.loop import Loop
+    from agent.memory import Memory
+    from tests.agent.fakes import GridEnv, StubModel
+    mem = Memory(tmp_path / "memory")
+    mem.upsert("places", {"id": "hall", "name": "Hall", "screen": "world", "state": "place"})
+    loop = Loop(GridEnv(), StubModel([]), mem, "grid")
+    key = loop.notebook.heard(1, None, "Hall", "A sign says LAB.")
+
+    result = loop.notebook.apply_ops([{"op": "name", "key": "place:hall", "text": "LAB", "why": [key]}], 2)
+
+    assert result[0]["result"] == "ok"
+    assert loop.world.ref("LAB") == "place:hall"
+    assert loop.world.label("place:hall") == "Hall, maybe LAB"
+    assert loop.notebook.apply_ops([{"op": "name", "key": "unknown", "text": "X", "why": [key]}], 3)[0]["result"] == 'error: "unknown" names no known thing or place'

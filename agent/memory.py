@@ -12,6 +12,34 @@ TRANSIENT = frozenset({"player", "exit", "cursor", "dialogue_box", "ui_element",
 RECURRING = ("menu_item", "move", "item", "option")
 ACTOR_KINDS = {"person", "npc", "character", "enemy", "monster", "animal"}
 STATIC_GATE = 1
+CLAIM_TIERS = {"text": 0, "said": 1}
+
+
+class Looks:
+    def __init__(self, path: Path, run: str):
+        self.path, self.run, self.rows, self.counts = Path(path), run, {}, {}
+        if self.path.exists():
+            with self.path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] not in self.rows:
+                            self.rows[row["id"]] = row; self._count(row)
+                    except (json.JSONDecodeError, UnicodeError): continue
+    def add(self, look, label, place, cell, step):
+        ident = f"{look}|{self.run}|{place}@{cell[0]},{cell[1]}|{label}"
+        if ident in self.rows: return self.rows[ident]
+        row = {"id": ident, "look": look, "label": label, "run": self.run, "place": place, "cell": list(cell), "step": step}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as stream: stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self.rows[ident] = row
+        self._count(row)
+        return row
+    def _count(self, row):
+        counts = self.counts.setdefault(row["look"], set()); counts.add(row["label"])
+    def says(self, look):
+        labels = self.counts.get(look, ())
+        return next(iter(labels)) if len(labels) == 1 else "mixed" if labels else None
 
 
 def normalize_kind(kind: str) -> str:
@@ -97,6 +125,7 @@ class Memory:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self.looks = None
         self._data: dict[str, dict[str, dict]] = {}
         for path in self.root.glob("*.jsonl"):
             store = path.stem
@@ -116,6 +145,11 @@ class Memory:
     def rows(self, store: str) -> list[dict]:
         return list(self._data.get(store, {}).values())
 
+    def learn_look(self, place, cell, label, step):
+        if self.looks is None: return
+        row = self.get("looks", f"{place}@{cell[0]},{cell[1]}")
+        if row: self.looks.add(row["look"], label, place, cell, step)
+
     def upsert(self, store: str, row: dict) -> dict:
         if not re.fullmatch(r"[\w.-]+", store) or not isinstance(row.get("id"), str):
             raise ValueError("store names and row ids must be simple strings")
@@ -125,11 +159,38 @@ class Memory:
             stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
         return row
 
-    def call(self, entity_id: str, name: str, step: int) -> dict | None:
-        row, name = self.get("entities", entity_id), str(name or "").strip()
-        if not row or not name or row.get("called"):
+    def mark_unreached(self, place, tile, at, step):
+        x, y = map(int, tile); ident = f"{place}@{x},{y}"; row = self.get("reach", ident) or {"id": ident, "place": place, "tile": [x, y], "n": 0, "step": step}
+        return self.upsert("reach", {**row, "n": row.get("n", 0) + 1, "step": step, "last": step, "at": list(at)})
+
+    def mark_reached(self, place, tile, step):
+        x, y = map(int, tile); ident = f"{place}@{x},{y}"; row = self.get("reach", ident)
+        if row and row.get("n", 0) and step > row.get("last", 0): return self.upsert("reach", {**row, "n": 0, "step": step, "reached": step})
+        return row
+
+    @staticmethod
+    def screen_id(per):
+        items = [str(e["name"]) for e in per.get("entities", []) if e.get("name") and e.get("selectable") is True]
+        return f"{per.get('screen')}|{'|'.join(sorted(items))}" if per.get("screen") != "world" and items else None
+    def observe_screen(self, per, step):
+        ident = self.screen_id(per)
+        if not ident: return None
+        items = [str(e["name"]) for e in per.get("entities", []) if e.get("name") and e.get("selectable") is True]
+        row = self.get("screens", ident) or {"id": ident, "screen": per["screen"], "items": items, "seen": 0, "first": step, "replies": {}}
+        return self.upsert("screens", {**row, "items": items, "seen": row["seen"] + 1, "last": step})
+    def screen_reply(self, ident, item, step, text):
+        row = self.get("screens", ident)
+        if not row or item not in row["items"]: return
+        replies = dict(row.get("replies", {})); replies[item] = [*replies.get(item, []), {"step": step, "text": str(text)[:80]}][-3:]
+        self.upsert("screens", {**row, "replies": replies})
+
+    def call(self, entity_id: str, name: str, step: int, tier: str = "said", key: str | None = None, store: str = "entities") -> dict | None:
+        """A name from the game, ranked: "text" (the planner read it in game text) < "said" (the game named the thing when the agent interacted with it).
+        A claim of the same or a higher tier replaces the old one; a lower tier never does. A `called` with no `called_src` counts as said."""
+        row, name = self.get(store, entity_id), str(name or "").strip()
+        if not row or not name or (row.get("called") and CLAIM_TIERS[tier] < CLAIM_TIERS[(row.get("called_src") or {}).get("tier", "said")]):
             return row
-        return self.upsert("entities", {**row, "called": name})
+        return self.upsert(store, {**row, "called": name, "called_src": {"tier": tier, "step": step, "key": key}})
 
     def _id(self, store: str, prefix: str) -> str:
         used = self._data.get(store, {})
@@ -245,7 +306,7 @@ class Memory:
             nk, at = normalize_kind(kind), entity.get("at")
             if nk == "exit" and at and any(c <= .02 or c >= .98 for c in at[:2]):
                 continue
-            tile = tiles.get(i) if tiles and kind not in RECURRING else None
+            tile = tiles.get(i) if tiles and (perception.get("screen") == "world" or kind not in RECURRING) else None  # menu lines keep name identity; a world thing keeps its position whatever it is called
             entities.append((i, entity, name, kind, nk, tile))
 
         # Tile-less and recurring entities keep their name-based identity.
@@ -278,7 +339,7 @@ class Memory:
             if hit and hit.get("place") == place and hit.get("state") != "merged" and _is_exit(hit.get("kind"), hit.get("name")) == exit_:  # a track never turns a passage into its walker
                 pairs.append(((-1,), i, hit))
             for row in rows:
-                if row.get("place") != place or row.get("state") == "merged" or not row.get("tile") or _is_exit(row.get("kind"), row.get("name")) != exit_:
+                if row.get("place") != place or row.get("state") == "merged" or not row.get("tile") or _is_exit(row.get("kind"), row.get("name")) != exit_ or _actor(row) != is_actor:
                     continue
                 d = max(abs(tile[0] - row["tile"][0]), abs(tile[1] - row["tile"][1]))
                 gate = min(4, 1 + max(0, step - row.get("last", step)) // 4) if (
@@ -300,7 +361,7 @@ class Memory:
                 row = next((r for r in self.rows("entities") if r.get("place") == place and r.get("state") != "merged" and not _actor(r)
                             and r.get("tile") and tuple(r["tile"]) == tuple(tile) and _is_exit(r.get("kind"), r.get("name")) == _is_exit(kind, name)), None)
             if row is None:
-                recurring = kind in RECURRING
+                recurring = kind in RECURRING and tile is None
                 eid = self._id("entities", name)
                 is_actor = nk in ACTOR_KINDS or nk == "player"
                 near = []
@@ -331,12 +392,16 @@ class Memory:
             if recent_names.count(shown_name) >= 3 and shown_name != row.get("name"):
                 if row.get("name") and row["name"] not in row.get("aliases", []): row["aliases"] = [*row.get("aliases", []), row["name"]]
                 row["name"] = shown_name
+            row_actor = _actor(row)
             recent_kinds = ["unknown" if str(k).casefold() == "player" else k for k in row.get("recent_kinds", [])]
             recent_kinds = [*recent_kinds, kind][-6:]
             row["recent_kinds"] = recent_kinds
-            shown_kind = max(recent_kinds, key=recent_kinds.count)
-            if recent_kinds.count(shown_kind) >= 3: row["kind"] = shown_kind
+            votes = [k for k in recent_kinds if _actor({"kind": k}) == row_actor]
+            if votes:
+                shown_kind = max(votes, key=votes.count)
+                if votes.count(shown_kind) >= 3: row["kind"] = shown_kind
             row.update(at=entity.get("at"), last=step, seen=row.get("seen", 0) + 1, status="seen", misses=0)
+            if _is_exit(kind, name) and entity.get("placement") in ("top wall", "bottom wall", "left wall", "right wall"): row["placement"] = entity["placement"]
             if tile is not None:
                 if _actor(row): row["tile"] = list(tile)
                 elif not row.get("tile") or tuple(row["tile"]) == tuple(tile): row["tile"] = list(tile); row.pop("pending_tile", None)

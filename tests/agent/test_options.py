@@ -11,6 +11,67 @@ INPUTS = GridEnv().inputs()
 BUTTONS = f"free buttons: {', '.join(INPUTS)}"
 
 
+def test_uncrossed_exit_rows_offer_each_push_and_keep_tried_facts(tmp_path):
+    from agent.space import DIRS, push_failed, push_dirs
+    mem = Memory(tmp_path); room(mem)
+    world, per = setup(mem, [{"name": "exit: doorway", "kind": "exit", "at": at(2, 0), "placement": "bottom wall"}])
+    rows = [o for o in world.options(per, "room", {}, 2, inputs=INPUTS) if o["ref"] == "exit:2,0"]
+    assert len(rows) == 1 and rows[0]["label"] == "walk onto doorway (bottom wall), 2 right"
+    assert rows[0]["action"] == {"thing": 1, "verb": "approach", "onto": True} and rows[0]["notes"] == ["exit, never crossed"]
+    push_failed(mem, "room", (2, 0), "LEFT", 3)
+    row = mem.get("tiles", "room@2,0"); mem.upsert("tiles", {**row, "blocked": ["RIGHT"]})
+    rows = [o for o in world.options(per, "room", {}, 4, inputs=INPUTS) if o["ref"] == "exit:2,0"]
+    assert len(rows) == 1 and rows[0]["state"] == "new" and rows[0]["action"] == {"thing": 1, "verb": "approach", "onto": True}
+    assert rows[0]["notes"] == ["exit, never crossed", "pressed LEFT: moved, no exit", "pressed RIGHT: blocked"]
+    failed = world.options(per, "room", {rows[0]["intent_key"]: {"n": 1, "why": "route blocked", "step": 4}}, 5, inputs=INPUTS)
+    walk = [o for o in failed if o["ref"] == "exit:2,0"]
+    assert len(walk) == 1 and walk[0]["state"] == "failed" and mem.get("tiles", "room@2,0")["pushed"] == ["LEFT"]
+    world.pos = (2, 0)
+    rows = [o for o in world.options(per, "room", {}, 5, inputs=INPUTS) if o["ref"] == "exit:2,0"]
+    assert [o["action"].get("push") for o in rows] == [*push_dirs(mem, "room", (2, 0), "bottom wall"), "LEFT", "RIGHT"]
+    assert all(o["label"].startswith(f"press {o['action']['push']} here:") and o["intent_key"].endswith(f">{o['action']['push']}") for o in rows)
+    assert rows[0]["notes"][0] == "exit, never crossed"
+    world.pos = (0, 0)
+    for direction in DIRS: push_failed(mem, "room", (2, 0), direction, 5)
+    rows = [o for o in world.options(per, "room", {}, 6, inputs=INPUTS) if o["ref"] == "exit:2,0"]
+    assert len(rows) == 1 and rows[0]["state"] == "failed" and rows[0]["label"] == "go to doorway, 2 right" and rows[0]["notes"][0].startswith("exit failed: blocked ")
+
+
+def test_uncrossed_exit_direction_facts_come_from_tile_memory(tmp_path):
+    mem = Memory(tmp_path); room(mem)
+    world, per = setup(mem, [{"name": "exit: doorway", "kind": "exit", "at": at(2, 2), "placement": "bottom wall"}])
+    tile(mem, 3, 2, {"dir": "RIGHT", "to": "hall", "arrive": [0, 0], "src": "inferred"})
+    world.pos = (2, 2)
+    rows = {o["action"]["push"]: o for o in world.options(per, "room", {}, 2, inputs=INPUTS) if o["ref"] == "exit:2,2"}
+    assert rows["DOWN"]["label"].endswith(": toward the bottom wall, onto ground not yet seen")
+    assert rows["UP"]["label"].endswith(": back onto floor you walked")
+    assert rows["RIGHT"]["label"].endswith(": onto a known exit to Hall")
+    assert all(o["notes"] == ["exit, never crossed"] for o in rows.values())
+
+
+def test_explicit_push_controls_screen_and_remembered_exit_routes(tmp_path):
+    mem = Memory(tmp_path); room(mem)
+    entity = {"name": "exit: doorway", "kind": "exit", "at": at(2, 0), "placement": "left wall"}
+    world, per = setup(mem, [entity]); loop = Loop(GridEnv(), StubModel([]), mem, "grid"); loop.world = world; loop.tile_px = 16
+    _, route, refused = loop._approach_route("room", entity, per["entities"][0], lambda _: (2, 0), "", push="DOWN")
+    assert not refused and route["push"] == "DOWN"
+    target = world.resolve("exit:2,0", {"screen": "world", "entities": []}, "room")
+    assert world.plan(target, push="DOWN")[-1]["push"] == "DOWN"
+    assert world.plan(target, onto=True)[-1] == {"place": "room", "dirs": ["RIGHT", "RIGHT"], "push": None, "expect": None, "target": target}
+    _, onto_route, refused = loop._approach_route("room", entity, per["entities"][0], lambda _: (2, 0), "", onto=True)
+    assert not refused and onto_route == {"dirs": ["RIGHT", "RIGHT"], "push": None}
+
+
+def test_unreached_note_is_shared_by_rows_to_a_tile_and_clears_on_arrival(tmp_path):
+    mem = Memory(tmp_path); room(mem)
+    world, per = setup(mem, [{"name": "exit: doorway", "kind": "exit", "at": at(2, 0)}, {"name": "Rock", "kind": "object", "at": at(2, 0)}])
+    mem.mark_unreached("room", (2, 0), (1, 0), 3)
+    rows = [o for o in world.options(per, "room", {}, 4, inputs=INPUTS) if "doorway" in o["label"] or "Rock" in o["label"]]
+    assert len(rows) == 2 and all("not reached: stopped at (1,0) 1× (last step 3)" in o["notes"] for o in rows)
+    mem.mark_reached("room", (2, 0), 4)
+    assert mem.get("reach", "room@2,0")["n"] == 0 and mem.get("reach", "room@2,0")["reached"] == 4
+
+
 def at(dx, dy):  # GridEnv(wander=True) geometry: the player's centre is (88, 72), tiles are 16 px
     return [(88 + 16 * dx) / 160, (72 + 16 * dy) / 144]
 
@@ -62,11 +123,28 @@ def test_modal_screen_offers_its_choices_then_free_input_and_no_go_to(tmp_path):
     opts = world.options(per, "room", {}, 5, inputs=INPUTS)
     assert [(o["tool"], o["label"]) for o in opts] == [("select", "select fight"), ("select", "select bag"), ("advance", "advance"), ("cancel", "cancel"), ("buttons", BUTTONS)]
     assert opts[0]["action"] == {"thing": 1, "verb": "select"} and opts[2]["action"] == {"verb": "advance"} and opts[-1]["action"] is None
-    assert all(o["ref"] for o in opts[:-1])
+    assert [o["ref"] for o in opts[:-1]] == [None, None, "modal:advance", "modal:cancel"]
+    assert [o["intent_key"] for o in opts[:-1]] == ["room|select|fight", "room|select|bag", "room|advance|modal:advance", "room|cancel|modal:cancel"]
     kb = Memory(tmp_path / "kb"); room(kb)
     world, per = setup(kb, [{"name": "keyboard", "kind": "keyboard", "at": [.5, .7]}, {"name": "letters", "kind": "menu_item", "at": [.4, .4], "selectable": True}], screen="keyboard")
     labels = [o["label"] for o in world.options(per, "room", {}, 5, inputs=INPUTS)]
     assert labels == ["select letters", "advance", "cancel", "type text into the field", BUTTONS]
+
+
+def test_modal_select_row_shows_latest_screen_reply(tmp_path):
+    mem = Memory(tmp_path); room(mem)
+    world, per = setup(mem, [{"name": "RUN", "kind": "menu_item", "at": [.3, .4], "selectable": True}], screen="battle")
+    mem.upsert("screens", {"id": "battle|RUN", "screen": "battle", "items": ["RUN"], "seen": 1, "first": 1, "last": 1,
+                            "replies": {"RUN": [{"step": 7, "text": "Choice unavailable."}]}})
+    row = next(o for o in world.options(per, "room", {}, 8) if o["tool"] == "select")
+    assert row["notes"] == ['chosen step 7: "Choice unavailable."']
+
+
+def test_keyboard_type_row_notes_typing_cost(tmp_path):
+    mem = Memory(tmp_path); room(mem)
+    world, per = setup(mem, [{"name": "keyboard", "kind": "keyboard", "at": [.5, .7]}], screen="keyboard")
+    row = next(o for o in world.options(per, "room", {}, 5) if o["tool"] == "type")
+    assert row["notes"] == ["typing costs about 3 presses per letter"]
 
 
 def labels_on(tmp_path, entities, screen):
@@ -230,7 +308,7 @@ def test_two_room_exit_counts_only_departure_crossings(tmp_path):
 def test_perceived_exit_never_crossed_is_unverified_then_refuted_after_two_failed_tries(tmp_path):
     mem = Memory(tmp_path); room(mem)
     world, per = setup(mem, [{"name": "exit: wall", "kind": "exit", "at": at(1, -2)}])  # a floor tile the agent never crossed
-    assert any(o["label"].startswith("go to wall,") and "exit, never crossed" in o["notes"] for o in world.options(per, "room", {}, 3, inputs=INPUTS))
+    assert any(o["label"].startswith("walk onto wall,") and "exit, never crossed" in o["notes"] for o in world.options(per, "room", {}, 3, inputs=INPUTS))
     for x, direction in ((0, "RIGHT"), (2, "LEFT")):
         row = mem.get("tiles", f"room@{x},-2")
         mem.upsert("tiles", {**row, "blocked": [direction]})
@@ -315,10 +393,10 @@ def test_untried_edge_into_a_seen_cell_is_not_unexplored_so_the_dead_end_fires(t
 
 def test_each_explore_direction_has_a_ref_and_concrete_action(tmp_path, monkeypatch):
     world = World(two_rooms(tmp_path, []), 16); world.current_place = "a"
-    world.explore_dirs = lambda place: {"UP": {"dirs": ["UP", "UP"], "to": [0, -2]}, "RIGHT": {"dirs": ["RIGHT"], "to": [2, 0]}}
+    world.explore_dirs = lambda place: {"UP": {"dirs": ["UP", "UP"], "unseen": 3, "to": [0, -2]}, "RIGHT": {"dirs": ["RIGHT"], "unseen": 1, "to": [2, 0]}}
     per = {"screen": "world", "text": [], "entities": [player()]}
     rows = [o for o in world.options(per, "a", {}, 3, inputs=INPUTS) if o["tool"] == "explore"]
-    assert [o["label"] for o in rows] == ["explore UP, 2 steps to unseen ground", "explore RIGHT, 1 steps to unseen ground"]
+    assert [o["label"] for o in rows] == ["explore UP, 2 steps, 3 unseen cells that way", "explore RIGHT, 1 steps, 1 unseen cells that way"]
     assert [o["ref"] for o in rows] == ["explore:a:up", "explore:a:right"]
     assert [o["action"] for o in rows] == [{"go_to": "unexplored", "dir": "UP"}, {"go_to": "unexplored", "dir": "RIGHT"}]
 
@@ -393,7 +471,8 @@ def test_exit_on_the_players_own_tile_is_crossed_by_its_verified_push_or_not_off
     mat = [{"name": "exit: door mat", "kind": "exit", "at": at(0, 0)}]
     mem = Memory(tmp_path / "unverified"); room(mem)
     world, per = setup(mem, mat); world.pos = (0, 0)
-    assert not any(o["tool"] == "approach" and "door mat" in o["label"] for o in world.options(per, "room", {}, 3, inputs=INPUTS))
+    rows = [o for o in world.options(per, "room", {}, 3, inputs=INPUTS) if o["ref"] == "exit:0,0"]
+    assert len(rows) == 4 and all(o["label"].startswith("press ") and " here:" in o["label"] for o in rows)
     mem = Memory(tmp_path / "verified"); room(mem); tile(mem, 0, 0, {"dir": "DOWN", "to": "hall", "arrive": [0, 0], "src": "observed"})
     world, per = setup(mem, mat); world.pos = (0, 0)
     row = next(o for o in world.options(per, "room", {}, 3, inputs=INPUTS) if o["ref"] == "exit:0,0")
@@ -472,7 +551,8 @@ def test_menu_replay_counts_only_repeated_novel_blocks_and_success_clears(tmp_pa
 
 def test_tied_remembered_things_sort_without_comparing_rows(tmp_path):  # regression: equal sort keys used to compare row dicts (TypeError)
     mem = Memory(tmp_path); room(mem)
-    for n in range(2): mem.upsert("entities", {"id": f"ghost{n}", "name": "crate", "kind": "person", "place": "room", "tile": [1, 2], "status": "remembered", "last": 1, "seen": 1})
+    for y in range(3, 23): tile(mem, 1, y)
+    for n in range(2): mem.upsert("entities", {"id": f"ghost{n}", "name": "crate", "kind": "person", "place": "room", "tile": [1, 22], "status": "remembered", "last": 1, "seen": 1})
     world, per = setup(mem, [])
     opts = world.options(per, "room", {}, 9, inputs=INPUTS)
     assert [o["n"] for o in opts] == list(range(1, len(opts) + 1))
@@ -481,7 +561,9 @@ def test_tied_remembered_things_sort_without_comparing_rows(tmp_path):  # regres
 
 def test_off_screen_things_with_one_name_are_one_row_to_the_nearest(tmp_path):
     mem = Memory(tmp_path); room(mem)
-    for n, tile in enumerate(([2, 2], [-2, 1], [0, 2])): mem.upsert("entities", {"id": f"post{n}", "name": "post", "kind": "person", "place": "room", "tile": tile, "status": "remembered", "last": 1, "seen": 1})
+    for x in (-2, 0, 2):
+        for y in range(3, 23): tile(mem, x, y)
+    for n, spot in enumerate(([2, 22], [-2, 21], [0, 22])): mem.upsert("entities", {"id": f"post{n}", "name": "post", "kind": "person", "place": "room", "tile": spot, "status": "remembered", "last": 1, "seen": 1})
     world, per = setup(mem, [])
     rows = [o for o in world.options(per, "room", {}, 9, inputs=INPUTS) if "post" in o["label"]]
     assert len(rows) == 1 and "(nearest of 3)" in rows[0]["label"] and rows[0]["action"] == {"go_to": "thing:post2"}
@@ -537,7 +619,8 @@ def test_off_screen_static_thing_with_history_or_failure_keeps_its_row(tmp_path)
 
 def test_off_screen_actor_with_no_history_keeps_its_row(tmp_path):
     mem = Memory(tmp_path); room(mem)
-    mem.upsert("entities", {"id": "mom1", "name": "mom", "kind": "person", "place": "room", "tile": [2, 2], "status": "remembered", "last": 1, "seen": 1})
+    for y in range(3, 23): tile(mem, 2, y)
+    mem.upsert("entities", {"id": "mom1", "name": "mom", "kind": "person", "place": "room", "tile": [2, 22], "status": "remembered", "last": 1, "seen": 1})
     world, per = setup(mem, [])
     assert [o for o in world.options(per, "room", {}, 9, inputs=INPUTS) if "mom" in o["label"]]
 

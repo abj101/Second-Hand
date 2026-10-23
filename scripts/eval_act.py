@@ -73,6 +73,7 @@ def main(argv=None):
     ap.add_argument("--dry",action="store_true",help="--om cases: no requests (the default)")
     ap.add_argument("--steps",help="--om cases: comma-separated case steps to run (default all)")
     ap.add_argument("--max-inconclusive",type=int,default=3,help="--om points: maximum inconclusive cases for exit 0")
+    ap.add_argument("--points",type=Path,default=POINTS,help="--om points: decision-point cases file")
     ap.add_argument("--fresh",action="store_true",help="--om cases/outcomes: rebuild the replay snapshots")
     a=ap.parse_args(argv)
     if not a.om: ap.error("choose an --om replay mode")
@@ -618,8 +619,7 @@ def _plan_checkpoint(run, step):
     out = _qs6_scratch(f"checkpoint/{run}_{step}")
     shutil.rmtree(out, ignore_errors=True); shutil.copytree(cp / "memory", out / "memory")
     env, harness = _PlanCheckpointEnv(), json.loads((cp / "harness.json").read_text(encoding="utf-8"))
-    modes = harness.get("modes") or {}
-    loop = Loop(env, None, Memory(out / "memory"), "pokemon_red", act_text=bool(modes.get("act_text", False)), decide=bool(modes.get("decide", False)))
+    loop = Loop(env, None, Memory(out / "memory"), "pokemon_red")
     loop.restore(harness)
     return loop, env
 
@@ -850,12 +850,25 @@ def points_checks(case, options, goal="", plan_prompt=None):
     for entry in _point_entries(case.get("note_re")):
         matches = [o for o in options if re.search(entry["label_re"], o.get("label", ""), re.I) and re.search(entry["re"], " ".join(o.get("notes") or []), re.I)]
         rows.append(("note_re", bool(matches), f"{entry['label_re']} notes / {entry['re']}: {len(matches)} match(es)"))
+    for entry in _point_entries(case.get("absent")):
+        matches = [o for o in options if re.search(entry["label_re"], o.get("label", ""), re.I) and re.search(entry.get("tool", ".*"), o.get("tool", ""), re.I)]
+        rows.append(("absent", not matches, f"{entry['tool']} / {entry['label_re']}: {len(matches)} match(es)"))
     for pattern in _point_patterns(case.get("goal_re")):
         line = next((line for line in goal.splitlines() if line.startswith("Goal:")), "")
         rows.append(("goal_re", bool(re.search(pattern, line, re.I)), f"{pattern}: {line}"))
     for pattern in _point_patterns(case.get("plan_re")):
         if plan_prompt is None: rows.append(("plan_re", True, f"{pattern}: NOT APPLICABLE"))
         else: rows.append(("plan_re", bool(re.search(pattern, plan_prompt, re.I)), f"{pattern}: {'matched' if re.search(pattern, plan_prompt, re.I) else 'not found'}"))
+    focus = next((line for line in goal.splitlines() if line.startswith("Goal:")), "")
+    has_view = bool(plan_prompt and "Map and memory: " in plan_prompt)
+    view = plan_prompt.split("Map and memory: ", 1)[1].split("\nText on screen now:", 1)[0] if has_view else ""
+    text = f"{focus}\n{view}"
+    for pattern in _point_patterns(case.get("text_absent")):
+        matched = re.search(pattern, text, re.I | re.S) is not None
+        rows.append(("text_absent", has_view and not matched, f"{pattern}: {'matched' if matched else 'not found' if has_view else 'planner view not captured'}"))
+    for pattern in _point_patterns(case.get("text_re")):
+        matched = re.search(pattern, text, re.I | re.S) is not None
+        rows.append(("text_re", has_view and matched, f"{pattern}: {'matched' if matched else 'not found' if has_view else 'planner view not captured'}"))
     return rows
 
 def _point_entries(value): return value if isinstance(value, list) else [value] if isinstance(value, dict) else []
@@ -907,9 +920,7 @@ def _points_case(case, live=False, counter=None, no_cache=False):
     loop_mod.act = capture_act
     status, reason = "PASS", ""
     try:
-        modes = harness.get("modes") or {}
-        loop = Loop(env, stub, Memory(work / "memory"), "pokemon_red",
-                    act_text=bool(modes.get("act_text", False)), decide=bool(modes.get("decide", False)))
+        loop = Loop(env, stub, Memory(work / "memory"), "pokemon_red")
         stub.loop = loop
         try: loop.restore(harness)
         except ValueError as e: raise PointsInconclusive(f"cannot restore checkpoint harness: {e}") from e
@@ -952,8 +963,8 @@ def _points_case(case, live=False, counter=None, no_cache=False):
     found["ledger_unchanged"] = before == _budget()
     return found
 
-def om_points(live=False, max_inconclusive=3, steps=None, no_cache=False):
-    cases = json.loads(POINTS.read_text(encoding="utf-8"))
+def om_points(live=False, max_inconclusive=3, steps=None, no_cache=False, points=POINTS):
+    cases = json.loads(Path(points).read_text(encoding="utf-8"))
     if steps: cases = [c for c in cases if str(c["step"]) in steps.split(",")]
     counter, before, results = {"requests": 0}, _budget(), []
     for case in cases:
@@ -1001,7 +1012,7 @@ def om_main(a, ap):
         if a.om == "talk": return om_talk(a.run)
         if a.om == "act-size": return om_act_size(a.run, a.from_step)
         if a.om == "reliability": return om_reliability(a.run, a.from_step)
-        if a.om == "points": return om_points(a.live, a.max_inconclusive, a.steps, a.no_cache)
+        if a.om == "points": return om_points(a.live, a.max_inconclusive, a.steps, a.no_cache, a.points)
         return om_branch(a.run, a.from_step, a.pick) if a.om == "branch" else om_truth(a.run, no_names=a.strip_place, exact_exit=a.exact_exit) if a.om == "truth" else om_places() if a.om == "places" else om_outcomes(a.steps, a.fresh) if a.om == "outcomes" else om_cases(a.live, a.steps, a.fresh)
     except OmIncompatible as e: print(f"incompatible old replay / inconclusive: {e}", flush=True); return 2
     except OmAbort as e: print(f"ABORT: {e}", flush=True); return 2

@@ -11,15 +11,16 @@ def _refs(value):
 
 
 class Notebook:
-    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None) -> None:
+    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None, name=None) -> None:
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
         self.file, self.history = root / "notebook.json", root / "notebook.history"
         self.ref, self.canon = ref or (lambda text: None), canon or (lambda value: value)
-        self.label, self.refs = label or self._label, refs or (lambda: [])
+        self.label, self.refs = label or (lambda target: value.partition(":")[2] if (value := str(target).strip()).partition(":")[0] in ("place", "thing") and ":" in value else value), refs or (lambda: [])
         self.ties, self.route = ties or (lambda text: []), route or (lambda ref: None)
         self.is_exit = is_exit or (lambda ref: False)
         self.leads_to = leads_to or (lambda ref: [])
+        self.name = name or (lambda ident, text, key, step: None)  # applies a name the planner read in game text
         try:
             loaded = json.loads(self.file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -34,7 +35,6 @@ class Notebook:
             self.data = {"text": [], "quests": [], "last": {}, "here": None, "moves": []}
             self.log = []
         if not isinstance(self.log, list): self.log = []
-        self._heard_closed = []
 
     @property
     def focus(self):
@@ -62,12 +62,6 @@ class Notebook:
             return None
         resolved = self.canon(resolved)
         return resolved if isinstance(resolved, str) and resolved.startswith(("place:", "thing:")) else None
-
-    @staticmethod
-    def _label(target):
-        value = str(target).strip()
-        kind, sep, ident = value.partition(":")
-        return ident if sep and kind in ("place", "thing") else value
 
     def _apply(self, op, key, step, op_data, event):
         quests = self.data["quests"]
@@ -116,7 +110,15 @@ class Notebook:
             if resolved is None: return self._no_target(target)
             quest.update(target=resolved, retargeted=step)
             event["quest"] = quest
-        if op in ("add", "done", "drop", "reopen", "top", "target"):
+        elif op == "name":
+            text, refs = op_data.get("text"), _refs(op_data.get("why"))
+            resolved = self._resolve(key)
+            if resolved is None or not resolved.startswith(("thing:", "place:")): return f'"{key}" names no known thing or place'
+            if not isinstance(text, str) or not text.strip() or len(text.strip()) > 40: return "text must be 1 to 40 characters"
+            if not refs or any(not isinstance(r, str) or not self._known_key(r) for r in refs): return "why must cite game-text keys"
+            event["name"] = {"thing": resolved, "text": text.strip(), "why": refs}
+            self.name(resolved, text.strip(), refs[0], step)
+        if op in ("add", "done", "drop", "reopen", "top", "target", "name"):
             return None
         return "unknown op"
 
@@ -156,28 +158,14 @@ class Notebook:
                  "who": self.canon(who) if who else None}
         self.data["text"].append(value)
         events = [{"step": step, "op": "text", "value": value}]
-        events.extend(self.talked(step, who))
         self._save(events)
         return key
 
-    def talked(self, step: int, who) -> list[dict]:
-        who = self.canon(who) if who else None
-        events = []
-        for quest in self.data["quests"]:
-            target = quest.get("target")
-            since = quest.get("retargeted") or quest.get("opened")
-            if quest.get("status") != "open" or not target or who is None or target.partition(":")[0] != "thing": continue
-            if self.canon(target) != who or (type(since) is int and step < since): continue
-            quest.update(status="done", closed=step, reason="talked", by="observe")
-            self._heard_closed.append(quest["key"])
-            events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
-        return events
-
     def observe(self, step: int, place: str | None) -> list[str]:
-        """Close place quests on arrival (here changed to the target) after the target was set; heard closures come first. Crossings are kept for _close_crossed."""
+        """Close place quests on arrival after the target was set; crossings are kept for _close_crossed."""
         here = self.canon(place) if place is not None else None
         prev, self.data["here"] = self.data["here"], here
-        closed, self._heard_closed = self._heard_closed, []
+        closed = []
         events = []
         if prev is not None and here is not None and prev != here:
             self.data["moves"] = (self.data["moves"] + [[step, prev, here]])[-MAX_MOVES:]
@@ -292,7 +280,7 @@ class Notebook:
         lines.extend(self._text_line(row) if i >= cut else self._text_line(row, 160) for i, row in enumerate(uncited))
         return "\n".join(lines)
 
-    def render_focus(self, label) -> str:
+    def render_focus(self, label, recent=None) -> str:
         quest = self.focused_quest()
         lines = []
         if quest:
@@ -303,7 +291,7 @@ class Notebook:
                 if kind == "thing":
                     done_when = (f" (done when: you go through {label(target)})" if self.is_exit(target) else
                                  f" (done when: you enter {label(target)})" if self.leads_to(target) else
-                                 f" (done when: {label(target)} speaks to you)")
+                                 f" (target: {label(target)}; close this quest with done when it is achieved)")
                 else: done_when = f" (done when: you enter {label(target)})"
             lines.extend([f"Goal: {quest['text']}{done_when}", "Because:"])
             rows = self._game_text_for([quest])[:3]
@@ -313,6 +301,6 @@ class Notebook:
         text = lambda row, limit: f"{row.get('speaker') or 'text'}, step {row.get('step', '?')}: \"{row.get('text', '')}\""[:limit]
         newest = max(rows, key=lambda row: row.get("step", 0), default=None)
         cited = [text(row, None if row is newest else 160) for row in rows]  # newest whole while the focus block stays within 600 characters
-        tail = ["Recent:"] + [f"- step {entry.get('step')}: {entry.get('text')}"[:120] for entry in self.log[-4:]]
+        tail = ["Recent:"] + ([f"- {entry}"[:120] for entry in recent] if recent is not None else [f"- step {entry.get('step')}: {entry.get('text')}"[:120] for entry in self.log[-4:]])
         if len("\n".join(lines + cited + tail)) > 600: cited = [text(row, 160) for row in rows]
         return "\n".join(lines + cited + tail)

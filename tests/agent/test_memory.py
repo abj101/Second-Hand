@@ -1,6 +1,44 @@
 import json
 
-from agent.memory import TRANSIENT, Memory, conf, normalize_kind
+from agent.memory import Looks, TRANSIENT, Memory, conf, normalize_kind
+
+
+def test_call_can_store_a_place_name_with_text_provenance(tmp_path):
+    mem = Memory(tmp_path)
+    mem.upsert("places", {"id": "hall", "name": "Hall", "screen": "world", "state": "place"})
+
+    row = mem.call("hall", "LAB", 3, tier="text", store="places")
+
+    assert row["called"] == "LAB" and row["called_src"] == {"tier": "text", "step": 3, "key": None}
+
+
+def test_looks_load_deduplicates_and_reports_mixed_evidence(tmp_path):
+    path = tmp_path / "looks.jsonl"
+    row = {"id": "a|r|room@1,2|wall", "look": "a", "label": "wall", "run": "r", "place": "room", "cell": [1, 2], "step": 2}
+    path.write_text(json.dumps(row) + "\n" + json.dumps(row) + "\n", encoding="utf-8")
+    looks = Looks(path, "next")
+    assert looks.says("a") == "wall" and len(looks.rows) == 1
+    looks.add("a", "wall", "room", (1, 2), 3)
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 3
+    looks.add("a", "floor", "room", (2, 2), 4)
+    assert looks.says("a") == "mixed" and looks.says("missing") is None
+
+
+def test_learn_look_uses_only_a_seen_cell(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "game.jsonl", "run")
+    mem.learn_look("room", (1, 2), "wall", 1)
+    assert not (tmp_path / "game.jsonl").exists()
+    mem.upsert("looks", {"id": "room@1,2", "place": "room", "x": 1, "y": 2, "look": "same", "step": 1})
+    mem.learn_look("room", (1, 2), "wall", 2)
+    mem.learn_look("room", (1, 2), "floor", 3)
+    assert mem.looks.says("same") == "mixed"
+
+
+def test_exit_keeps_latest_wall_placement(tmp_path):
+    mem = Memory(tmp_path)
+    for step, wall in enumerate(("bottom wall", "middle", "room edge", "screen edge", "left wall"), 1):
+        ident = mem.observe({"screen": "world", "entities": [{"kind": "exit", "name": "doorway", "at": [.5, .5], "placement": wall}]}, "room", step, {0: (0, 0)})[0]
+        assert mem.get("entities", ident)["placement"] == ("left wall" if step == 5 else "bottom wall")
 
 
 def test_upsert_restart_replay_and_unknown_store(tmp_path):
@@ -10,6 +48,25 @@ def test_upsert_restart_replay_and_unknown_store(tmp_path):
     assert mem.get("odd_store", "x")["value"] == 2
     restarted = Memory(tmp_path)
     assert restarted.rows("odd_store") == [{"id": "x", "value": 2}]
+
+
+def test_screen_store_keys_by_item_set_keeps_order_and_three_latest_replies(tmp_path):
+    mem = Memory(tmp_path)
+    per = {"screen": "battle", "entities": [
+        {"name": "RUN", "selectable": True}, {"name": "ITEM", "selectable": True},
+    ]}
+    row = mem.observe_screen(per, 1)
+    assert row["id"] == "battle|ITEM|RUN" and row["items"] == ["RUN", "ITEM"]
+    mem.screen_reply(row["id"], "RUN", 1, "one")
+    mem.screen_reply(row["id"], "RUN", 2, "two")
+    mem.screen_reply(row["id"], "RUN", 3, "three")
+    mem.screen_reply(row["id"], "RUN", 4, "four")
+    other = mem.observe_screen({"screen": "battle", "entities": [{"name": "RUN", "selectable": True}]}, 5)
+    assert other["id"] == "battle|RUN" and other["items"] == ["RUN"]
+    assert mem.get("screens", row["id"])["replies"]["RUN"] == [
+        {"step": 2, "text": "two"}, {"step": 3, "text": "three"}, {"step": 4, "text": "four"},
+    ]
+    assert Memory(tmp_path).get("screens", row["id"])["seen"] == 1
 
 
 def test_places_cut_mints_and_modal_keeps_place(tmp_path):
@@ -84,6 +141,23 @@ def test_position_identity_relabels_co_visible_things_and_keeps_tracks(tmp_path)
     assert mem.observe({"entities": [{"name": "player", "kind": "player"}]}, "s", 2,
                        {0: (8, 8)}, {0: track})[0] == track
     assert mem.get("entities", track)["kind"] == "npc"
+
+
+def test_position_identity_keeps_actor_and_static_classes_separate(tmp_path):
+    mem = Memory(tmp_path)
+    static = mem.observe({"entities": [{"name": "item 1", "kind": "object"}]}, "room", 1, {0: (2, 2)})[0]
+    actor = mem.observe({"entities": [{"name": "clerk", "kind": "npc"}]}, "room", 2, {0: (2, 2)})[0]
+    assert actor != static
+    assert mem.observe({"entities": [{"name": "item 1", "kind": "object"}]}, "room", 3, {0: (2, 2)})[0] == static
+    assert mem.observe({"entities": [{"name": "clerk", "kind": "npc"}]}, "room", 4, {0: (3, 2)})[0] == actor
+
+    # A pixel-track hit still keeps its identity, but another-class vote cannot change its kind.
+    tracked = mem.observe({"entities": [{"name": "poster", "kind": "object"}]}, "room", 5, {0: (5, 5)})[0]
+    for step in range(6, 9):
+        assert mem.observe({"entities": [{"name": "person", "kind": "npc"}]}, "room", step,
+                           {0: (5, 5)}, {0: tracked})[0] == tracked
+    row = mem.get("entities", tracked)
+    assert row["kind"] == "object" and "npc" in row["kinds"] and row["recent_kinds"] == ["object", "npc", "npc", "npc"]
 
 
 def test_static_tile_moves_only_after_two_agreeing_sightings(tmp_path):
@@ -456,3 +530,27 @@ def test_exit_perception_never_joins_a_wall_on_its_tile(tmp_path):
     other = Memory(tmp_path / "wall_only")
     other_wall = other.observe({"entities": [wall]}, "p", 1, {0: (3, 3)})[0]
     assert other.observe({"entities": [{"name": "exit: path", "kind": "exit", "at": [.5, .5]}]}, "p", 2, {0: (3, 3)})[0] != other_wall
+
+
+def test_world_screen_item_keeps_its_tile_and_menu_item_keeps_its_name(tmp_path):
+    mem = Memory(tmp_path)
+    first = mem.observe({"screen": "world", "entities": [{"name": "ball", "kind": "item"}]}, "p", 1, {0: (3, 4)})[0]
+    assert mem.get("entities", first)["tile"] == [3, 4] and mem.get("entities", first)["place"] == "p"
+    assert mem.observe({"screen": "world", "entities": [{"name": "sphere", "kind": "item"}]}, "p", 2, {0: (3, 4)})[0] == first
+    potion = mem.observe({"screen": "menu", "entities": [{"name": "potion", "kind": "item"}]}, "m1", 3, {0: (3, 4)})[0]
+    assert mem.observe({"screen": "menu", "entities": [{"name": "potion", "kind": "item"}]}, "m2", 4, {0: (5, 5)})[0] == potion
+    assert not mem.get("entities", potion).get("tile")
+
+
+def test_called_claims_rank_by_tier(tmp_path):
+    mem = Memory(tmp_path); mem.upsert("entities", {"id": "a", "name": "x"}); mem.upsert("entities", {"id": "b", "name": "x", "called": "OLD"})
+    mem.call("a", "SIGN", 1, tier="text", key="t-1")
+    assert mem.get("entities", "a")["called"] == "SIGN" and mem.get("entities", "a")["called_src"] == {"tier": "text", "step": 1, "key": "t-1"}
+    mem.call("a", "OAK", 2)  # said replaces text
+    assert mem.get("entities", "a")["called"] == "OAK" and mem.get("entities", "a")["called_src"]["tier"] == "said"
+    mem.call("a", "LATE", 3, tier="text", key="t-2")  # text never replaces said
+    assert mem.get("entities", "a")["called"] == "OAK"
+    mem.call("a", "OAK2", 5)  # a newer said replaces an older said
+    assert mem.get("entities", "a")["called"] == "OAK2"
+    mem.call("b", "NEW", 4, tier="text", key="t-3")  # an old called with no called_src counts as said
+    assert mem.get("entities", "b")["called"] == "OLD"

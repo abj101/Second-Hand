@@ -4,14 +4,15 @@ from dataclasses import dataclass
 
 SYSTEM = (
     "You are the strategist in an unfamiliar game; quests are outcomes in the game world, never buttons, directions, or coordinates, and another model chooses the moves. "
-    "Reply with operations that change your notebook, or with no operations when nothing should change. "
-    "Each operation is applied in order or answered with an error; you see the results next time. "
+    "Reply with operations that change your notebook, or with no operations when nothing should change; "
+    "each operation is applied in order or answered with an error; you see the results next time. "
     "A quest's why cites the game-text lines (t-keys) it comes from; put your reading of them in the quest text. "
-    "Give a quest a target when it means being in a place or talking to someone the map names; it then closes by itself when that happens. "
-    "Close a quest with done or drop and a reason; the first open quest is worked on now, and top changes it. Return only JSON."
+    "Give a quest a target when it means being in a place, going through an exit, or dealing with something the map names (someone to talk to or a thing to check). A place or exit target closes by itself when you arrive; any other target stays open until you close it with done. "
+    "Close a quest with done or drop and a reason; the first open quest is worked on now, and top changes it; "
+    "when game text names something or somewhere you can see on the map, you may name it with op name, citing the text; such a name stays a guess (shown 'maybe') until the game itself names it when you talk to it. Return only JSON."
 )
 REPLY = (
-    'Reply JSON: {"ops":[{"op":"add|done|drop|reopen|top|target","key":"id",'
+    'Reply JSON: {"ops":[{"op":"add|done|drop|reopen|top|target|name","key":"id",'
     '"text":"text","why":["t-key"],"target":"place-id or thing-id",'
     '"reason":"reason"}],"why":"why this plan"}. '
     "Use only fields needed by each operation; include at most 8 operations."
@@ -25,7 +26,7 @@ SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["add", "done", "drop", "reopen", "top", "target"]},
+                    "op": {"type": "string", "enum": ["add", "done", "drop", "reopen", "top", "target", "name"]},
                     "key": {"type": "string", "maxLength": 40},
                     "text": {"type": "string"},
                     "why": {"oneOf": [
