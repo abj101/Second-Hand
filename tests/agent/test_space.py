@@ -15,6 +15,8 @@ def test_push_dirs_prioritizes_wall_then_neighbour_exit_then_unknown_floor(tmp_p
     assert push_dirs(mem, "room", (0, 0), "left wall")[:3] == ["LEFT", "RIGHT", "DOWN"]
     tile(mem, "room", (0, 0), pushed=["RIGHT"], blocked=["DOWN"])
     assert set(push_dirs(mem, "room", (0, 0))) == {"UP", "LEFT"}
+    tile(mem, "room", (0, 0), held=["UP"])
+    assert "UP" not in push_dirs(mem, "room", (0, 0))
     tile(mem, "room", (0, 0), pushed=["RIGHT", "LEFT"], blocked=["DOWN", "UP"])
     assert push_dirs(mem, "room", (0, 0)) == []
 
@@ -45,11 +47,11 @@ def test_fold_walk_blocked_and_none(tmp_path):
     assert blank.rows("tiles") == []
     fold(blank, "hall", (0, 0), [("RIGHT", (0, 0))], 16, 2)
     lines = (tmp_path / "blank" / "tiles.jsonl").read_text().splitlines()
-    fold(blank, "hall", (0, 0), [("RIGHT", (0, 0))], 16, 3)
+    fold(blank, "hall", (0, 0), [("RIGHT", (0, 0))], 16, 2)
     assert len((tmp_path / "blank" / "tiles.jsonl").read_text().splitlines()) == len(lines)
 
 
-def test_actor_zero_motion_does_not_record_a_wall(tmp_path):
+def test_actor_zero_motion_records_held_without_a_wall(tmp_path):
     from types import SimpleNamespace
 
     mem = Memory(tmp_path); mem.upsert("places", {"id": "hall", "screen": "world", "state": "place"})  # the loop always has the place row (match_place mints it)
@@ -60,11 +62,21 @@ def test_actor_zero_motion_does_not_record_a_wall(tmp_path):
     world.before(per, "hall", None, (160, 144), 1)
     world.prepare(SimpleNamespace(moves=[("RIGHT", (0, 0))]), "hall", False, 1)
     assert world.actor_tiles == frozenset({(1, 0)})
-    assert mem.rows("tiles") == []
+    source = mem.get("tiles", "hall@0,0")
+    assert source["held"] == ["RIGHT"] and source["blocked"] == []
+    assert mem.get("tiles", "hall@1,0") is None and mem.rows("looks") == []
 
     blank = Memory(tmp_path / "blank")
     fold(blank, "hall", (0, 0), [("RIGHT", (0, 0))], 16, 1)
     assert blank.get("tiles", "hall@0,0")["blocked"] == ["RIGHT"]
+
+
+def test_successful_move_clears_held_direction(tmp_path):
+    mem = Memory(tmp_path)
+    tile(mem, "hall", (0, 0), held=["RIGHT"])
+
+    assert fold(mem, "hall", (0, 0), [("RIGHT", (-16, 0))], 16, 2) == (1, 0)
+    assert mem.get("tiles", "hall@0,0")["held"] == []
 
 
 def test_route_detours_around_wall_and_allows_unknown_goal(tmp_path):
@@ -77,6 +89,7 @@ def test_route_detours_around_wall_and_allows_unknown_goal(tmp_path):
     tile(mem, "hall", (1, 0), floor=False)
     assert route(mem, "hall", (0, 0), (2, 0))[0] != "RIGHT"
     mem.get("tiles", "hall@0,0")["blocked"] = ["RIGHT", "UP", "DOWN", "LEFT"]
+    mem.get("tiles", "hall@0,0")["firm"] = list(DIRS)
     assert route(mem, "hall", (0, 0), (2, 0)) is None
 
 
@@ -280,3 +293,30 @@ def test_blocked_push_keeps_only_blocked_evidence(tmp_path):
     world.prepare(skill, "room", False, 1); world.failed_push(skill, "room", (0, 0), "LEFT", 1)
     assert mem.get("tiles", "room@0,0")["blocked"] == ["LEFT"] and mem.get("tiles", "room@0,0")["pushed"] == []
     assert "LEFT" not in push_dirs(mem, "room", (0, 0))
+
+
+def test_once_bumped_walls_allow_fallback_and_later_bumps_become_firm(tmp_path, monkeypatch):
+    from agent import space
+    mem = Memory(tmp_path)
+    fold(mem, "room", (0, 0), [(d, (0, 0)) for d in DIRS], 16, 1)
+    original = space.route; fallbacks = []
+    def fallback(*args, **kw):
+        fallbacks.append(args[4]); return original(*args, **kw)
+    monkeypatch.setattr(space, "route", fallback)
+    assert original(mem, "room", (0, 0), (0, 2)) == ["DOWN", "DOWN"] and fallbacks == [False]
+    fold(mem, "room", (0, 0), [("DOWN", (0, 0))], 16, 1)
+    assert mem.get("tiles", "room@0,0").get("firm", []) == []
+    fold(mem, "room", (0, 0), [("DOWN", (0, 0))], 16, 2)
+    assert Memory(tmp_path).get("tiles", "room@0,0")["firm"] == ["DOWN"]
+    assert original(mem, "room", (0, 0), (0, 2), False)[0] != "DOWN"
+    fold(mem, "room", (0, 0), [("DOWN", (0, -16))], 16, 3)
+    row = Memory(tmp_path).get("tiles", "room@0,0")
+    assert "DOWN" not in row["blocked"] and row["firm"] == []
+
+
+def test_wall_confirmed_only_by_rebump_after_it_was_written(tmp_path):
+    mem = Memory(tmp_path)
+    fold(mem, "room", (0, 0), [("DOWN", (0, 0))], 16, 1)
+    fold(mem, "room", (0, 0), [("RIGHT", (0, 0)), ("DOWN", (0, 0))], 16, 2)
+    row = mem.get("tiles", "room@0,0")
+    assert row["firm"] == ["DOWN"] and "RIGHT" in row["blocked"]

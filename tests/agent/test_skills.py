@@ -12,7 +12,7 @@ def point(env, at):
 
 
 def ctx(env, tile_px=16, max_inputs=30, replies=None):
-    return Ctx(env, StubModel(replies or []), tile_px=tile_px, max_inputs=max_inputs)
+    return Ctx(env, StubModel(replies or []), tile_px=tile_px, max_inputs=max_inputs, self_spot=(.5, .5))
 
 
 class RecordingEnv(GridEnv):
@@ -229,7 +229,7 @@ def test_blocked_exit_route_push_is_one_recorded_press():
 
 def test_interact_and_directional_press_preserve_move_records():
     env = GridEnv()
-    result = interact(ctx(env, tile_px=None), point(env, env.npc), [.5, .5])
+    result = interact(ctx(env), point(env, env.npc), [.5, .5], route={"dirs": ["LEFT"]})
     assert result.moves and all(move["dir"] in {"UP", "DOWN", "LEFT", "RIGHT"} and set(move) == {"dir", "shift", "self_at"} for move in result.moves)
     env = GridEnv(); env.player = (9, 8)
     result = run_affordance(ctx(env), {"verb": "press", "target": "RIGHT"}, {"entities": []})
@@ -273,7 +273,7 @@ def test_approach_at_player_is_blocked_without_pressing():
 
 def test_interact_opens_text_box():
     env = GridEnv()
-    result = interact(ctx(env, tile_px=None), point(env, env.npc), [.5, .5])
+    result = interact(ctx(env), point(env, env.npc), [.5, .5], route={"dirs": ["LEFT"]})
     assert result.status == "done" and env.text_box
 
 
@@ -522,3 +522,93 @@ def test_travel_across_a_scene_cut_counts_its_crossing_once_and_reports_unsettle
     assert still.reason == late.reason and still.inputs == late.inputs == 2
     assert still_world.current_place == late_world.current_place == 'expected' and still_world.pos == late_world.pos
     assert crossings(still_mem) == crossings(late_mem) and crossings(late_mem) and all(n == 1 for _, n in crossings(late_mem))
+
+
+def test_non_direction_press_folds_forced_motion(tmp_path, monkeypatch):
+    from agent.observer import Settle
+    from agent.skills import press
+    from agent.memory import Memory
+    from agent.space import fold
+    env = GridEnv(); frame = env.screenshot()
+    settles = iter([Settle(frame, True, 0, False), Settle(frame, True, 3, False, scroll=(-48, 0), last_dir="RIGHT")])
+    monkeypatch.setattr("agent.skills._settled", lambda *_: next(settles))
+    result = press(ctx(env), "A")
+    assert result.moves == [{"dir": "RIGHT", "shift": (-48, 0), "forced": True}]
+    assert fold(Memory(tmp_path), "room", (0, 0), result.moves, 16, 1) == (3, 0)
+
+
+def test_press_sequence_keeps_following_moves_after_cut(monkeypatch):
+    from agent.skills import SkillResult
+    from agent import skills
+    env = GridEnv(); frame = env.screenshot()
+    results = iter([SkillResult("done", "", 1, 0, frame, frame, (0, 0), True, [{"dir": "DOWN", "shift": (0, -16), "forced": True}], arrival_frame=frame), SkillResult("done", "", 1, 0, frame, frame, (0, 0), False, [{"dir": "UP", "shift": (0, 16)}])])
+    monkeypatch.setattr(skills, "press", lambda *_: next(results))
+    result = press_seq(ctx(env), ["A", "UP"])
+    assert not result.moves[0].get("after_cut") and result.moves[1]["after_cut"]
+
+
+@pytest.mark.parametrize("animated", [False, True])
+def test_no_response_is_not_an_animated_bump(tmp_path, monkeypatch, animated):
+    from agent import skills
+    from agent.memory import Memory
+    from agent.space import fold
+    class Bump(GridEnv):
+        def press(self, key, frames=8, on_frame=None):
+            if animated and on_frame:
+                frame = self.screenshot(); frame.putpixel((0, 0), (255, 0, 0)); on_frame(frame)
+    env = Bump(); monkeypatch.setattr(skills, "scroll", lambda *a, **k: (0, 0))
+    result = skills.press(ctx(env), "RIGHT"); move = result.moves[0]
+    assert move["shift"] is None and move.get("no_response") is True
+    mem = Memory(tmp_path); assert fold(mem, "room", (0, 0), result.moves, 16, 1) == (0, 0)
+    assert (mem.get("tiles", "room@0,0") or {}).get("blocked", []) == []
+
+
+@pytest.mark.parametrize("scale", [1, 2, 3])
+@pytest.mark.parametrize("pixels,actors,bump", [([(72, 65)], (), True), ([(145, 130)], (), False), ([(72, 49)], (), False), ([(72, 65), (88, 65)], ((80, 64, 96, 80),), True), ([(66, 60), (78, 75)], (), True), ([(72, 65), (72, 49)], (), False)])
+def test_wall_needs_player_tile_reaction(monkeypatch, pixels, actors, bump, scale):
+    from PIL import Image
+    from agent import skills
+    from agent.observer import Settle
+    before = Image.new("RGB", (160, 144), "white"); animated = before.copy()
+    for pixel in pixels: animated.putpixel(pixel, (0, 0, 0))
+    before, animated = (f.resize((160 * scale, 144 * scale), Image.Resampling.NEAREST) for f in (before, animated))
+    class Env:
+        def press(self, direction, frames, on_frame): on_frame(animated)
+    c = Ctx(Env(), StubModel([]), tile_px=16 * scale, self_spot=(.45, .451), actor_boxes=lambda: [tuple(v * scale for v in box) for box in actors])
+    monkeypatch.setattr(skills, "scroll", lambda *a, **kw: (0, 0))
+    monkeypatch.setattr(skills, "_settled", lambda *_: Settle(before, True, 0, False))
+    end, move, _, _ = skills._step(c, "RIGHT", before)
+    assert move == ((0, 0) if bump else None) and bool(getattr(end, "no_response", False)) == (not bump)
+
+
+@pytest.mark.parametrize("routed", [True, False])
+def test_walk_stops_at_first_no_response(tmp_path, monkeypatch, routed):
+    from types import SimpleNamespace
+    from agent import skills
+    from agent.memory import Memory
+    from agent.space import fold
+    env = RecordingEnv(); frame = env.screenshot(); keys = []
+    def step(c, direction, before):
+        keys.append(direction); frozen = len(keys) == 2
+        return SimpleNamespace(frame=frame, blank_seen=False, no_response=frozen), None if frozen else (-16, 0), False, None
+    monkeypatch.setattr(skills, "_step", step)
+    result = approach(ctx(env), [.9, .5], [.5, .5], route={"dirs": ["RIGHT"] * 4} if routed else None)
+    assert keys == ["RIGHT"] * 2 and result.inputs == 2 and result.status == "blocked" and result.reason == "no response"
+    assert result.failure == {"stage": "route", "reason": "no response", "direction": "RIGHT"}
+    mem = Memory(tmp_path); assert fold(mem, "room", (0, 0), result.moves, 16, 1) == (1, 0)
+    assert all(not row["blocked"] for row in mem.rows("tiles"))
+
+
+def test_travel_does_not_reroute_no_response(tmp_path, monkeypatch):
+    from agent.memory import Memory
+    from agent.world import World
+    from agent import skills
+    from types import SimpleNamespace
+    env = RecordingEnv(); frame = env.screenshot(); keys = []
+    def step(c, direction, before):
+        keys.append(direction); return SimpleNamespace(frame=frame, blank_seen=False, no_response=True), None, False, None
+    monkeypatch.setattr(skills, "_step", step)
+    monkeypatch.setattr("agent.world.route", lambda *a, **kw: pytest.fail("no-response travel rerouted"))
+    world = World(Memory(tmp_path), 16); world.current_place = "room"; world.pa = [.5, .5]
+    result = world.travel(ctx(env), [{"place": "room", "dirs": ["RIGHT"] * 3, "target": {"tile": [3, 0]}}], 1)
+    assert keys == ["RIGHT"] and result.status == "blocked" and result.failure["reason"] == "no response"
