@@ -153,6 +153,42 @@ def test_route_and_frontier_never_cross_known_exit(tmp_path):
     for pos in [(1, 0), (1, -1), (1, -2), (0, -2)]: tile(mem, "town", pos)
     assert route(mem, "town", (0, 0), (0, -2))[0] != "UP"  # detours (4 steps), never UP through the exit
     assert ((0, 0), "UP") not in frontier(mem, "town")
+
+
+def test_route_never_steps_onto_observed_exit_tile(tmp_path):
+    mem = Memory(tmp_path)
+    mark_exit(mem, "town", (0, 0), "UP", "house", (0, 1), 1)
+    for pos in [(0, 1), (1, 1), (1, 0), (1, -1), (0, -1)]: tile(mem, "town", pos)
+    path = route(mem, "town", (0, 1), (0, -1))
+    assert path is not None and (0, 0) not in _walk((0, 1), path)
+
+
+def test_route_can_reach_observed_exit_tile_when_it_is_the_goal(tmp_path):
+    mem = Memory(tmp_path)
+    mark_exit(mem, "town", (0, 0), "UP", "house", (0, 1), 1)
+    assert route(mem, "town", (0, 1), (0, 0)) == ["UP"]
+
+
+def test_route_can_enter_inferred_exit_tile_on_the_way_to_another_goal(tmp_path):
+    mem = Memory(tmp_path)
+    mark_exit(mem, "town", (0, 0), "UP", "house", (0, 1), 1)
+    tile(mem, "house", (0, 0))
+    tile(mem, "house", (0, 2))
+    path = route(mem, "house", (0, 0), (0, 2))
+    assert path is not None and (0, 1) in _walk((0, 0), path)
+
+
+def test_explore_dirs_routes_around_observed_exit_tile(tmp_path):
+    mem = Memory(tmp_path)
+    mem.upsert("seen", {"id": "town", "cells": [], "open": ["7,4"]})
+    for x in range(6, 9):
+        for y in range(4, 7): tile(mem, "town", (x, y))
+    mark_exit(mem, "town", (7, 5), "UP", "house", (0, 1), 1)
+    world = World(mem, 16); world.current_place, world.pos, world.size = "town", (7, 6), (160, 144)
+    routes = world.explore_dirs("town")
+    assert "UP" not in routes or routes["UP"]["dirs"][0] != "UP"
+
+
 def test_successful_move_clears_blocked_direction(tmp_path):
     mem = Memory(tmp_path)
     tile(mem, "hall", (0, 0), blocked=["RIGHT"])
@@ -267,15 +303,22 @@ def test_route_ignores_non_static_or_inactive_entities(tmp_path, entity):
 
 
 def test_failed_push_is_recorded_on_departure_and_next_plan_tries_another_direction(tmp_path):
-    from types import SimpleNamespace
+    from agent.skills import Ctx, press
     from agent.space import push_failed
+    from tests.agent.fakes import GridEnv, StubModel
     mem = Memory(tmp_path); mem.upsert("places", {"id": "room", "screen": "world", "state": "place"})
     tile(mem, "room", (0, 0)); tile(mem, "room", (-1, 0))
-    world = World(mem, 16); world.current_place, world.pos = "room", (-1, 0)
+    env = GridEnv(); world = World(mem, 16); world.tracker.wrap(env); env.tick()
+    frame = env.screenshot(); mem.remember_view("room", (-1, 0), frame); per = env.perception()
+    world.before(per, "room", "source", frame.size, 1, frame)
     target = {"kind": "exit", "place": "room", "tile": (0, 0), "exit": {"placement": "left wall"}}
     assert world.plan(target)[-1]["push"] == "LEFT"
-    skill = SimpleNamespace(failure={"stage": "crossing", "push": "LEFT"}, moves=[{"dir": "RIGHT", "shift": (-16, 0)}, {"dir": "LEFT", "shift": (16, 0)}])
-    world.failed_push(skill, "room", (-1, 0), "LEFT", 2)
+    ctx = Ctx(env, StubModel([]), 16, odometer=world.odometer)
+    right = press(ctx, "RIGHT"); world.prepare(right, "room", False, 2)
+    start = world.pos
+    skill = press(ctx, "LEFT"); world.prepare(skill, "room", False, 3)
+    skill.failure = {"stage": "crossing", "push": "LEFT"}
+    world.failed_push(skill, "room", start, "LEFT", 3)
     assert mem.get("tiles", "room@0,0")["pushed"] == ["LEFT"] and mem.get("tiles", "room@-1,0")["pushed"] == []
     assert world.plan(target)[-1]["push"] != "LEFT"
     before = (tmp_path / "tiles.jsonl").read_text()
@@ -288,7 +331,8 @@ def test_failed_push_is_recorded_on_departure_and_next_plan_tries_another_direct
 def test_blocked_push_keeps_only_blocked_evidence(tmp_path):
     from types import SimpleNamespace
     from agent.space import push_dirs
-    mem = Memory(tmp_path); world = World(mem, 16)
+    mem = Memory(tmp_path); mem.upsert("places", {"id": "room", "screen": "world", "state": "place"}); world = World(mem, 16)
+    world.before({"screen": "world", "entities": []}, "room", None, (160, 144), 1)
     skill = SimpleNamespace(failure={"stage": "crossing", "push": "LEFT"}, moves=[{"dir": "LEFT", "shift": (0, 0)}])
     world.prepare(skill, "room", False, 1); world.failed_push(skill, "room", (0, 0), "LEFT", 1)
     assert mem.get("tiles", "room@0,0")["blocked"] == ["LEFT"] and mem.get("tiles", "room@0,0")["pushed"] == []
@@ -320,3 +364,32 @@ def test_wall_confirmed_only_by_rebump_after_it_was_written(tmp_path):
     fold(mem, "room", (0, 0), [("RIGHT", (0, 0)), ("DOWN", (0, 0))], 16, 2)
     row = mem.get("tiles", "room@0,0")
     assert row["firm"] == ["DOWN"] and "RIGHT" in row["blocked"]
+
+
+def test_one_no_response_records_silent_direction_without_wall(tmp_path):
+    mem = Memory(tmp_path)
+    fold(mem, "room", (0, 0), [{"dir": "LEFT", "shift": None, "no_response": True}], 16, 1)
+    row = Memory(tmp_path).get("tiles", "room@0,0")
+    assert row["blocked"] == [] and row["silent"] == {"LEFT": 1}
+
+
+def test_no_response_on_a_later_step_records_unconfirmed_wall(tmp_path):
+    mem = Memory(tmp_path); moves = [{"dir": "LEFT", "shift": None, "no_response": True}]
+    fold(mem, "room", (0, 0), moves, 16, 1); fold(mem, "room", (0, 0), moves, 16, 2)
+    row = Memory(tmp_path).get("tiles", "room@0,0")
+    assert row["blocked"] == ["LEFT"] and "LEFT" not in row.get("firm", [])
+
+
+def test_two_no_responses_in_one_step_do_not_record_wall(tmp_path):
+    mem = Memory(tmp_path); moves = [{"dir": "LEFT", "shift": None, "no_response": True}]
+    fold(mem, "room", (0, 0), moves * 2, 16, 1)
+    row = Memory(tmp_path).get("tiles", "room@0,0")
+    assert row["blocked"] == [] and row["silent"] == {"LEFT": 1}
+
+
+def test_successful_move_clears_silent_and_wall_evidence(tmp_path):
+    mem = Memory(tmp_path); moves = [{"dir": "LEFT", "shift": None, "no_response": True}]
+    fold(mem, "room", (0, 0), moves, 16, 1); fold(mem, "room", (0, 0), moves, 16, 2)
+    assert fold(mem, "room", (0, 0), [("LEFT", (16, 0))], 16, 3) == (-1, 0)
+    row = Memory(tmp_path).get("tiles", "room@0,0")
+    assert row["blocked"] == [] and row["walled"] == {} and row["silent"] == {}
