@@ -12,7 +12,7 @@ from agent.predict import PRED, effects, result as action_result
 from agent.skills import Ctx, SkillResult, press_seq, run_affordance, wait_until
 from agent.tasks import STALL, Stuck
 from agent.trace import Trace
-from agent.space import DIRS, outward, push_dirs, route
+from agent.space import DIRS, outward, push_dirs, route, walls_written
 from agent.world import World, fail_key
 CAPTION = 'The sprite inside the red box is the player\'s own character (you); list it with kind "player".'
 def failure_cause(intent, label, stage, reason, tile=None, blocker=None):
@@ -33,7 +33,7 @@ class Loop:
         self.trace = Trace(mem.root.parent / "trace.jsonl"); self.step_no = 0
         self.place = None; self.prev = None; self.tile_px = getattr(env, "tile_px", None)
         self.move_frames = 16; self.stuck = Stuck()
-        self.recent = self.trace.tail(5); self.cached = None; self.cached_hash = None; self.cached_marked = False; self.prev_frame = None; self.prev_frame_mark_eligible = None; self.prompt_version = "e5-perceiver-11"; self.cached_version = self.prompt_version
+        self.recent = self.trace.tail(5); self.cached = None; self.cached_hash = None; self.cached_marked = False; self.prev_frame = None; self.prev_frame_mark_eligible = None; self.prompt_version = "e5-perceiver-12"; self.cached_version = self.prompt_version
         self.seen_image, self.seen_marked = None, False
         self.cut_carry = False  # a cut seen while no world screen could be matched: the next world screen re-identifies the place
         self.pending_cut, self.pending_via, self.parse_failed, self.empty_streak, self.repair_used, self.repair_pending = False, None, False, 0, False, False
@@ -43,8 +43,11 @@ class Loop:
         self.world = World(mem, self.tile_px); self.world.tracker.wrap(env)
         self.observation_stamp = self.observation_age_ms = None; self.live_invalidation_reason = None
         self.events, self.t5_armed = [], False  # t5_armed: T5 fires once per no-quest period, armed by a new T1/T2/T3 (nothing heard yet: nothing a plan could cite)
-        self.notebook = Notebook(mem.root, ref=self.world.ref, canon=self.world.canon, label=self.world.label, ties=self.world.ties, route=self.world.exit_route, is_exit=self.world.is_exit, leads_to=self.world.leads_to, name=lambda ref, text, key, step: self.mem.call(ref.partition(":")[2], text, step, tier="text", key=key, store="places" if ref.startswith("place:") else "entities"),
-                                 refs=lambda: [f"place:{p['id']}" for p in mem.rows("places") if p.get("state") != "merged"] + [f"thing:{e['id']}" for e in mem.rows("entities") if e.get("state") != "merged"])
+        self.notebook = Notebook(mem.root, ref=self.world.ref, canon=self.world.canon, label=self.world.label, ties=self.world.ties, route=self.world.exit_route, is_exit=self.world.is_exit, leads_to=self.world.leads_to,
+            name=lambda ref, text, key, step: self.mem.call(ref.partition(":")[2], text, step, tier="text", key=key, store="places" if ref.startswith("place:") else "entities"),
+            refs=lambda: [f"place:{p['id']}" for p in mem.rows("places") if p.get("state") != "merged"] + [f"thing:{e['id']}" for e in mem.rows("entities") if e.get("state") != "merged"],
+            place_first=lambda ref: (self.mem.get("places", str(ref).partition(":")[2]) or {}).get("first"), ground_far=self._ground_far)
+        self.text_replan = False
         self.last_plan, self._plan_row = None, None
         self.conversation, self.text_for_trigger = {"place": None, "lines": []}, ""
         self.fails, self.moves = {}, []
@@ -116,6 +119,7 @@ class Loop:
         if self.prev_frame is not None and hashlib.sha256(before.tobytes()).hexdigest() == hashlib.sha256(self.prev_frame.tobytes()).hexdigest() and self.prev_frame_mark_eligible is not None:
             before_mark = self.prev_frame_mark_eligible
         per, frame_hash, reused, _ = self._see(before, prior, screen_was_world=before_mark); marked = self.seen_marked
+        if not reused: self.notebook.status(per.get("meters"), self.step_no + 1)
         player_fix = self.world.fix_player(per, before.size); self.empty_streak = self.empty_streak + 1 if self.parse_failed else 0; self.repair_used = self.repair_used if self.parse_failed else False
         modal = self.prev and {self.prev.get("screen"), per.get("screen")} <= {"world", "dialogue", "menu"} and self.prev.get("screen") != per.get("screen") and "world" in (self.prev.get("screen"), per.get("screen")) and not (self.pending_cut or self.cut_carry or before_set.blank_seen)
         before_seq = (before_set.frame_stamp or {}).get("frame_seq", self.world.odometer.seq)
@@ -163,16 +167,19 @@ class Loop:
                                      targets=(q["target"],) if (q := self.notebook.focused_quest()) and q.get("target") else ())  # failure history is in the option notes
         recent = [f"step {r.get('step')}: {(r.get('choice') or {}).get('verb', '')} {(r.get('choice') or {}).get('target') or ''} -> {r.get('verdict')}" for r in self.recent[-4:]]
         place_row = self.mem.get("places", place) or {}; here = self.world.here(place)
-        if place_row.get("name"): here += " (a name read from the picture)"
+        if place_row.get("name") and not place_row.get("called"): here += " (a name read from the picture)"
         focus = f"{self.notebook.render_focus(self.world.label, recent=recent)}\nHere: {here}\nGame notes: {' '.join(_load(self.game).get('notes', []))}"
         a = act(self.model, per, focus, options, list(self.env.inputs()), "\n".join(_load(self.game).get("controls", [])))
+        if getattr(a, "replan", False):
+            self.text_replan = True
+            next((e for e in reversed(self.events) if e["kind"] == "T1"), {}).update(replan=True)
         picked = next((o for o in options if o["n"] == getattr(a, "option", None)), None)
         own_pick = picked if picked and picked.get("action") == a.action else None  # the option act picked, when its action is the one it answered with
         if per.get("screen") == "world" and not modal and self.tile_px: self.mem.remember_view(place, self.world.pos, before)
         action, i, onto, target_tile, target_place = a.action, None, False, None, None
         if action and "go_to" in action and action["go_to"].casefold().startswith("unexplored"):
             act_route = self._unexplored(place, action.get("dir"))
-            if act_route and player: affs.append({"verb": "approach", "target": "unexplored", "at": player.get("at")}); targets.append(None); intents.append(self._fail_key(place, "approach", "unexplored")); i = len(affs) - 1
+            if act_route and player: affs.append({"verb": "approach", "target": "unexplored", "at": player.get("at")}); targets.append(None); intents.append(self._fail_key(place, "approach", "unexplored", f"explore:{place}:{act_route['to'][0]},{act_route['to'][1]}")); i = len(affs) - 1
             else: act_route = action = None
         if action and "go_to" in action and act_route is None:
             resolved = self.world.resolve(action["go_to"], per, place); e = next((e for n, e in enumerate(per.get("entities", [])) if self.world.entity_ids.get(n) == resolved.get("id")), None) if resolved and resolved["kind"] == "screen" else None
@@ -269,7 +276,7 @@ class Loop:
              "detail": "" if choice else None, "intent": intent, "unknown": unknown, "scene_cut": scene_cut,
              "exit_key": list(exit_key) if exit_key else None, "unseen_crossing": unseen_crossing, "cut_dir": cut_dir, "travel": travel_legs is not None, "route_len": len(act_route["dirs"]) if act_route else None,
              "refused": refused, "pressed_from": list(pressed_from), "push": self.world._travel_push if travel_legs is not None and choice else (act_route or {}).get("push"), "go_to": f'go_to "{a.action["go_to"]}": not in memory' if a.action and "go_to" in a.action and choice is None else None,
-             "no_action": not a.action, "act": {"place": self.world.place_label(place), "why": a.why, "action": a.action},
+             "no_action": not a.action, "act": {"place": self.world.place_label(place), "why": a.why, "action": a.action, "replan": bool(getattr(a, "replan", False))},
              "option": {k: picked[k] for k in ("n", "tool", "label", "notes", "state")} if picked else None, "pick_key": picked.get("intent_key") if picked else None, "plan": self._plan_row,
              "probe": None,
              "world": {"cut_dir": cut_dir, "pos": list(self.world.pos), "travelled": skill is self.world._travelled, "travel_open": self.world._travel_open, "current_place": self.world.current_place}}
@@ -342,7 +349,7 @@ class Loop:
             "choice": choice, "pred": None, "used": [], "skill": {"status": skill.status, "reason": skill.reason, "inputs": skill.inputs, "calls": skill.calls, "failure": getattr(skill, "failure", None), "settled": getattr(skill, "settled", None), **({"bumps": skill.bumps} if getattr(skill, "bumps", 0) else {})},
             "outcome": outcome, "verdict": "unobservable", "calls": self.model.calls-calls, "ms": int((time.perf_counter()-start)*1000), "shortcut": None,
             "ranker": None, "perception_reused": s["reused"], "frame_hash": s["frame_hash"], "marked": s["marked"],
-            "scene_cut": scene_cut, "next_place": next_place, "verified_edge": verified_edge, "view_ids": [], "tile": self.world.pos if self.tile_px else None, "drift_fix": None, "player_fix": player_fix, "entities": self.world.entities, "scroll": list(skill.scroll) if skill.scroll is not None else None, "odometer": self.world.odometer_trace(), **({"exit": list(exit_key)} if scene_cut and not modal and next_place != place and exit_key else {}),
+            "scene_cut": scene_cut, "next_place": next_place, "verified_edge": verified_edge, "view_ids": [], "tile": self.world.pos if self.tile_px else None, "drift_fix": None, "player_fix": player_fix, "entities": self.world.entities, "scroll": list(skill.scroll) if skill.scroll is not None else None, "odometer": self.world.odometer_trace(), "segments": self.world.odometer_segments(), **({"exit": list(exit_key)} if scene_cut and not modal and next_place != place and exit_key else {}),
             "act": s["act"], "option": s["option"], "plan": s["plan"], "probe": s["probe"],
             "observation_status": "settled" if after_set.settled and s.get("before_settled", True) else "timed_out", "execution": skill.status, "action_step": None, **self._provenance(),
             "settle_frames": {"before": s["before_waited"], "after": after_set.waited},
@@ -360,7 +367,8 @@ class Loop:
         closed = self.notebook.observe(self.step_no, f"place:{next_place}" if next_place else None)
         self._closed(closed, self.step_no)
         first_visit = (self.mem.get("places", next_place) or {}).get("first") == self.step_no
-        novel = bool(closed) or self.world.novel > 0 or verified_edge or (next_place != place and first_visit)
+        explore_wall = bool(choice and aff.get("target") == "unexplored" and str(intent).startswith(f"{place}|approach|explore:{place}:") and walls_written(self.mem, place, self.step_no))
+        novel = bool(closed) or self.world.novel > 0 or verified_edge or explore_wall or (next_place != place and first_visit)
         idle = bool((choice or s.get("pick_key")) and not skill.inputs and skill.status == "done")  # a picked option that sent no input yet "succeeded" did nothing: a failure of that option, so the menu changes (blocked/failed keep their own reason)
         idle |= bool(choice and skill.status == "done" and next_place == place and not scene_cut and sum((r.get("choice") or {}).get("intent") == intent and r.get("frame_hash") == s["frame_hash"] and r.get("execution") == "done" for r in self.recent) >= 2)  # the same action from the same screen for the third time in five steps changed nothing that lasts
         idle |= repeated  # this reply said the same thing as before
@@ -418,7 +426,7 @@ class Loop:
         row = {"step": step, "t": time.time(), "place": place, "screen": None, "task": None, "frame": frame, "after": None, "options": None,
             "choice": None, "pred": None, "used": [], "skill": None, "outcome": None, "verdict": "unobservable", "calls": self.model.calls - calls, "ms": int((time.perf_counter() - start) * 1000),
             "shortcut": None, "ranker": None, "perception_reused": False, "frame_hash": None, "marked": False, "scene_cut": False, "next_place": place, "verified_edge": False,
-            "view_ids": [], "tile": self.world.pos if self.tile_px else None, "drift_fix": None, "player_fix": False, "entities": self.world.entities, "scroll": None, "odometer": self.world.odometer_trace(),
+            "view_ids": [], "tile": self.world.pos if self.tile_px else None, "drift_fix": None, "player_fix": False, "entities": self.world.entities, "scroll": None, "odometer": self.world.odometer_trace(), "segments": self.world.odometer_segments(),
             "act": None, "option": None, "plan": None, "probe": None, "observation_status": "pending", "execution": None, "action_step": None, **self._provenance(),
             **self._observation_fields(), **({"live_invalidation_reason": self.live_invalidation_reason} if self.live_invalidation_reason else {}), **fields}
         self.live_invalidation_reason = None
@@ -439,11 +447,14 @@ class Loop:
         if screen == "world":
             self.conversation.pop("who", None)  # back in the world with no dialogue: nothing was said by the thing last touched
             if fresh:
+                self.text_replan = False
                 self.text_for_trigger = " / ".join(fresh)
                 for text in fresh: self.notebook.heard(step, None, self.world.place_label(place) if place else "?", text, at=list(self.world.pos))
                 self._event("T1", f"new game text: {self.text_for_trigger[:200]}", step)
             return bool(fresh)
-        if not self.conversation["lines"]: self.conversation.update(place=place, screen=screen, at=list(self.world.pos))
+        if not self.conversation["lines"]:
+            self.text_replan = False
+            self.conversation.update(place=place, screen=screen, at=list(self.world.pos))
         lines = self.conversation["lines"]
         for text in fresh:
             line = " ".join(str(text).replace("▼", "").replace("▶", "").split())
@@ -501,8 +512,20 @@ class Loop:
         result = self._screen_route(place, t, None if onto else push, [tuple(held)] if held else (), beside=beside) if t is not None and (push or beside or onto) else None
         return t, result, bool(t is not None and result is None or beside and t is None)
     def _unexplored(self, place, d=None):
-        routes = self.world.explore_dirs(place)
+        routes = self.world.explore_dirs(place, self.fails)
         return routes.get(d) if d is not None else min(routes.values(), key=lambda row: len(row["dirs"]), default=None)
+
+    def _ground_far(self, ref, since):
+        if not self.tile_px or not self.world.size: return False
+        place = str(ref).partition(":")[2]
+        here = tuple(self.world.pos)
+        row = self.mem.get("tiles", f"{place}@{here[0]},{here[1]}")
+        if not row or type(row.get("first")) is not int or row["first"] < since: return False
+        old = [r for r in self.mem.rows("tiles") if r.get("place") == place and (type(r.get("first")) is not int or r["first"] < since)]
+        if not old: return False
+        half = [self.world.size[i] // self.tile_px // 2 for i in (0, 1)]
+        # per-tile distance, not reachability; path distance needs a reliable explored map.
+        return all(any(abs(here[i] - r[("x", "y")[i]]) >= half[i] for i in (0, 1)) for r in old)
     def _live(self, frame, place, per, choice, a):
         """The decision before it is acted on, for scripts/watch_run.py; the trace row only lands after the skill and verification."""
         root = self.mem.root.parent; name = f"frames/{self.step_no+1:06d}.png"
@@ -527,7 +550,7 @@ class Loop:
     def _event(self, kind, text, step):  # T4 and T5 wait at most once
         if kind in ("T1", "T2", "T3"): self.t5_armed = True
         if kind in ("T4", "T5") and any(e["kind"] == kind for e in self.events): return
-        self.events.append({"kind": kind, "text": text, "step": step})
+        self.events.append({"kind": kind, "text": text, "step": step, **({"replan": self.text_replan} if kind == "T1" else {})})
     def _closed(self, keys, step):
         if not keys: return
         self._event("T3", f"quest {', '.join(keys)} closed", step); self.stuck.progress(); self.moves = []
@@ -568,11 +591,13 @@ class Loop:
     def _plan_trigger(self, per):
         """Replan after the three-step floor with an event waiting; T1 waits during dialogue or battle, and no open quest queues one."""
         if self.notebook.focus is None and self.t5_armed: self._event("T5", "no open quest", self.step_no + 1); self.t5_armed = False
-        if self.last_plan is not None and self.step_no + 1 - self.last_plan < 3: return None
-        if not any(e["kind"] != "T1" or per.get("screen") in ("world", "menu", "keyboard") for e in self.events): return None
+        eligible = [e for e in self.events if e["kind"] != "T1" or e.get("replan")]
+        if not eligible: return None
+        if self.last_plan is not None and self.step_no + 1 - self.last_plan < 3 and all(e["kind"] in ("T2", "T4") for e in eligible): return None
+        if not any(e["kind"] != "T1" or per.get("screen") in ("world", "menu", "keyboard") for e in eligible): return None
         return "; ".join(e["text"] for kind in ("T3", "T1", "T2", "T5", "T4") for e in self.events if e["kind"] == kind)
     def state(self):
-        state = {"step": self.step_no, "place": self.place, **self.world.state(), "tile_px": self.tile_px, "move_frames": self.move_frames, "stuck": self.stuck.state(), "perception": self.cached, "frame_hash": self.cached_hash, "perception_marked": self.cached_marked, "frame_mark_eligible": self.prev_frame_mark_eligible, "perception_version": self.cached_version, "parse_failed": self.parse_failed, "empty_streak": self.empty_streak, "repair_used": self.repair_used, "repair_pending": self.repair_pending, "pending_cut": self.pending_cut, "cut_carry": self.cut_carry, "pending_via": self.pending_via, "pending_key": self.pending_key, "flags": self.flags, "excursion": self.mem.excursion, "unplaced": self.mem.unplaced, "provenance_incomplete": self.provenance_incomplete, "planner": {"last": self.last_plan, "events": self.events, "t5_armed": self.t5_armed, "fails": self.fails, "moves": self.moves, "new_places": self.new_places, "planner_evidence": self.planner_evidence, "fail_baseline": self.fail_baseline, "conversation": self.conversation, "text_for_trigger": self.text_for_trigger, "cause": self.cause}}
+        state = {"step": self.step_no, "place": self.place, **self.world.state(), "tile_px": self.tile_px, "move_frames": self.move_frames, "stuck": self.stuck.state(), "perception": self.cached, "frame_hash": self.cached_hash, "perception_marked": self.cached_marked, "frame_mark_eligible": self.prev_frame_mark_eligible, "perception_version": self.cached_version, "parse_failed": self.parse_failed, "empty_streak": self.empty_streak, "repair_used": self.repair_used, "repair_pending": self.repair_pending, "pending_cut": self.pending_cut, "cut_carry": self.cut_carry, "pending_via": self.pending_via, "pending_key": self.pending_key, "flags": self.flags, "excursion": self.mem.excursion, "unplaced": self.mem.unplaced, "provenance_incomplete": self.provenance_incomplete, "planner": {"last": self.last_plan, "events": self.events, "t5_armed": self.t5_armed, "fails": self.fails, "moves": self.moves, "new_places": self.new_places, "planner_evidence": self.planner_evidence, "fail_baseline": self.fail_baseline, "conversation": self.conversation, "text_for_trigger": self.text_for_trigger, "text_replan": self.text_replan, "cause": self.cause}}
         if self.observation_stamp: state["observation_stamp"] = self.observation_stamp
         return state
     def restore(self, state):
@@ -595,6 +620,7 @@ class Loop:
         self.planner_evidence = planner.get("planner_evidence") or []
         self.fail_baseline = planner.get("fail_baseline", {key: value.get("n", 0) for key, value in self.fails.items()} if self.last_plan is not None else {})
         self.conversation, self.text_for_trigger = planner.get("conversation") or {"place": None, "lines": []}, planner.get("text_for_trigger", "")
+        self.text_replan = bool(planner.get("text_replan", False))
         self.cause = planner.get("cause")
         self.mem.excursion, self.mem.unplaced = state.get("excursion"), state.get("unplaced")
         if self.cached_version != self.prompt_version or digest != self.cached_hash: self.cached = self.cached_hash = None; self.cached_marked = False

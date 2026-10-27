@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw
 from numpy import ndarray
 from agent.memory import ACTOR_KINDS, STATIC_GATE, TRANSIENT, _actor, _base, _distance, _is_exit as _memory_is_exit, _nameable, normalize_kind, place_aliases, place_name
 from agent.observer import changed, cut
-from agent.space import DIRS, exit_to, fold, frontier, mark_exit, outward, push_dirs, push_failed, route, tile_of
+from agent.space import DIRS, exit_to, fold, frontier, mark_exit, outward, push_dirs, push_failed, route, route_refuses, tile_of
 from agent.skills import SkillResult, approach, on_player, press
 from agent.track import Tracker
 
@@ -21,6 +21,10 @@ def _checkpoint(value):
     if isinstance(value, dict): return {k: clean for k, v in value.items() if k not in {"arrival", "frame"} and (clean := _checkpoint(v)) is not _DROP}
     if isinstance(value, (list, tuple)): return [clean for v in value if (clean := _checkpoint(v)) is not _DROP]
     return value
+def _fate(segments, fate):  # live-run odometer log: what became of each drained segment
+    for segment in segments:
+        for log in segment.get("_logs", [segment.setdefault("_log", {})]): log["fate"] = fate
+def _log_count(segments): return sum(len(segment.get("_logs", ())) or 1 for segment in segments)
 
 TYPING = {"keyboard", "input_field"}  # a text field on a modal screen: type
 FURNITURE = {"player", "dialogue_box", "text", "logo", "cursor"}  # screen chrome: never a choice on a modal screen
@@ -116,7 +120,7 @@ class World:
         self.current_place = None
         self.unsettled, self.no_response = False, 0
         self._travelled = None
-        self._last_miss_hash = {}
+        self._last_miss_hash, self._last_actor_miss_hash = {}, {}
         self.self_spot, self._self_contradictions, self._self_from_motion = None, 0, False
         self._hud, self._persist = {}, {}
     def _anchor(self, per, size):
@@ -201,7 +205,7 @@ class World:
                 if held:
                     self._held = None
                     if self._odo_stats is None: self.odometer_begin()
-                    self._odo_stats["dropped"] += len(held["segments"])
+                    self._odo_stats["dropped"] += _log_count(held["segments"]); self._settle(held["segments"], "dropped")
                 self.pos, self._odo_px = self._locate(place, frame), (0, 0)
             self.drift = self.drift_ref = None
             self._observed_per = None; self.tracker.clear()
@@ -216,9 +220,11 @@ class World:
         proj = lambda at: tile_of(at, pa, self.pos, size, self.tile_px) if pa and self.tile_px and isinstance(at, list) and len(at) == 2 else None
         tiles = self._tiles(per, pa, size, place)
         observed = self._observation(per, size)
-        ids = {} if per.get("screen") != "world" else self.entity_ids if per is self._observed_per else self.mem.observe(observed, place, step, tiles, self._hits(observed))
-        self._observed_per = per; self._follow(per, ids, pa, size)
-        self.actor_tiles = frozenset(tiles[i] for i, e in enumerate(per.get("entities", [])) if i in tiles and (self._actor(ids.get(i), e) or self._self_from_motion and i != self._self_index(per, size) and e.get("kind", "").casefold() == "player"))
+        reused = per is self._observed_per
+        ids = {} if per.get("screen") != "world" else self.entity_ids if reused else self.mem.observe(observed, place, step, tiles, self._hits(observed))
+        self._observed_per = per; self._follow(per, ids, pa, size, frame, reused, step)
+        held = {tuple(r["tile"]) for r in self.mem.rows("entities") if r.get("place") == place and r.get("status") not in ("gone", "stale") and self._actor(r["id"], r) and r.get("tile") and step - r.get("last", step) <= ACTOR_STALE_STEPS}  # silent walkaways hold a tile for two misses; a wall there is skipped until then
+        self.actor_tiles = frozenset(held | {tiles[i] for i, e in enumerate(per.get("entities", [])) if i in tiles and (self._actor(ids.get(i), e) or self._self_from_motion and i != self._self_index(per, size) and e.get("kind", "").casefold() == "player")})
         self.entity_ids = ids
         if per.get("screen") == "world": self.entity_tiles = {ids[i]: p for i, p in tiles.items() if i in ids}
         self.entities = [{"id": ids.get(i), "name": e.get("name"), "kind": e.get("kind"), "at": e.get("at")}
@@ -240,18 +246,27 @@ class World:
             if d <= self.tile_px and i not in hits and ident not in used:
                 hits[i] = ident; used.add(ident)
         return hits
-    def _follow(self, per, ids, anchor=None, size=None):  # seed tracks for what was just perceived; a track lost in view for a while (no text box over it) means the thing left: "gone"
+    def _follow(self, per, ids, anchor=None, size=None, frame=None, reused=False, step=0):  # pixel loss is evidence that an actor left
         self.tracker.seed([(ids[i], e["at"], self._actor(ids[i], e)) for i, e in enumerate(per.get("entities", []))
                            if i in ids and self._actor(ids[i], e) and e.get("kind", "").casefold() != "player" and isinstance(e.get("at"), list) and len(e["at"]) == 2])
         if per.get("screen") != "world" or per.get("text") or any(e.get("kind") == "dialogue_box" for e in per.get("entities", [])): return
         gone = self.tracker.gone() - set(ids.values())
         for ident in gone: self.tracker.tracks.pop(ident)
-        if anchor and size and (rect := self._view_rect(anchor, size)):
-            x0, y0, x1, y1 = rect; present = set(ids.values()) | {ident for ident, track in self.tracker.tracks.items() if track["status"] == "live"}
-            gone.update(row["id"] for row in self.mem.rows("entities") if row.get("place") == self.current_place and row.get("state") != "merged" and row.get("status") != "gone" and row.get("tile") and x0 <= row["tile"][0] <= x1 and y0 <= row["tile"][1] <= y1 and row["id"] not in present and self._actor(row["id"], row))
         for ident in gone:
             row = self.mem.get("entities", ident)
             if row and row.get("status") != "gone": self.mem.upsert("entities", {**row, "status": "gone"})
+        rect = self._view_rect(anchor, size) if size else None
+        if rect and frame is not None and per.get("screen") == "world" and not modal(per) and not reused:
+            digest = hashlib.sha256(frame.tobytes()).hexdigest(); distinct = self._last_actor_miss_hash.get(self.current_place) != digest
+            if distinct: self._last_actor_miss_hash[self.current_place] = digest
+            if distinct:
+                x0, y0, x1, y1 = rect
+                for row in self.mem.rows("entities"):
+                    if row.get("place") != self.current_place or row.get("state") == "merged" or row.get("status") in ("gone", "stale") or row["id"] in ids.values() or not self._actor(row["id"], row) or not row.get("tile"): continue
+                    x, y = row["tile"]
+                    if x0 + 1 <= x <= x1 - 1 and y0 + 1 <= y <= y1 - 1:
+                        misses = row.get("misses", 0) + 1; status = "gone" if misses >= MISS_TO_STALE else row.get("status", "remembered")
+                        self.mem.upsert("entities", {**row, "misses": misses, "status": status})
     def _promote(self, ids):
         for ident in ids:
             row = self.mem.get("entities", ident)
@@ -304,6 +319,19 @@ class World:
         here = self.mem.get("tiles", f"{place}@{x},{y}")
         if here and here.get("floor") is True and not push_dirs(self.mem, place, tile): blocked += 1
         return blocked
+    def _exit_reason(self, place, tile, placement=None):
+        if tile is None: return ""
+        x, y = tile
+        reach = self.mem.get("reach", f"{place}@{x},{y}") or {}
+        if reach.get("n", 0) >= 2: return f"not reached {reach['n']}×"
+        direction = outward(self.mem, place, tile, placement); dx, dy = DIRS[direction]
+        # known floor only; no reachability inference beyond an exit.
+        if any(r.get("place") == place and r.get("floor") is True and
+               (r["y"] == y if dx else r["x"] == x) and
+               (r["x"] - x) * dx + (r["y"] - y) * dy > 0 for r in self.mem.rows("tiles")):
+            return "ground continues beyond it"
+        blocked = self._refuted(place, tile)
+        return f"walked into {blocked}×" if blocked else ""
     def _notes(self, ident):
         """Evidence shown after a remembered thing: refuted 'does_nothing' (walked into it) and repeated text."""
         out = []
@@ -321,6 +349,9 @@ class World:
         return (x0, y0, x0 + width - 1, y0 + height - 1)
     def _record_view(self, per, frame, reused, place, size, step, anchor, ids):
         self.novel = 0
+        if self.unsettled:
+            self._observed_per = None
+            return
         if per.get("screen") != "world": return
         live = {r["id"] for r in self.mem.rows("places") if r.get("state") != "merged"}
         rect = self._view_rect(anchor, size) if place in live and place != self.mem.unplaced else None
@@ -373,10 +404,12 @@ class World:
                 row = {**row, "misses": misses, "status": status}
             if row.get("status") != self.mem.get("entities", ident).get("status") or row.get("misses") != self.mem.get("entities", ident).get("misses"):
                 self.mem.upsert("entities", row)
-    def odometer_begin(self): self._odo_stats = {"frames": 0, "px": [0, 0], "uncertain": 0, "cuts": 0, "gap": False, "dropped": 0, "drained": False}
-    def odometer_trace(self): return {k: v for k, v in (self._odo_stats or {}).items() if k != "drained"} if self._odo_stats and self._odo_stats["drained"] else None
+    def odometer_begin(self): self._odo_stats = {"frames": 0, "px": [0, 0], "uncertain": 0, "cuts": 0, "gap": False, "dropped": 0, "absorbed": 0, "drained": False, "segments": []}
+    def odometer_trace(self): return {k: v for k, v in (self._odo_stats or {}).items() if k not in ("drained", "segments")} if self._odo_stats and self._odo_stats["drained"] else None
+    def odometer_segments(self): return self._odo_stats["segments"] if self._odo_stats and self._odo_stats["drained"] else None  # per-segment log, kept off odometer_trace so golden trace rows stay unchanged
     def _odometer_drain(self, through, place, step, bumps=(), next_per=None, next_place=None):
         segments = self.odometer.take(through=through)
+        bumps = list(bumps)
         if self._odo_stats is None: self.odometer_begin()
         stats = self._odo_stats; stats["drained"] |= any(not seg.get("_synthetic") for seg in segments)
         screen, screen_place, cut = self._odo_screen or next_per, place, False
@@ -387,7 +420,7 @@ class World:
             stats["cuts"] += segment["cut"] is not None; stats["gap"] |= segment["gap"]
             stats["px"] = [stats["px"][i] + sum(move[i + 1] for move in segment["moves"]) for i in (0, 1)]
             cut |= segment.get("cut") is not None or segment.get("gap", False)
-        for move in bumps:
+        for bump_index, move in enumerate(bumps):
             raw = move
             if isinstance(move, (tuple, list)) and len(move) == 2: move = {"dir": move[0], "shift": move[1]}
             if not isinstance(move, dict): continue
@@ -402,7 +435,23 @@ class World:
             if i < 0:
                 segments.append({"start": None, "end": None, "moves": [], "cut": None, "gap": False, "arrival": None, "frames": 0, "uncertain": 0, "_synthetic": True, "_screen": self._odo_screen, "_place": place})
                 i = 0
-            segments[i].setdefault("_bumps", []).append(move)
+            seg = segments[i]
+            later = []
+            for candidate in bumps[bump_index + 1:]:
+                if isinstance(candidate, (tuple, list)) and len(candidate) == 2: candidate = {"dir": candidate[0], "shift": candidate[1]}
+                if not isinstance(candidate, dict): continue
+                candidate_at = candidate.get("at") if candidate.get("at") is not None else through if through is not None else self.odometer.seq
+                candidate_i = next((j for j, item in enumerate(segments) if item["end"] is not None and candidate_at is not None and candidate_at <= item["end"]), len(segments) - 1)
+                if candidate_i == i and candidate_at is not None: later.append(candidate_at)
+            last = max([*(m.get("at") for m in [*seg.get("_bumps", []), *seg.get("_presses", [])] if m.get("at") is not None), *later, at], default=None)
+            if seg.get("cut") and at is not None and at == last:
+                move["crossing"] = True
+                seg.setdefault("_presses", []).append(move)
+            else:
+                seg.setdefault("_bumps", []).append(move)
+        for seg in segments:  # per-step log capped at 40 segments; fate is filled in by fold/travel
+            seg["_log"] = {"start": seg.get("start"), "end": seg.get("end"), "cut": seg["cut"], "gap": seg["gap"], "frames": seg["frames"], "uncertain": seg["uncertain"], "px": [sum(m[i + 1] for m in seg["moves"]) for i in (0, 1)], "screen": seg["_screen"].get("screen") if isinstance(seg["_screen"], dict) else None, "place": seg["_place"], "bumps": [[m.get("dir"), m.get("at")] for m in seg.get("_bumps", [])], "presses": [[m.get("dir"), m.get("at"), True] if m.get("crossing") else [m.get("dir"), m.get("at")] for m in seg.get("_presses", [])]}
+            if len(stats["segments"]) < 40: stats["segments"].append(seg["_log"])
         return segments
     def odometer_start(self, through, place, step, next_per=None, next_place=None):
         segments = self._odometer_drain(through, place, step, next_per=next_per, next_place=next_place)
@@ -410,21 +459,31 @@ class World:
         for segment in segments[:stop]: self._odometer_fold(segment, place, step)
         if stop < len(segments):
             if segments[stop].get("cut"): self._odometer_fold(segments[stop], place, step)
-            self._odo_stats["dropped"] += len(segments) - stop - 1 if segments[stop].get("cut") else len(segments) - stop
+            dropped = segments[stop + 1:] if segments[stop].get("cut") else segments[stop:]
+            self._odo_stats["dropped"] += _log_count(dropped); self._settle(dropped, "dropped")
         return any(segment.get("cut") for segment in segments)
+    def _settle(self, segments, fate):  # tag each segment's logs; a log drained on an earlier step is logged again on this step's row (per-step log cap 40; the counters count every segment)
+        _fate(segments, fate)
+        if self._odo_stats is None: return
+        logged = {id(log) for log in self._odo_stats["segments"]}
+        for segment in segments:
+            for log in segment.get("_logs", [segment.setdefault("_log", {})]):
+                if id(log) not in logged and len(self._odo_stats["segments"]) < 40: self._odo_stats["segments"].append(dict(log)); logged.add(id(log))
     def _odometer_fold(self, segment, place, step):
         if self._held is not None:
-            self._held["segments"].append(segment)
+            self._held["segments"].append(segment); self._settle([segment], "held")
             return None
         screen, place = segment.get("_screen"), segment.get("_place", place)
         screen_name = screen.get("screen") if isinstance(screen, dict) else None
         world_type = screen_name == "world" or screen_name in ("dialogue", "menu") and (self.mem.get("places", place) or {}).get("screen") == "world"
         if not world_type or segment.get("gap"):
-            if self._odo_stats is not None: self._odo_stats["dropped"] += 1
+            self._settle([segment], "dropped")
+            if self._odo_stats is not None: self._odo_stats["dropped"] += _log_count([segment])
             if segment.get("cut") or segment.get("gap"): self._odo_px = (0, 0)
             return None
         if not self.tile_px or place == self.mem.unplaced:
-            if self._odo_stats is not None: self._odo_stats["dropped"] += 1
+            self._settle([segment], "dropped")
+            if self._odo_stats is not None: self._odo_stats["dropped"] += _log_count([segment])
             if segment.get("cut") or segment.get("gap"): self._odo_px = (0, 0)
             return None
         moves, px = [], list(self._odo_px); tile_delta, prev_delta, origin, last_dir = [0, 0], [0, 0], self.pos, None
@@ -433,6 +492,7 @@ class World:
         events.extend((seq, 0, (dx, dy, held)) for seq, dx, dy, held in segment["moves"])
         for _seq, kind, move in sorted(events, key=lambda e: (e[0], e[1])):
             if kind == 1:
+                if move.get("crossing"): continue
                 move["_tile"] = (origin[0] + tile_delta[0], origin[1] + tile_delta[1])
                 if move.get("shift") in ((0, 0), 0) and move.get("dir") in DIRS:
                     at = (origin[0] + tile_delta[0], origin[1] + tile_delta[1]); target = (at[0] + DIRS[move["dir"]][0], at[1] + DIRS[move["dir"]][1])
@@ -451,6 +511,7 @@ class World:
             prev_delta = after
         if not segment.get("gap") and moves: self.pos = fold(self.mem, place, self.pos, moves, self.tile_px, step, actors=self.actor_tiles)
         self._odo_px = (0, 0) if segment.get("cut") or segment.get("gap") else tuple(px[i] + self.tile_px * prev_delta[i] for i in (0, 1))
+        self._settle([segment], "folded")
         return last_dir
     @staticmethod
     def _join_odometer_segments(segments):
@@ -460,7 +521,8 @@ class World:
                 prior = joined[-1]; prior["moves"].extend(segment["moves"]); prior["frames"] += segment["frames"]; prior["uncertain"] += segment["uncertain"]
                 prior["end"], prior["cut"], prior["gap"] = segment["end"], segment["cut"], segment["gap"]
                 if prior.get("arrival") is None: prior["arrival"] = segment.get("arrival")
-            else: joined.append(dict(segment, moves=list(segment["moves"])))
+                prior.setdefault("_logs", [prior.setdefault("_log", {})]).extend(segment.get("_logs", [segment.setdefault("_log", {})]))
+            else: joined.append(dict(segment, moves=list(segment["moves"]), _log=segment.setdefault("_log", {}), _logs=[segment.setdefault("_log", {})]))
         return joined
     def prepare(self, skill, place, scene_cut, step, through=None):
         repeated = bool(self._prepared and self._prepared[0] is skill and self._prepared[1:3] == (place, step))
@@ -533,7 +595,7 @@ class World:
             after_cut |= segment.get("cut") is not None or segment.get("gap", False)
         if scene_cut and next_place != place:
             last = segments[-1] if len(segments) > 1 else None
-            self._odo_stats["dropped"] += max(0, len(segments) - 2)
+            dropped = segments[1:-1]; self._odo_stats["dropped"] += _log_count(dropped); self._settle(dropped, "dropped")
             arrival = last.get("arrival") if last else None
             view = self._seen_at(next_place); located = self._locate(next_place, arrival or getattr(skill, "after", None))
             delta = tuple(round(-sum(move[i + 1] for move in last["moves"]) / self.tile_px) for i in (0, 1)) if view and view[1] == "view" and last and self.tile_px else (0, 0)
@@ -578,7 +640,7 @@ class World:
         arrival = self._seen_at(place); tile = arrival[0] if arrival else None
         if frame is not None and self.tile_px and (tile is None or arrival and arrival[1] == "inferred") and (hit := self.mem.seen_view(frame, None, None, self.tile_px, only=place)):
             view = tuple(hit[1])
-            if arrival and arrival[1] == "inferred" and view != tile and (row := self.mem.get("tiles", getattr(self.mem, "arrival_exit", None))): self.mem.upsert("tiles", {**row, "exit": {**row["exit"], "arrive": list(view), "src": "observed"}})
+            if arrival and arrival[1] == "inferred" and (row := self.mem.get("tiles", getattr(self.mem, "arrival_exit", None))): self.mem.upsert("tiles", {**row, "exit": {**row["exit"], "arrive": list(view), "src": "observed", "settled": True}})
             tile = view
         self.mem.unplaced = None if tile is not None else place
         return tile if tile is not None else self.pos
@@ -610,6 +672,9 @@ class World:
             if hud["crop"] is not None and changed(hud["crop"], crop) > .05: hud["changed"] = step
             hud["crop"] = crop
     def observe_after(self, per, frame, reused, place, size, step, before=None, skill=None):
+        if self.unsettled or self._prepared_scene_cut and per.get("screen") != "world":
+            self._observed_per = None
+            return None
         for move in getattr(skill, "moves", []):
             if not isinstance(move, dict): continue
             shift, spot = move.get("shift"), move.get("self_at")
@@ -661,7 +726,7 @@ class World:
                 else: self.drift, self.drift_ref = drift, anchor if drift else None
         if not reused:
             self.entity_ids = ids
-            self._observed_per = per; self._follow(per, self.entity_ids, aa, size)
+            self._observed_per = per; self._follow(per, self.entity_ids, aa, size, frame, reused, step)
         if not reused:
             stored = any(self.mem._home(v["place"])[0] == place and
                          tuple(v["pos"][i] + self.mem._home(v["place"])[1][i] for i in (0, 1)) == tuple(self.pos)
@@ -699,6 +764,7 @@ class World:
                 "held": _checkpoint(self._held) if self._held else None, "silent": _checkpoint(self._silent),
                 "entity_ids": self.entity_ids, "legend": self.legend,
                 "last_miss_hash": self._last_miss_hash,
+            "last_actor_miss_hash": self._last_actor_miss_hash,
                 "self_spot": self.self_spot, "self_contradictions": self._self_contradictions,
                 "self_from_motion": self._self_from_motion,
                 "hud_changed": {k: v["changed"] for k, v in self._hud.items() if v["changed"] is not None}}
@@ -712,6 +778,7 @@ class World:
         self.entity_ids = {int(i): v for i, v in state.get("entity_ids", {}).items()}
         self.legend = dict(state.get("legend") or {})
         self._last_miss_hash = state.get("last_miss_hash", {})
+        self._last_actor_miss_hash = state.get("last_actor_miss_hash", {})
         self.self_spot = state.get("self_spot")
         self._self_contradictions = int(state.get("self_contradictions", 0))
         self._self_from_motion = bool(state.get("self_from_motion", False))
@@ -721,7 +788,7 @@ class World:
         paths, queue = {start: []}, [start]
         for p in queue:
             for rec in (self._exits(p, live) if p in live else ()):
-                if rec["status"] != "refuted" and rec["doors"] and rec["to"] not in paths and rec["to"] not in avoid: paths[rec["to"]] = [*paths[p], (p, rec)]; queue.append(rec["to"])
+                if rec["option_status"] != "refuted" and rec["doors"] and rec["to"] not in paths and rec["to"] not in avoid: paths[rec["to"]] = [*paths[p], (p, rec)]; queue.append(rec["to"])
         return paths
     def beyond(self, place, screen=()):
         """What lies beyond each verified exit of place: for every place reachable through it (never back through place), its unused
@@ -929,9 +996,9 @@ class World:
         name = place_name(row)
         if not name:  # unnamed reads "place <n>", n = the id's numeric suffix (minted ids: place, place_2, ...)
             n = place.rsplit("_", 1)[-1]
-            return self._shown(row, f"place {n if n.isdigit() else 1}")
+            return row.get("called") or self._shown(row, f"place {n if n.isdigit() else 1}")
         duplicates = sum(place_name(p).casefold() == name.casefold() for p in rows) > 1
-        return self._shown(row, f"{name} [{place}]" if duplicates else name)
+        return row.get("called") or self._shown(row, f"{name} [{place}]" if duplicates else name)
 
     def here(self, place):
         unknown = ": the scene changed under the text; where you are is not known yet" if self.unsettled else ""
@@ -1010,13 +1077,20 @@ class World:
             uses = max(sum(m["n"] for m in g), 1 if any(m["observed"] for m in g) else 0)
             name = best["name"] or next((m["name"] for m in g if m["name"]), None); dir_ = door["dir"]
             head = (name[5:].strip() if name.casefold().startswith("exit:") else name) if name else self.place_label(dest) if dest else dir_
-            refuted = not uses and any(self._refuted(pid, m["tile"]) for m in g) or bool(doors) and all(m["miss"] >= 2 for m in doors)
+            old_refuted = (not uses and any(self._refuted(pid, m["tile"]) for m in g)
+                           or bool(doors) and all(m["miss"] >= 2 for m in doors))
+            crossed = any(m["n"] for m in g)
+            reasons = [self._exit_reason(pid, m["tile"], m.get("placement") or m["row"].get("placement")) for m in g] if not uses else []
+            reason = next((r for r in reasons if r), "")
+            refuted = not crossed and (old_refuted or bool(reason))
+            if refuted and not reason: reason = f"walked into {max(m['miss'] for m in g)}×"
             status = "refuted" if refuted else "verified" if uses else "unverified"
+            option_status = "verified" if crossed else "refuted" if old_refuted else "verified" if uses else "unverified"
             out.append({"tile": door["tile"], "dir": dir_, "dest": dest, "to": dest, "place": pid, "arrive": door.get("arrive"), "src": door.get("src"),
                         "doors": [{"tile": m["tile"], "dir": m["dir"], "to": dest, "arrive": m.get("arrive"), "src": m.get("src")} for m in doors],
                         "name": name, "head": head, "idx": next((m["idx"] for m in g if m["idx"] is not None), None),
                         "ident": next((m["ident"] for m in g if m["ident"]), None), "pushed": bool(doors), "uses": uses, "last": max(steps, default=None),
-                        "status": status, "placement": best["row"].get("placement")})
+                        "status": status, "option_status": option_status, "crossed": crossed, "reason": reason, "placement": best["row"].get("placement")})
         return sorted(out, key=lambda x: _yx(x["tile"], x["name"] or x["dir"]))
 
     def view(self, goal_text, place):
@@ -1025,6 +1099,7 @@ class World:
         places = [p for p in self.mem.rows("places") if p.get("id") in live and (p.get("visits") or p["id"] in populated)]
         def exit_text(x, far=None):  # by _exits status: verified "head -> place used N×" + what lies beyond; refuted: its label; else a guess
             if x["status"] == "refuted":
+                if x["reason"] and not x["reason"].startswith("walked into "): return f"not an exit: {x['head']} ({x['reason']})"
                 walks = [r for r in self.mem.rows("relations") if r.get("s") == x["ident"] and r.get("p") == "does_nothing" and r.get("state") == "refuted"]
                 ev = [s for r in walks for s in (r.get("ev") or [])]
                 count = max([self._refuted(place, x["tile"])] + [r.get("con", 0) for r in walks])
@@ -1302,10 +1377,10 @@ class World:
                 ref = exit_ref(x)
                 history = self.history(ref, place)
                 suffix = _beyond_suffix(beyond["exits"].get(x["tile"]))
-                if history.get("status") == "verified": note = f"crossed {history['uses']}× → {self.place_label(history['dest'])}{suffix}"
-                elif history.get("status") == "refuted": note = f"exit failed: blocked {self._refuted(place, x['tile'])}×"
+                if x["status"] == "refuted": note = x["reason"]
+                elif x["option_status"] == "verified": note = f"crossed {history['uses']}× → {self.place_label(history['dest'])}{suffix}"
                 else: note = "exit, never crossed"
-                if not x["dir"] and x["status"] != "refuted":
+                if not x["dir"] and x["option_status"] != "refuted":
                     wall = x.get("placement"); here = (self.mem.get("tiles", f"{place}@{x['tile'][0]},{x['tile'][1]}") or {}) if x["tile"] else {}
                     untried = push_dirs(self.mem, place, x["tile"], wall) if x["tile"] else list(DIRS)
                     if not x["tile"] and wall: untried = list(dict.fromkeys([outward(self.mem, place, self.pos, wall), *untried]))
@@ -1314,10 +1389,10 @@ class World:
                     on_tile = bool(x["tile"] and self.current_place != self.mem.unplaced and tuple(self.pos) == tuple(x["tile"]))
                     if x["tile"] and not on_tile:
                         action = {"thing": x["idx"], "verb": "approach", "onto": True} if x["idx"] is not None else {"go_to": ref, "onto": True}
-                        row = option("approach", f"walk onto {self.label(ref, place)}{f' ({wall})' if wall else ''}{self._where(x['tile'])}", action, "approach", target, ref, x["ident"], note="exit, never crossed")
+                        row = option("approach", f"walk onto {self.label(ref, place)}{f' ({wall})' if wall else ''}{self._where(x['tile'])}", action, "approach", target, ref, x["ident"], note=note)
                         row["notes"].extend(f"pressed {d}: {'blocked' if d in here.get('blocked', []) else 'someone stood there' if d in here.get('held', []) else 'moved, no exit'}" for d in tried)
                         reach = self.mem.get("reach", f"{place}@{x['tile'][0]},{x['tile'][1]}")
-                        row["state"] = "failed" if row["intent_key"] in fails or reach and reach.get("n", 0) > 0 or tried else "new"  # a tile whose pushes already failed is no untried door
+                        row["state"] = "worked" if x["crossed"] else "failed" if x["status"] == "refuted" or row["intent_key"] in fails or reach and reach.get("n", 0) > 0 or tried else "new"  # a tile whose pushes already failed is no untried door
                         exits.append((key, row)); continue
                     for direction in [*untried, *tried] if untried else [None]:
                         fact = "all four pushes tried" if direction is None else f"pressed {direction}: blocked" if direction in here.get("blocked", []) else f"pressed {direction}: someone stood there" if direction in here.get("held", []) else f"pressed {direction}: moved, no exit" if direction in here.get("pushed", []) else "untried"
@@ -1328,15 +1403,17 @@ class World:
                             facts.append(f"onto a known exit to {self.place_label(neighbour['exit'].get('to'))}" if neighbour.get("exit") else "back onto floor you walked" if neighbour.get("floor") is True else "onto ground not yet seen")
                             text += f": {', '.join(facts)}"
                         if x["tile"] and on_tile: text = f"press {direction} here: {', '.join(facts)}" if direction else "all four pushes tried here"
-                        row = option(tool, text, {**action, "push": direction} if direction else action, "approach", target, ref, x["ident"], note="exit, never crossed", push=direction)
+                        row = option(tool, text, {**action, "push": direction} if direction else action, "approach", target, ref, x["ident"], note=note, push=direction)
                         if direction in tried: row["notes"].insert(1, fact)
-                        row["state"] = "failed" if direction is None or direction in tried or row["intent_key"] in fails else "new"
+                        row["state"] = "worked" if x["crossed"] else "failed" if x["status"] == "refuted" or direction is None or direction in tried or row["intent_key"] in fails else "new"
                         exits.append((key, row))
                     continue
                 label = f"{'go through' if history.get('uses') else 'go to'} {self.label(ref, place)}{self._where(x['tile'])}"
                 door = {"tile": list(tiles[0]), "to": dest} if tiles else None
                 resolved = self.resolve(action["go_to"], per, place) if action.get("go_to") else None
                 row = option(tool, label, action, "approach", target, ref, x["ident"], door, note)
+                if x["crossed"]: row["state"] = "worked"
+                elif x["status"] == "refuted": row["state"] = "failed"
                 if action.get("go_to") and self.plan(resolved, exit=door) is None: row["notes"].append("no known route from here (remembered walls block every path)")
                 if beyond["dead_end"] and x["tile"] == beyond["through"]: row["notes"].insert(0, "everything unexplored from here is through this exit")
                 exits.append((_yx(x["tile"], label), row))
@@ -1349,6 +1426,18 @@ class World:
                                   if r.get("place") == place and r.get("tile") and x0 <= r["tile"][0] <= x1 and y0 <= r["tile"][1] <= y1
                                   and r["id"] not in on and r["id"] not in listed and r.get("state") != "merged" and r.get("status") != "gone"
                                   and normalize_kind(r.get("kind")) not in TRANSIENT | ACTOR_KINDS and not _actor(r) and not _is_exit(r))
+            def group_history(name, verb):
+                # scan remembered names per group (O(n²)); index only if place entity counts justify it.
+                members, seen = [], set()
+                for r in self.mem.rows("entities"):
+                    if r.get("place") != place or r.get("status") == "gone" or r.get("state") == "merged" or (str(r.get("name") or "").casefold() != name.casefold() and self.label(f"thing:{r['id']}").casefold() != name.casefold()): continue
+                    ref = f"thing:{r['id']}"; seen.add(r["id"])
+                    members.append((ref, self.history(ref, place), fails.get(fail_key(place, verb, name if verb == "interact" else ref, inputs, ref))))
+                for i, e, ident in candidates:
+                    if not ident or ident in seen or not e.get("name") or (str(e.get("name")).casefold() != name.casefold() and self.label(thing_ref(ident)).casefold() != name.casefold()): continue
+                    ref = thing_ref(ident); seen.add(ident)
+                    members.append((ref, self.history(ref, place), fails.get(fail_key(place, verb, name if verb == "interact" else ref, inputs, ref))))
+                return members
             for i, e, ident in candidates:
                 kind, name = normalize_kind(e.get("kind")), e.get("name")
                 if not name or kind in TRANSIENT or _is_exit(e) or (ident and ident in listed): continue  # two perceptions of one thing (one tile, one id) are one row
@@ -1371,6 +1460,15 @@ class World:
                 shown = f"{name} (nearest of {len(group)})" if len(group) > 1 else name
                 label = f"check {shown}{where}"
                 row = option("interact", label, {"thing": i if i >= 0 else ref, "verb": "interact"}, "interact", e["name"], ref, ident)
+                members = group_history(name, "interact")
+                failed = any(hit for _, _, hit in members)
+                worked = any(h.get("talked") or h.get("checked") is not None for _, h, _ in members)
+                row["state"] = "failed" if failed else "worked" if worked else row["state"]
+                others = [m for m in members if m[0] != ref]
+                if others:
+                    outcome = next((hit.get("why") or "nothing changed" for _, _, hit in others if hit), None)
+                    if outcome is None: outcome = next((str(h.get("checked") or "no response") for _, h, _ in others if h.get("talked") or h.get("checked") is not None), "not checked or talked")
+                    row["notes"].append(f"{len(others)} other{'' if len(others) == 1 else 's'} named {e['name']} here: {outcome}")
                 things.append((_yx(self._tile(ident) or e.get("at"), name), row))
             actors = [row for _, row in sorted(actors, key=lambda t: t[0])]
             things = [row for _, row in sorted(things, key=lambda t: t[0])]
@@ -1384,7 +1482,7 @@ class World:
                     far_groups.setdefault(self.label(ref).casefold(), []).append(r)  # like on-screen plain things: one row per name, the nearest member
                     continue
                 far_groups[ref] = [r]  # history or a failure: its own row, with its notes
-            for group in far_groups.values():
+            for group_key, group in far_groups.items():
                 group.sort(key=lambda r: (sum(abs(a - b) for a, b in zip(r["tile"], self.pos)), _yx(r["tile"], r["id"])))
                 r = next((m for m in group if self.reachable(f"thing:{m['id']}", per, place)), None)  # offered = executable: the loop runs exactly resolve + plan
                 if r is None: continue
@@ -1392,11 +1490,22 @@ class World:
                 shown = f"{self.label(ref)} (nearest of {len(group)})" if len(group) > 1 else self.label(ref)
                 label = f"go to {shown}, not on screen{self._where(tile)}" + (f", last seen {step - r.get('last', step)} steps ago" if self._actor(r["id"], r) else "")
                 row = option("go_to", label, {"go_to": ref}, "approach", ref, ref, r["id"])
+                if not group_key.startswith("thing:"):
+                    members = group_history(self.label(ref).casefold(), "approach")
+                    failed = any(hit for _, _, hit in members)
+                    worked = any(h.get("talked") or h.get("checked") is not None for _, h, _ in members)
+                    row["state"] = "failed" if failed else "worked" if worked else row["state"]
+                    others = [m for m in members if m[0] != ref]
+                    if others:
+                        outcome = next((hit.get("why") or "nothing changed" for _, _, hit in others if hit), None)
+                        if outcome is None: outcome = next((str(h.get("checked") or "no response") for _, h, _ in others if h.get("talked") or h.get("checked") is not None), "not checked or talked")
+                        row["notes"].append(f"{len(others)} other{'' if len(others) == 1 else 's'} named {self.label(ref)} here: {outcome}")
                 remembered.append((_yx(tile, r["name"]), row))
             remembered = [row for _, row in sorted(remembered, key=lambda t: t[0])]
-            for direction, route in sorted(self.explore_dirs(place).items(), key=lambda item: _yx(item[1]["to"], item[0])):
+            for direction, route in sorted(self.explore_dirs(place, fails).items(), key=lambda item: _yx(item[1]["to"], item[0])):
                 label = f"explore {direction}, {route.get('steps', len(route['dirs']))} steps, {route.get('unseen', 0)} unexplored cells that way"
-                ref = f"explore:{place}:{direction.casefold()}"
+                ref = f"explore:{place}:{route['to'][0]},{route['to'][1]}"
+                # changed frontiers can be retried; each failed route shrinks known frontiers.
                 explores.append(option("explore", label, {"go_to": "unexplored", "dir": direction}, "approach", "unexplored", ref))
             for p in self.mem.rows("places"):
                 pid = p["id"]
@@ -1411,26 +1520,43 @@ class World:
                 via = self.label(exit_ref(exit), first["place"]) if exit else first["push"]
                 ref = f"place:{pid}"
                 place_label_ = f"go to {label}, via {via}"
-                places.append((_yx(found["tile"], label), option("go_to", place_label_, {"go_to": ref}, "approach", label, ref)))
+                visits = p.get("visits", 0)
+                far = self.beyond(pid)["exits"].values()
+                suffix = _beyond_suffix({k: sum(x[k] for x in far) for k in ("unused_exits", "unexplored")})
+                note = f"visited {visits}×, last step {p.get('last', 0)}{suffix}"
+                row = option("go_to", place_label_, {"go_to": ref}, "approach", label, ref, note=note)
+                if visits: row["state"] = "worked"
+                places.append((_yx(found["tile"], label), row))
             places = [row for _, row in sorted(places, key=lambda t: t[0])]
             nav = [row for _, row in sorted(exits, key=lambda t: t[0])] + actors + things + remembered + explores + places
             rows = sorted(nav, key=lambda r: ("new", "worked", "failed").index(r["state"])) + [free(free_label)]  # stable: state groups, order kept within
         return [{"n": n, **row} for n, row in enumerate(rows, 1)]
     def occupied(self, place):  # actors hold tiles of the current place only; another place's actors are stale
         return self.actor_tiles if place == self.current_place else frozenset()
-    def explore_dirs(self, place):
+    def explore_dirs(self, place, fails=None):
         if not self.tile_px: return {}
         span = [max(1, self.size[i] // self.tile_px // 2) for i in (0, 1)] if self.size else [4, 4]
-        candidates, routes = unexplored(self.mem, place), {}
+        candidates, routes, failed = unexplored(self.mem, place), {}, {}
+        fails = fails or {}
         unseen = Counter(d for target in candidates if (d := _direction(self.pos, target)))
         for target in sorted(candidates):
             direction = _direction(self.pos, target)
             if not direction: continue
             dirs = route(self.mem, place, self.pos, target, occupied=self.occupied(place))
-            if dirs is not None and (direction not in routes or (len(dirs), target) < (len(routes[direction][0]), routes[direction][1])):
-                routes[direction] = (dirs, target)
-        return {d: {"dirs": dirs + [d] * span[0 if d in ("LEFT", "RIGHT") else 1], "steps": len(dirs), "unseen": unseen[d], "to": target}
-                for d, (dirs, target) in routes.items()}
+            if dirs is None: continue
+            item = (dirs, target); key = f"explore:{place}:{target[0]},{target[1]}"
+            if fail_key(place, "approach", "unexplored", (), key) in fails:
+                if direction not in failed or (len(dirs), target) < (len(failed[direction][0]), failed[direction][1]): failed[direction] = item
+            elif direction not in routes or (len(dirs), target) < (len(routes[direction][0]), routes[direction][1]): routes[direction] = item
+        for direction, item in failed.items(): routes.setdefault(direction, item)
+        result = {}
+        for direction, (dirs, target) in routes.items():
+            tail, here = [], target
+            for _ in range(span[0 if direction in ("LEFT", "RIGHT") else 1]):
+                if route_refuses(self.mem, place, here, direction, occupied=self.occupied(place)): break
+                tail.append(direction); dx, dy = DIRS[direction]; here = here[0] + dx, here[1] + dy
+            result[direction] = {"dirs": dirs + tail, "steps": len(dirs), "unseen": unseen[direction], "to": target}
+        return result
     def beside(self, place, pos, tile):  # nearest reachable free tile beside tile and the direction that faces it: (stand, facing, dirs)
         rows = {(r["x"], r["y"]): r for r in self.mem.rows("tiles") if r.get("place") == place}; occupied = self.occupied(place); near = []
         for d, (dx, dy) in DIRS.items():
@@ -1480,6 +1606,13 @@ class World:
         return legs
     def travel(self, ctx, legs, step, trace=None):
         results, inputs, place, bumps = [], 0, self.current_place, 0; self._travel_cut = self._travel_open = False; self._travel_push = self._travel_push_from = None; self._travel_bumps = 0; self._travel_segments = []; self._travel_screen_leg = len(legs) == 1 and (legs[0].get("target") or {}).get("kind") == "screen"  # open: a cut travel could not place; the loop re-identifies
+        def land_segments(edge, observed):
+            settled = observed or edge and edge.get("settled", edge.get("src") != "inferred")
+            post = self._travel_segments[1:]
+            if settled:
+                self._settle(post, "absorbed"); self._odo_stats["absorbed"] += len(post)
+            elif post:
+                dropped = post[:-1]; self._odometer_fold(post[-1], place, step); self._odo_stats["dropped"] += _log_count(dropped); self._settle(dropped, "dropped")
         if self._odo_screen is None: self._odo_screen = {"screen": (self.mem.get("places", place) or {}).get("screen")}
         for n, leg in enumerate(legs, 1):
             if inputs >= TRAVEL_MAX_INPUTS: break
@@ -1515,6 +1648,7 @@ class World:
                 current = {**current, "dirs": dirs}
             if leg.get("expect"):
                 if not is_cut and result.failure and result.failure.get("stage") == "route": return self._travel_result(results, "blocked", f"leg {n} route blocked", ctx)  # the route never reached the exit: not an exit mismatch
+                if is_cut and len(directions) < len(current["dirs"]): self._travel_open = True; return self._travel_result(results, "done", f"leg {n} scene cut", ctx)  # a cut before the route's last press is another event (e.g. a modal screen); the loop re-identifies the place
                 arrival = self._arrival(result.after, trace) if trace else None
                 cut_dir = leg.get("push") or next((m.get("dir") if isinstance(m, dict) else m[0] for m in reversed(result.moves) if m), None)
                 for segment in self._travel_segments[1:]: segment["_place"], segment["_screen"] = leg["expect"], {"screen": (self.mem.get("places", leg["expect"]) or {}).get("screen")}
@@ -1523,24 +1657,24 @@ class World:
                     key = _cross_key(place, tuple(leg["exit_tile"]), leg["expect"]); row = self.mem.get("crossings", key) or {"id": key, "n": 0}
                     self.mem.upsert("crossings", {**row, "miss": row.get("miss", 0) + 1}); push_failed(self.mem, place, tuple(leg["exit_tile"]), self._travel_push, step)
                     return self._travel_result(results, "blocked", f"leg {n} exit mismatch", ctx)
-                if arrival and (arrival[2] in ("dialogue", "menu") or (self.mem.get("places", arrival[0]) or {}).get("screen") in ("dialogue", "menu")): return self._travel_result(results, "blocked", f"leg {n} modal opened", ctx)
+                if arrival and (arrival[2] in ("dialogue", "menu", "battle") or (self.mem.get("places", arrival[0]) or {}).get("screen") in ("dialogue", "menu", "battle")): return self._travel_result(results, "blocked", f"leg {n} modal opened", ctx)
                 wrong = arrival and arrival[0] != leg["expect"]
                 mismatch = wrong or not edge or edge.get("to") != leg["expect"] or arrival and tuple(edge["arrive"]) != arrival[1]
                 if mismatch:
                     if not arrival: self._travel_open = True; return self._travel_result(results, "blocked", f"leg {n} exit mismatch", ctx)
                     mark_exit(self.mem, place, tuple(leg["exit_tile"]), cut_dir, *arrival[:2], step); self._cross(place, tuple(leg["exit_tile"]), arrival[0], arrival[1], step)
                     self.pos, place = arrival[:2][1], arrival[0]; self._land(place)
-                    if len(self._travel_segments) > 1: self._odometer_fold(self._travel_segments[-1], place, step); self._odo_stats["dropped"] += max(0, len(self._travel_segments) - 2)
+                    land_segments(edge, arrival is not None)
                     self._travel_segments = []
                     return self._travel_result(results, "blocked", f"leg {n} {'arrival' if wrong or edge and edge.get('to') == leg['expect'] else 'exit'} mismatch", ctx)
                 if not arrival and edge.get("src") == "inferred":
                     self.mem.match_place({"screen": "world"}, step, prev=place, cut=True, exit=(*leg["exit_tile"], edge.get("dir")))
-                    arrive = self._locate(leg["expect"], result.after)
+                    arrive = self._locate(leg["expect"], result.after); edge = exit_to(self.mem, place, tuple(leg["exit_tile"]), cut_dir) or edge
                 else: arrive = arrival[1] if arrival else tuple(edge["arrive"])
                 self._cross(place, tuple(leg["exit_tile"]), leg["expect"], arrive, step)
                 self.pos, place = arrive, leg["expect"]
                 self._land(place)
-                if len(self._travel_segments) > 1: self._odometer_fold(self._travel_segments[-1], place, step); self._odo_stats["dropped"] += max(0, len(self._travel_segments) - 2)
+                land_segments(edge, arrival is not None)
                 self._travel_segments = []
             elif result.status != "done" and not (result.reason == "route blocked" and (self._facing_target(current, result) or screen_facing)):
                 return self._travel_result(results, result.status, f"leg {n} {result.reason or result.status}", ctx)

@@ -205,7 +205,8 @@ def test_twenty_steps_have_contract_keys_and_reuse(tmp_path):
     from collections import deque
     class Roles(StubModel):
         def __init__(self):
-            super().__init__([]); self.replies = {"perceiver": deque([reply(perception()), reply(perception())]),
+            observed = perception(); observed["meters"] = [{"name": "HP", "value": 5, "max": 20}]; observed["text"] = [*observed.get("text", []), "HP 5/20"]
+            super().__init__([]); self.replies = {"perceiver": deque([reply(observed), reply(perception())]),
                                                    "act": deque(act_reply(None) for _ in range(20))}
         def ask(self, *args, **kwargs):
             if kwargs["role"] == "plan": return SimpleNamespace(data={"goals": [], "focus": "", "why": "stub"}, text="")
@@ -217,6 +218,7 @@ def test_twenty_steps_have_contract_keys_and_reuse(tmp_path):
     assert model.calls == 21 and rows[1]["perception_reused"] and rows[1]["calls"] == 1
     assert rows[0]["calls"] == 2 and not rows[0]["perception_reused"]
     assert sum(row["calls"] == 2 for row in rows) == 1  # initial perception plus action
+    assert loop.notebook.data["status"]["HP"] == {"value": 5, "max": 20, "step": 1}
 
 def test_act_receives_controls_as_text(tmp_path, monkeypatch):
     from agent import loop as loop_module
@@ -516,7 +518,7 @@ def test_perceiver_guides_whole_name_entry(tmp_path):
     assert "visible editable text field with its on-screen keyboard" not in model.prompt
     assert "Previous-place memory is reference only" not in model.prompt
     assert 'List every visible passage (door, stairs, door mat, opening) as an entity named "exit: <what it is>"' in model.prompt
-    assert loop.prompt_version == "e5-perceiver-11"
+    assert loop.prompt_version == "e5-perceiver-12"
 
 def test_dialogue_opening_over_world_keeps_place(tmp_path, monkeypatch):
     from agent import loop as loop_module
@@ -1103,6 +1105,8 @@ def test_failure_text_revisit_and_stall_planner_triggers(tmp_path):
     assert loop._plan_trigger({"screen": "world"}) is None
 
     loop._event("T1", "new game text: A sign gives a clue.", 1)
+    assert loop._plan_trigger({"screen": "world"}) is None
+    loop.events[-1]["replan"] = True
     assert loop._plan_trigger({"screen": "world"}).startswith("new game text:")
     loop.events = []
 
@@ -1182,14 +1186,15 @@ def test_plan_ops_apply_and_plan_row_carries_results(tmp_path, monkeypatch):
     loop = Loop(Busy(), StubModel([]), Memory(tmp_path / "memory"), "grid")
     loop.notebook.heard(0, None, "room", "A guide is waiting.")
     loop._plan_trigger = lambda per: "stuck: no_progress"
-    plan = SimpleNamespace(ops=[{"op": "add", "key": "guide", "text": "Meet the guide", "why": ["t1"]}], why="new lead")
-    monkeypatch.setattr(module, "plan", lambda *a, **k: plan)
+    plan = SimpleNamespace(ops=[{"op": "add", "key": "guide", "text": "Meet the guide", "why": "Find the guide"}], why="new lead")
+    calls = []; monkeypatch.setattr(module, "plan", lambda *a, **k: calls.append(1) or plan)
 
     row = loop.step()
 
     assert loop.notebook.data["quests"][0]["key"] == "guide"
     assert row["plan"]["ops"] == [{"op": "add", "key": "guide", "result": "ok"}]
     assert row["plan"]["why"] == "new lead" and "quests_changed" not in row["plan"]
+    assert len(calls) == 1 and loop.notebook.data["quests"][0]["source"] == "own"
 
 
 @pytest.mark.parametrize("followup", [False, True])
@@ -1210,7 +1215,7 @@ def test_descriptive_name_success_keeps_planner_success_semantics(tmp_path, monk
     monkeypatch.setattr(module, "plan", reply)
     row = loop.step()
     assert len(calls) == (3 if followup else 1) and loop.stuck.u == 0
-    assert row["plan"]["ops"][-1]["result"].startswith("ok (named Annex")
+    assert row["plan"]["ops"][-1]["result"].startswith("ok (named Sign")
 
 
 def test_zero_ok_stuck_plan_reply_increments_backoff(tmp_path, monkeypatch):
@@ -1307,6 +1312,7 @@ def test_planner_prioritizes_game_text_and_checks_it_before_throttle(tmp_path):
     loop.step_no = loop.last_plan = 10
     loop.text_for_trigger = "Someone is looking for you. " + "x" * 220
     loop._event("T1", "new game text: " + loop.text_for_trigger[:200], 10)
+    loop.events[-1]["replan"] = True  # act flagged the dialogue text earlier
 
     assert loop._plan_trigger({"screen": "dialogue"}) is None
     loop.step_no = 12
@@ -1318,6 +1324,7 @@ def test_dialogue_text_replans_on_a_naming_menu(tmp_path):
     loop.notebook.data["quests"] = [{"key": "q1", "text": "Choose a name", "status": "open"}]
     loop.last_plan, loop.step_no = 19, 24
     loop._event("T1", "Erm, what is his name again?", 24)
+    loop.events[-1]["replan"] = True
     for screen in ("world", "menu", "keyboard"):
         assert "what is his name again" in loop._plan_trigger({"screen": screen})
     for screen in ("dialogue", "battle"):
@@ -1353,11 +1360,12 @@ def test_plan_followup_before_act_is_bounded_and_reads_errors(tmp_path, monkeypa
     if case == "closes_without_adding":
         loop.notebook.apply_ops([{"op": "add", "key": "q1", "text": "Choose your name", "why": ["t1"]}], 0)
     loop._event("T1", "new game text", 1)
+    loop.events[-1]["replan"] = True  # This test covers planner followup after text was flagged.
 
     row = loop.step()
 
     plan_prompts = [user for role, user in sent if role == "plan"]
-    assert len(plan_prompts) == (1 if case in ("rejected_target", "empty_ops", "malformed") else 2)
+    assert len(plan_prompts) == (1 if case in ("rejected_target", "empty_ops", "malformed", "invalid_twice") else 2)
     if case == "malformed":
         assert row["plan"]["ops"] == [{"op": None, "key": None, "result": "error: ops must be a list"}]
     if case in ("closes_without_adding", "rejected_target"):
@@ -1367,10 +1375,11 @@ def test_plan_followup_before_act_is_bounded_and_reads_errors(tmp_path, monkeypa
     if case == "rejected_target":
         assert row["plan"]["ops"][0]["result"] == "ok"
     if case == "invalid_twice":
-        assert loop.notebook.focus is None
-        assert len(row["plan"]["ops"]) == 2
+        quest = loop.notebook.data["quests"][0]
+        assert loop.notebook.focus == "q3" and quest["source"] == "own" and quest["why"] == []
+        assert len(row["plan"]["ops"]) == 1 and row["plan"]["ops"][0]["result"] == "ok"
         loop.step()
-        assert len([user for role, user in sent if role == "plan"]) == 2
+        assert len([user for role, user in sent if role == "plan"]) == 1
 
 
 def test_followup_accomplished_at_once_gets_one_more_call(tmp_path, monkeypatch):
@@ -1399,6 +1408,7 @@ def test_followup_accomplished_at_once_gets_one_more_call(tmp_path, monkeypatch)
         loop.notebook.leads_to = lambda r: ["b"] if r == "thing:door" else []
         loop.notebook.data["moves"] = [[1, "a", "b"]]
         loop._event("T1", "new game text", 1)
+        loop.events[-1]["replan"] = True
         row = loop.step()
         return loop, row, [user for role, user in sent if role == "plan"], [user for role, user in sent if role == "act"]
 
@@ -1412,7 +1422,9 @@ def test_followup_accomplished_at_once_gets_one_more_call(tmp_path, monkeypatch)
 
     loop, row, plan_prompts, _ = run(
         [{"op": "add", "key": "q3", "text": "Talk to the professor"}], tmp_path / "invalid")
-    assert len(plan_prompts) == 3 and loop.notebook.focus is None
+    assert len(plan_prompts) == 3 and loop.notebook.focus == "q3"
+    own = next(q for q in loop.notebook.data["quests"] if q["key"] == "q3")
+    assert own["source"] == "own" and own["why"] == []
 
 
 def test_actor_speaker_name_attaches_after_new_text(tmp_path, monkeypatch):
@@ -1915,24 +1927,64 @@ def test_go_to_unexplored_skips_a_frontier_whose_step_cell_is_held(tmp_path):
 
 def test_go_to_unexplored_direction_walks_route_and_marks_new_view(tmp_path, monkeypatch):
     from agent import loop as module
+    seen = {}
     class Recording(GridEnv):
         def __init__(self): super().__init__(); self.keys = []
         def press(self, key, frames=8, on_frame=None): self.keys.append(key); super().press(key, frames, on_frame)
     env = Recording(); env.door = (100, 100); per = env.perception()
     monkeypatch.setattr(module, "perceive", lambda *_: (per, reply({})))
-    monkeypatch.setattr(module, "act", lambda *a, **k: SimpleNamespace(place="", ops=[], action={"go_to": "unexplored", "dir": "RIGHT"}, expect="screen_changes", why="explore", text=None))
+    def choose(*args, **kwargs):
+        option = next(o for o in args[3] if o["tool"] == "explore")
+        seen["option"] = option
+        return SimpleNamespace(place="", ops=[], option=option["n"], action=option["action"], expect="screen_changes", why="explore", text=None)
+    monkeypatch.setattr(module, "act", choose)
     loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
     loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
     route = {"dirs": ["RIGHT"] * 4, "to": (0, 0)}
-    loop.world.explore_dirs = lambda place: {"RIGHT": route}
+    loop.world.explore_dirs = lambda place, fails=None: {"RIGHT": route}
 
-    loop.step()
+    row = loop.step()
 
     assert env.keys == route["dirs"]
     assert loop.world.novel >= env.view_tiles[1]
+    assert row["choice"]["intent"] == seen["option"]["intent_key"]
 
 
-@pytest.mark.parametrize("action", [{"go_to": "npc"}, {"thing": 1, "verb": "approach"}, {"thing": 1, "verb": "interact"}])
+def test_new_wall_is_novel_only_for_explore_and_repeat_block_still_fails(tmp_path, monkeypatch):
+    from agent import loop as module
+    env = GridEnv()
+    per = {"screen": "world", "text": [], "entities": [{"name": "player", "kind": "player", "at": [.5, .5]}]}
+    monkeypatch.setattr(module, "perceive", lambda *_: (per, reply(per)))
+    effects = iter(("screen_changes", "no_change", "no_change"))
+    monkeypatch.setattr(module, "effects", lambda *a, **k: {"effects": [next(effects)], "basis": {}, "to": None})
+    monkeypatch.setattr(module.Notebook, "observe", lambda *a, **k: [])
+    def act(*args, **kwargs):
+        option = next(o for o in args[3] if o["tool"] == "explore")
+        return SimpleNamespace(place="", ops=[], option=option["n"], action=dict(option["action"]), expect="screen_changes", why="explore", text=None)
+    monkeypatch.setattr(module, "act", act)
+    monkeypatch.setattr(module.World, "explore_dirs", lambda self, place, fails=None: {"UP": {"dirs": ["UP"], "steps": 1, "unseen": 1, "to": (22, 33)}})
+    statuses = iter(("done", "blocked", "blocked"))
+    def blocked(ctx, *_args, **_kwargs):
+        frame = ctx.env.screenshot(); status = next(statuses)
+        return SimpleNamespace(status=status, reason="no response" if status == "blocked" else "", inputs=1, calls=0, before=frame, after=frame, scroll=(0, 0), blank_seen=False, moves=[], failure={"stage": "route", "reason": "no response", "direction": "UP"} if status == "blocked" else None)
+    approach_stub(monkeypatch, blocked)
+    original = module.World.observe_after; walls = iter((0, 1, 0)); wrote = [0]
+    def observe_after(world, *args, **kwargs):
+        result = original(world, *args, **kwargs); world.novel = 0; wrote[0] = next(walls); return result
+    monkeypatch.setattr(module.World, "observe_after", observe_after)
+    monkeypatch.setattr(module, "walls_written", lambda mem, place, step: wrote[0])
+    loop = Loop(env, StubModel([]), Memory(tmp_path / "memory"), "grid")
+    loop.notebook.observe = lambda *a, **k: []
+    loop.recent = []
+    loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
+    loop.step(); fresh = loop.step()
+    key = fresh["choice"]["intent"]
+    assert fresh["verdict"] == "changed" and key not in loop.fails
+    repeat = loop.step()
+    assert repeat["verdict"] == "failed" and loop.fails[key]["n"] == 1
+
+@pytest.mark.parametrize("action", [{"go_to":"npc"},{"thing":1,"verb":"approach"},{"thing":1,"verb":"interact"}])
+
 def test_on_screen_npc_routes_beside_it_facing_it_around_another_actor(tmp_path, monkeypatch, action):
     from agent import loop as module
     per = {"screen": "world", "text": [], "entities": [
@@ -2340,6 +2392,17 @@ def test_selected_non_world_item_records_new_screen_reply(tmp_path, monkeypatch)
     screen = loop.mem.get("screens", "battle|RUN")
     assert row["choice"]["verb"] == "select" and row["choice"]["target"] == "RUN"
     assert screen["replies"]["RUN"] == [{"step": 1, "text": "Choice unavailable."}]
+    assert screen["items"] == ["RUN"]
+
+def test_observing_known_menu_keeps_model_order_and_drops_legacy_cursors(tmp_path):
+    mem = Memory(tmp_path / "memory")
+    per = {"screen": "battle", "entities": [
+        {"name": "FIGHT", "selectable": True}, {"name": "BAG", "selectable": True}]}
+    row = mem.observe_screen(per, 1)
+    learned = {**row, "layout": "vertical", "items": ["BAG", "FIGHT"], "cursors": {"0": "signature"}}
+    mem.upsert("screens", learned)
+    observed = mem.observe_screen({**per, "entities": list(reversed(per["entities"]))}, 2)
+    assert observed["items"] == ["BAG", "FIGHT"] and "cursors" not in observed and "cursors" not in mem.get("screens", row["id"])
 
 
 def chosen(action, expect="screen_changes", why="test"):
@@ -2462,11 +2525,24 @@ def test_events_wait_out_the_floor_and_are_never_lost(tmp_path):
     loop.notebook.data["quests"] = [{"key": "q", "text": "explore", "status": "open"}]
     loop.last_plan = loop.step_no = 10
     for kind, text in (("T2", "arrived somewhere new: A"), ("T1", "new game text: hi"), ("T3", "quest x closed")): loop._event(kind, text, 10)
-    assert loop._plan_trigger({"screen": "world"}) is None and len(loop.events) == 3  # inside the floor: nothing consumed, nothing dropped
+    assert loop._plan_trigger({"screen": "world"}) == "quest x closed; new game text: hi; arrived somewhere new: A"  # T3 skips the floor
     loop.step_no = 12
     assert loop._plan_trigger({"screen": "world"}) == "quest x closed; new game text: hi; arrived somewhere new: A"  # T3, T1, T2
     loop._event("T5", "no open quest", 12); loop._event("T5", "no open quest", 12)
     assert [e["kind"] for e in loop.events].count("T5") == 1
+
+def test_t3_skips_floor_while_lone_t2_waits(tmp_path):
+    loop = _loop(tmp_path); loop.notebook.data["quests"] = [{"key": "q", "text": "q", "status": "open"}]; loop.last_plan = loop.step_no = 10
+    loop._event("T3", "quest closed", 10)
+    assert loop._plan_trigger({"screen": "world"}) == "quest closed"
+    loop.events = []; loop.last_plan = loop.step_no = 10
+    loop._event("T2", "arrived somewhere new", 10)
+    assert loop._plan_trigger({"screen": "world"}) is None
+    loop.events = []; loop.last_plan = loop.step_no = 10
+    loop._event("T1", "new game text", 10)
+    assert loop._plan_trigger({"screen": "world"}) is None
+    loop.events[-1]["replan"] = True
+    assert loop._plan_trigger({"screen": "world"}) == "new game text"
 
 
 def test_revisit_does_not_drop_pending_new_place_event(tmp_path):
@@ -2599,3 +2675,59 @@ def test_dialogue_forced_cut_records_only_navigable_crossing(tmp_path, monkeypat
     row = loop.step()
     assert bool(mem.rows("crossings")) == (destination_screen == "world")
     if destination_screen == "world": assert any(r.get("place") == row["place"] and (r.get("exit") or {}).get("dir") == "UP" for r in mem.rows("tiles"))
+
+
+def test_unexplored_closes_on_new_ground_only_half_a_screen_beyond_old_ground(tmp_path):
+    loop = Loop(GridEnv(), StubModel([]), Memory(tmp_path / "memory"), "grid")
+    loop.tile_px = loop.world.tile_px = 16
+    loop.world.size = (160, 144)
+    loop.notebook.apply_ops([{"op": "add", "key": "q", "text": "Explore", "why": "Explore", "target": "unexplored"}], 10)
+
+    def observe(x, first):
+        loop.world.pos = (x, 0)
+        for tx, seen in ((0, 1), (x, first)):
+            loop.mem.upsert("tiles", {"id": f"map@{tx},0", "place": "map", "x": tx, "y": 0, "first": seen})
+        closed = loop.notebook.observe(12, "place:map")
+        return closed
+
+    assert observe(0, 1) == []  # Old ground remains unexplored.
+    assert observe(1, 12) == []  # New ground within half a screen remains open.
+    assert observe(5, 12) == ["q"]  # Half a screen beyond old ground closes it.
+
+    for x, y in ((0, 0), (8, 8)):
+        row = {"id": f"map@{x},{y}", "place": "map", "x": x, "y": y}
+        if (x, y) == (8, 8): row["first"] = 1
+        loop.mem.upsert("tiles", row)  # Missing first is legacy ground.
+    loop.mem.upsert("tiles", {"id": "map@4,4", "place": "map", "x": 4, "y": 4, "first": 12})
+    loop.world.pos = (4, 4)
+    assert loop._ground_far("place:map", 10)  # New ground is far from each tile, despite sitting inside their bounding box.
+
+
+def test_unflagged_text_is_kept_without_a_plan_and_dialogue_flag_survives_flush(tmp_path):
+    loop = Loop(GridEnv(), StubModel([]), Memory(tmp_path / "memory"), "grid")
+    loop.notebook.data["quests"] = [{"key": "q", "text": "Find path", "status": "open"}]
+    loop._learn(["A sign gives a clue."], [], 1, "room", "world")
+    assert loop.notebook.data["text"][-1]["text"] == "A sign gives a clue."
+    assert loop._plan_trigger({"screen": "world"}) is None
+
+    loop.events = []
+    loop._learn(["A guide speaks."], [], 2, "room", "dialogue")
+    loop.text_replan = True  # The earlier dialogue act flagged this text.
+    loop._learn([], [], 3, "room", "world")
+    assert loop.events[-1]["replan"] is True
+    assert "A guide speaks." in loop._plan_trigger({"screen": "world"})
+
+
+def test_captured_act_prompt_contains_status_meter(tmp_path):
+    from agent.act import act
+
+    class Capture(StubModel):
+        def ask(self, *args, **kwargs):
+            self.prompt = args[1]
+            return reply({"i": 1, "why": "Recorded status."})
+
+    model, nb = Capture([]), Notebook(tmp_path / "memory")
+    nb.status([{"name": "CHAMP HP", "value": 2, "max": 21}], 262)
+    act(model, {"screen": "battle", "text": []}, nb.render_focus(lambda ref: str(ref), recent=[]),
+        [{"n": 1, "label": "Wait", "action": None, "tool": "approach"}], [], "")
+    assert "Status (last seen): CHAMP HP 2/21 (step 262)" in model.prompt

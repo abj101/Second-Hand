@@ -19,6 +19,25 @@ def closed_setup():
     return [add("q"), {"op": "drop", "key": "q", "reason": "No longer needed"}]
 
 
+def test_status_is_optional_persisted_recent_first_and_inert_without_meters(tmp_path):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "notebook.json").write_text('{"text": [], "quests": []}', encoding="utf-8")
+    assert Notebook(legacy).data["status"] == {}
+    nb = notebook(tmp_path)
+    before = (nb.render(), nb.render_focus(lambda ref: str(ref)), dict(nb.data))
+    nb.status([], 1)
+    nb.status(None, 2)
+    assert (nb.render(), nb.render_focus(lambda ref: str(ref)), nb.data) == before
+    nb.status([{"name": f"M{i}", "value": i, "max": 10} for i in range(5)], 3)
+    nb.status([{"name": "M2", "value": 9, "max": 10}], 4)
+    line = "Status (last seen): M2 9/10 (step 4); M4 4/10 (step 3); M3 3/10 (step 3); M1 1/10 (step 3)"
+    assert line in nb.render() and line in nb.render_focus(lambda ref: str(ref))
+    loaded = notebook(tmp_path)
+    assert loaded.data["status"] == {name: {"value": value, "max": 10, "step": step}
+                                     for name, value, step in (("M0", 0, 3), ("M1", 1, 3), ("M3", 3, 3), ("M4", 4, 3), ("M2", 9, 4))}
+
+
 CASES = [
     ("non-object", [], None, "op must be an object"),
     ("unknown-op", [], {"op": "other", "key": "q"}, "unknown op"),
@@ -28,8 +47,8 @@ CASES = [
     ("add-ok", [], add("q"), None),
     ("add-key-used", closed_setup(), add("q"), "key is already used"),
     ("add-empty-text", [], {**add("q"), "text": "  "}, "text is empty"),
-    ("add-empty-why", [], {**add("q"), "why": []}, "why must cite game-text keys, newest: t1"),
-    ("add-unknown-why", [], {**add("q"), "why": ["missing"]}, "why must cite game-text keys, newest: t1"),
+    ("add-empty-why", [], {**add("q"), "why": []}, None),
+    ("add-unknown-why", [], {**add("q"), "why": ["missing"]}, None),
     ("add-open-cap", [add(f"q{i}") for i in range(MAX_OPEN)], add("extra"), "maximum open quests reached"),
     ("add-unresolved-target", [], {**add("q"), "target": "unknown"}, None),
     ("reopen-not-closed", [add("q")], {"op": "reopen", "key": "q", "reason": "Needed again"}, "key is not closed"),
@@ -213,18 +232,6 @@ def test_observe_ignores_thing_quest_until_heard_from_target(tmp_path):
     assert nb.observe(5, "place:hall") == []
 
 
-def test_place_quest_targeted_while_in_place_closes_only_on_arrival(tmp_path):
-    nb = notebook(tmp_path, ref=lambda value: value if str(value).startswith(("place:", "thing:")) else None)
-    nb.heard(1, None, "Hall", "Go on.")
-    nb.observe(1, "place:hall")
-    assert nb.apply_ops([add("q", target="place:hall")], 2)[0]["result"] == "ok"
-
-    assert nb.observe(2, "place:hall") == []
-    assert nb.observe(3, "place:kitchen") == []
-    assert nb.observe(4, "place:hall") == ["q"]
-    assert nb.data["quests"][0]["reason"] == "reached"
-
-
 @pytest.mark.parametrize(("target", "name", "done_when"), [
     ("thing:person", "Mira", "target: Mira; close this quest with done when it is achieved"),
     ("thing:exit", "doorway", "you go through doorway"),
@@ -349,20 +356,49 @@ def test_v2_file_loads_as_empty(tmp_path):
 
     nb = notebook(tmp_path)
 
-    assert nb.data == {"text": [], "quests": [], "last": {}, "here": None, "moves": []}
+    assert nb.data == {"text": [], "quests": [], "last": {}, "here": None, "moves": [], "status": {}}
     assert nb.log == []
 
 
-def test_why_error_names_newest_text_keys_and_closest_target_candidates(tmp_path):
+def test_unknown_why_becomes_own_idea_and_closest_target_candidates(tmp_path):
     labels = {"place:hall": "Hall", "thing:mom": "MOM", "thing:guide": "Guide"}
     refs_by_label = {label: ref for ref, label in labels.items()}
     nb = notebook(tmp_path, ref=refs_by_label.get, label=lambda ref: labels.get(ref, ref), refs=lambda: list(labels))
-    assert nb.apply_ops([add("q")], 1)[0]["result"] == "error: why must cite game-text keys, none heard yet"
+    assert nb.apply_ops([add("q")], 1)[0]["result"] == "ok"
     for i in range(4): nb.heard(i, None, "Hall", f"Line {i}.")
 
-    assert nb.apply_ops([{**add("q"), "why": ["missing"]}], 5)[0]["result"] == \
-        "error: why must cite game-text keys, newest: t4, t3, t2"
-    assert nb.apply_ops([add("q", target="Hal")], 6)[0]["result"] == "ok"
+    assert nb.apply_ops([{**add("q2"), "why": ["missing"]}], 5)[0]["result"] == "ok"
+    assert nb.apply_ops([add("q3", target="Hal")], 6)[0]["result"] == "ok"
+
+def test_uncited_add_is_own_idea_but_names_still_need_citations(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None)
+    nb.heard(3, None, "here", "A sign.")
+    op = {**add("own"), "why": "Find somewhere new", "target": "unexplored"}
+    assert nb.apply_ops([op], 4)[0]["result"] == "ok"
+    quest = nb.data["quests"][0]
+    assert quest["why"] == [] and quest["basis"] == "Find somewhere new" and quest["source"] == "own"
+    assert quest["target"] == "unexplored"
+    assert nb.apply_ops([{**add("cited"), "why": ["t1"]}], 5)[0]["result"] == "ok"
+    assert nb.data["quests"][1]["why"] == ["t1"] and "source" not in nb.data["quests"][1]
+    assert "(your own idea: Find somewhere new)" in nb.render()
+    focus = nb.render_focus(lambda ref: ref)
+    assert "done when: you reach a place you have not been before" in focus and "(your own idea: Find somewhere new)" in focus
+    nb.heard(6, None, "here", "A sign.")
+    assert nb.apply_ops([{"op": "name", "key": "thing:sign", "text": "Sign", "why": "A prose guess"}], 7)[0]["result"] == "error: why must cite game-text keys"
+
+def test_unexplored_closes_only_on_place_first_seen_after_open(tmp_path):
+    first = {"place:known": 3, "place:fresh": 12}
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None, place_first=first.get)
+    assert nb.apply_ops([{**add("new"), "why": "Explore", "target": "unexplored"}], 10)[0]["result"] == "ok"
+    assert nb.observe(11, "place:known") == []
+    assert nb.observe(12, "place:fresh") == ["new"]
+    assert nb._evidence(nb.data["quests"][0]) == "reached a place you have not been before"
+
+def test_unexplored_uses_retargeted_step(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None, place_first=lambda place: 8)
+    assert nb.apply_ops([{**add("new"), "why": "Explore"}], 2)[0]["result"] == "ok"
+    assert nb.apply_ops([{"op": "target", "key": "new", "target": "unexplored"}], 7)[0]["result"] == "ok"
+    assert nb.observe(8, "place:just_seen") == ["new"]
 
 
 def test_add_with_unknown_target_keeps_the_quest_without_a_target(tmp_path):
@@ -487,8 +523,8 @@ def test_name_op_names_a_place_and_resolves_its_guess(tmp_path):
 
     assert result[0]["result"] == "ok"
     assert loop.world.ref("LAB") == "place:hall"
-    assert loop.world.label("place:hall") == "Hall, maybe LAB"
-    assert loop.notebook.apply_ops([{"op": "name", "key": "unknown", "text": "X", "why": [key]}], 3)[0]["result"] == 'error: "unknown" names no known thing or place; closest: Hall, maybe LAB'
+    assert loop.world.label("place:hall") == "LAB"
+    assert loop.notebook.apply_ops([{"op": "name", "key": "unknown", "text": "X", "why": [key]}], 3)[0]["result"] == 'error: "unknown" names no known thing or place; closest: LAB'
 
 
 def test_name_error_lists_closest_label(tmp_path):
@@ -514,4 +550,18 @@ def test_name_of_another_place_reports_its_label(tmp_path):
 
     result = loop.notebook.apply_ops([{"op": "name", "key": "place:lab", "text": "LAB", "why": [key]}], 2)
 
-    assert result[0]["result"] == "ok (named Laboratory, maybe LAB, not where you are)"
+    assert result[0]["result"] == "ok (named LAB, not where you are)"
+
+
+def test_place_target_refused_where_you_are(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value if str(value).startswith("place:") else None)
+    nb.heard(1, None, "here", "A map.")
+    nb.observe(1, "place:here")
+    here = 'you are already in here; a place target closes when you arrive there, so give a target only if going there is the outcome'
+
+    assert nb.apply_ops([add("q", target="place:here")], 2)[0]["result"] == f"error: {here}"
+    assert nb.data["quests"] == []
+    assert nb.apply_ops([add("q", target="place:there")], 3)[0]["result"] == "ok"
+    assert nb.apply_ops([{"op": "target", "key": "q", "target": "place:here"}], 4)[0]["result"] == f"error: {here}"
+    assert nb.data["quests"][0]["target"] == "place:there"
+    assert nb.apply_ops([{"op": "target", "key": "q", "target": "place:elsewhere"}], 5)[0]["result"] == "ok"

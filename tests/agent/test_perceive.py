@@ -55,6 +55,18 @@ def test_selectable_is_kept_only_when_a_real_true():
     assert normalize({"entities": [base]})["entities"] == [{"kind": "menu_item", "name": "YES", "at": [.5, .5]}]
     assert SCHEMA["properties"]["entities"]["items"]["properties"]["selectable"] == {"type": "boolean"}
     assert "selectable" not in SCHEMA["properties"]["entities"]["items"]["required"]
+    assert SCHEMA["properties"]["entities"]["items"]["properties"]["highlighted"] == {"type": "boolean"}
+    assert "highlighted" not in SCHEMA["properties"]["entities"]["items"]["required"]
+
+def test_normalize_preserves_highlight_only_on_valid_selectable_entities():
+    from agent.perceive import normalize
+    rows = normalize({"entities": [
+        {"kind": "menu_item", "name": "YES", "at": [500, 500], "selectable": True, "highlighted": True},
+        {"kind": "menu_item", "name": "NO", "at": [250, 500], "highlighted": True},
+        {"kind": "menu_item", "name": "bad", "at": None, "selectable": True, "highlighted": True},
+    ]})["entities"]
+    assert rows == [{"kind": "menu_item", "name": "YES", "at": [.5, .5], "selectable": True, "highlighted": True},
+                    {"kind": "menu_item", "name": "NO", "at": [.25, .5]}]
 
 
 def test_dialogue_over_furniture_has_no_selectable_flags():
@@ -66,3 +78,18 @@ def test_dialogue_over_furniture_has_no_selectable_flags():
     out = normalize(perception)
     assert out["screen"] == "dialogue" and len(out["entities"]) == 3
     assert all("selectable" not in e for e in out["entities"])
+
+
+def test_meters_are_optional_and_normalized():
+    from agent.perceive import normalize, SCHEMA
+    assert "meters" not in normalize({"text": ["plain screen"]})
+    assert SCHEMA["properties"]["meters"]["items"]["required"] == ["name", "value", "max"]
+    assert normalize({"text": ["HP: 2/ 21"], "meters": [{"name": " HP ", "value": 2, "max": 21}, {"name": "bad", "value": True, "max": 4}, {"name": "bad"}]})["meters"] == [{"name": "HP", "value": 2, "max": 21}]
+
+
+def test_meters_need_their_digits_on_screen():
+    from agent.perceive import normalize
+    text = ["RATTATA :L3", "HP:", "CHARMANDER", "TYPE/ NORMAL 32/35", "16/ 19", "LEVEL 5"]
+    meters = [{"name": "Charmander HP", "value": 16, "max": 19}, {"name": "Rattata HP", "value": 1, "max": 7},
+              {"name": "Rattata HP", "value": 3, "max": 5}, {"name": "Level", "value": 5, "max": None}, {"name": "Gold", "value": 9, "max": None}]
+    assert normalize({"text": text, "meters": meters})["meters"] == [meters[0], meters[3]]  # a guessed bar value (1/7), 3/5 from "32/35", and an unprinted 9 are dropped

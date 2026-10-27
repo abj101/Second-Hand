@@ -342,7 +342,7 @@ def test_inferred_arrival_uses_matching_view_and_corrects_its_exit(tmp_path):
 
     world.before({"screen": "world", "entities": []}, "b", "a", (160, 144), 2, frame=frame)
 
-    assert world.pos == (7, 8) and mem.get("tiles", row["id"])["exit"] == {"dir": "RIGHT", "to": "b", "arrive": [7, 8], "src": "observed"}
+    assert world.pos == (7, 8) and mem.get("tiles", row["id"])["exit"] == {"dir": "RIGHT", "to": "b", "arrive": [7, 8], "src": "observed", "settled": True}
 
 
 def test_observed_arrival_keeps_its_tile_when_a_view_matches_elsewhere(tmp_path):
@@ -397,7 +397,7 @@ def test_inferred_arrival_correction_updates_only_the_matched_exit(tmp_path):
 
     world.before({"screen": "world", "entities": []}, "b", "a", (160, 144), 3, frame=frame)
 
-    assert mem.get("tiles", "a@0,0")["exit"]["arrive"] == [4, 5] and mem.get("tiles", "a@1,0")["exit"] == {"dir": "LEFT", "to": "b", "arrive": [8, 9], "src": "observed"}
+    assert mem.get("tiles", "a@0,0")["exit"]["arrive"] == [4, 5] and mem.get("tiles", "a@1,0")["exit"] == {"dir": "LEFT", "to": "b", "arrive": [8, 9], "src": "observed", "settled": True}
 
 
 def test_place_refs_round_trip_printed_labels(tmp_path):
@@ -910,6 +910,75 @@ def test_text_tier_name_is_shown_as_a_guess_in_options_and_view(tmp_path):
     assert "NPC, maybe PROF" in world.view("", "room")
 
 
+def test_called_place_name_precedes_picture_name_without_changing_matching(tmp_path):
+    mem = Memory(tmp_path); place(mem, "lab", "shop"); mem.call("lab", "Lab X", 2, tier="text", store="places")
+    world = World(mem, 16)
+    assert world.place_label("lab") == "Lab X" and world.resolve("shop", {"entities": []}, "lab")["id"] == "lab"
+    assert world.here("lab") == "Lab X"
+    place(mem, "unnamed", "kitchen")
+    assert world.place_label("unnamed") == "kitchen"
+
+
+def test_joined_odometer_fates_update_source_logs_and_absent_odometer_is_inert(tmp_path):
+    _, world = _odo_world(tmp_path)
+    source = [{"start": 1, "end": 1, "cut": "blank", "gap": False, "moves": [], "frames": 1, "uncertain": 0},
+              {"start": 2, "end": 2, "cut": None, "gap": False, "moves": [], "frames": 1, "uncertain": 0},
+              {"start": 3, "end": 3, "cut": None, "gap": False, "moves": [], "frames": 1, "uncertain": 0},
+              {"start": 4, "end": 4, "cut": "blank", "gap": False, "moves": [], "frames": 1, "uncertain": 0},
+              {"start": 5, "end": 5, "cut": None, "gap": False, "moves": [], "frames": 1, "uncertain": 0}]
+    for segment in source: segment["_log"] = {"start": segment["start"]}
+    skill = SimpleNamespace(moves=[])
+    world._odo_stats = {"drained": True, "dropped": 0, "segments": [s["_log"] for s in source]}
+    world._prepared = (skill, "room", 1, None, world.pos); world._prepared_segments = source
+    world._odometer_drain = lambda *args: []; world._odometer_fold = lambda *args, **kwargs: None
+    world._locate = lambda *args: (0, 0); world._seen_at = lambda *args: None
+    world.after(skill, "room", "dest", True, 1)
+    assert sum(s["_log"].get("fate") == "dropped" for s in source) == 3 == world.odometer_trace()["dropped"]
+    no_odo = World(world.mem, None); no_odo.odometer = None; no_odo.pos = (3, 4)
+    assert no_odo.odometer_trace() is None and no_odo.odometer_segments() is None and no_odo.pos == (3, 4)
+
+
+def test_held_odometer_drop_is_logged_on_resolution_step(tmp_path):
+    mem, world = _odo_world(tmp_path); place(mem, "dest", "dest")
+    source = [{"start": i, "end": i, "moves": [], "_log": {"start": i, "screen": "world"}} for i in range(3)]
+    world._held = {"src": "other", "tile": (0, 0), "dir": None, "segments": source}
+    world._odo_stats = {"drained": True, "dropped": 0, "segments": [segment["_log"] for segment in source]}
+    earlier = json.dumps({"odometer": world.odometer_trace(), "segments": world.odometer_segments()})
+    world._odo_stats = {"drained": True, "dropped": 0, "segments": []}
+    world.before({"screen": "world", "entities": []}, "dest", "src", (160, 144), 2)
+    row = {"odometer": world.odometer_trace(), "segments": world.odometer_segments()}
+    assert all("fate" not in segment for segment in json.loads(earlier)["segments"])
+    assert row["odometer"]["dropped"] == sum(segment.get("fate") == "dropped" for segment in row["segments"]) == 3
+
+
+def test_held_segments_dropped_on_same_place_return_are_logged_on_resolution_step(tmp_path):
+    mem, world = _odo_world(tmp_path)
+    source = [{"start": i, "end": i, "moves": [], "_screen": {"screen": "battle"}, "_place": "room", "_log": {"start": i, "screen": "battle"}} for i in range(3)]
+    world._held = {"src": "room", "tile": (0, 0), "dir": None, "segments": source}
+    world._odo_stats = {"drained": True, "dropped": 0, "segments": [segment["_log"] for segment in source]}
+    earlier = json.dumps({"odometer": world.odometer_trace(), "segments": world.odometer_segments()})
+    world._odo_stats = {"drained": True, "dropped": 0, "segments": []}
+    world.before({"screen": "world", "entities": []}, "room", "room", (160, 144), 2)
+    row = {"odometer": world.odometer_trace(), "segments": world.odometer_segments()}
+    assert all("fate" not in segment for segment in json.loads(earlier)["segments"])
+    assert row["odometer"]["dropped"] == sum(segment.get("fate") == "dropped" for segment in row["segments"]) == len(source)
+
+
+def test_dropped_counter_counts_past_the_log_cap(tmp_path):
+    mem, world = _odo_world(tmp_path); place(mem, "dest", "dest")
+    source = [{"start": i, "end": i, "moves": [], "_log": {"start": i, "screen": "world"}} for i in range(45)]
+    world._held = {"src": "other", "tile": (0, 0), "dir": None, "segments": source}
+    world._odo_stats = {"drained": True, "dropped": 0, "segments": []}
+    world.before({"screen": "world", "entities": []}, "dest", "src", (160, 144), 2)
+    assert world.odometer_trace()["dropped"] == 45 and len(world.odometer_segments()) <= 40
+
+
+def test_held_odometer_repair_is_inert_without_odometer_or_held_segments(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    world = World(mem, None); world.odometer = None; world.pos = (3, 4)
+    assert world.odometer_trace() is None and world.odometer_segments() is None and world._held is None and world.pos == (3, 4)
+
+
 def test_said_and_legacy_called_names_are_shown_without_maybe(tmp_path):
     mem = Memory(tmp_path); place(mem, "room", "Room")
     entity(mem, "npc", "NPC", "room", [1, 0])
@@ -1018,7 +1087,7 @@ def test_loop_act_uses_world_facts_active_quests_and_labels(tmp_path, monkeypatc
     from agent import loop as loop_module
     from tests.agent.fakes import GridEnv, StubModel
 
-    mem = Memory(tmp_path / "act"); place(mem, "home", "Home"); place(mem, "p_world", "Town"); place(mem, "p_world2", "Town")
+    mem = Memory(tmp_path / "act"); place(mem, "home", "Home"); mem.call("home", "Entry Hall", 1, tier="text", store="places"); place(mem, "p_world", "Town"); place(mem, "p_world2", "Town")
     mem.upsert("tiles", {"id": "home@0,0", "place": "home", "x": 0, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": {"dir": "RIGHT", "to": "p_world", "arrive": [1, 0]}, "step": 1})
     entity(mem, "chest", "Chest", "home", [1, 0]); mem.upsert("entities", {**mem.get("entities", "chest"), "tier": "landmark"})
     entity(mem, "oak", "Oak", "home", [2, 0]); mem.upsert("entities", {**mem.get("entities", "oak"), "tier": "landmark"})
@@ -1036,7 +1105,7 @@ def test_loop_act_uses_world_facts_active_quests_and_labels(tmp_path, monkeypatc
     loop.step()
 
     assert "Goal: Find Chest" in seen["focus"] and "Chest is in Home" in seen["focus"]
-    assert "Here: Home" in seen["focus"]
+    assert "Here: Entry Hall" in seen["focus"] and "a name read from the picture" not in seen["focus"]
     assert any(row["label"].startswith("check Chest,") and row["action"] == {"thing": 1, "verb": "interact"} for row in seen["options"])
     assert mem.get("entities", "chest")["tier"] == "interest" and mem.get("entities", "oak")["tier"] == "landmark"
 
@@ -1377,7 +1446,7 @@ def test_travel_inferred_arrival_uses_view_but_observed_arrival_keeps_precedence
     world = World(mem, 16); world.current_place = "source"
     result = world.travel(Ctx(GridEnv(), StubModel([]), 16), [{"place": "source", "dirs": ["RIGHT"], "push": "RIGHT", "expect": "expected", "exit_tile": (1, 0)}], 5)
     assert result.status == "done" and world.current_place == "expected" and world.pos == ((2, 1) if src == "inferred" else (0, 0))
-    assert mem.get("tiles", "source@1,0")["exit"] == ({**edge, "arrive": [2, 1], "src": "observed"} if src == "inferred" else edge)
+    assert mem.get("tiles", "source@1,0")["exit"] == ({**edge, "arrive": [2, 1], "src": "observed", "settled": True} if src == "inferred" else edge)
 
 
 def test_travel_leg_through_a_matching_exit_counts_the_departure(tmp_path, monkeypatch):
@@ -1811,6 +1880,19 @@ def test_travel_leg_that_cuts_into_another_place_is_done_and_left_open_for_reide
     assert result.status == "done" and result.failure is None and world._travel_open and world._travel_cut
 
 
+def test_early_cut_on_a_door_leg_is_not_a_crossing(tmp_path, monkeypatch):
+    from PIL import Image; from agent.skills import Ctx, SkillResult; from agent import world as world_module; from tests.agent.fakes import GridEnv, StubModel
+
+    mem = Memory(tmp_path); place(mem, "source", "Source"); place(mem, "expected", "Expected")
+    frame = Image.new("RGB", (8, 8), "red")  # a battle flash after 1 of 3 route presses
+    monkeypatch.setattr(world_module, "approach", lambda ctx, *_a, **_k: SkillResult("done", "scene cut", 1, 0, frame, frame, (0, 0), False, [("RIGHT", (0, 0))]))
+    world = World(mem, 16); world.current_place = "source"
+    result = world.travel(Ctx(GridEnv(), StubModel([]), 16), [{"place": "source", "dirs": ["RIGHT", "RIGHT", "RIGHT"], "push": "RIGHT", "expect": "expected", "exit_tile": (3, 0)}, {"place": "expected", "dirs": ["RIGHT"], "push": None}], 5)
+
+    assert result.status == "done" and "leg 1 scene cut" in result.reason and world._travel_open
+    assert world.current_place == "source" and mem.rows("crossings") == []
+
+
 def _remembered_scene(tmp_path, cells):
     mem = Memory(tmp_path); place(mem, "room", "room")
     _rooms(mem, "room", cells)
@@ -1858,12 +1940,58 @@ def test_actor_absent_from_current_view_is_gone_but_static_thing_is_remembered(t
         mem.upsert("entities", {"id": ident, "name": name, "kind": kind, "place": "room", "tile": [0, 0], "status": "remembered", "tier": "interest", "last": 1})
     world = World(mem, 16)
     per = {"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [.5, .5]}]}
-    world.before(per, "room", None, (160, 144), 5)
+    from PIL import Image
+    world.before(per, "room", None, (160, 144), 5, frame=Image.new("RGB", (160, 144), "red"))
+    assert mem.get("entities", "guide")["status"] == "remembered" and mem.get("entities", "guide")["misses"] == 1
+    world.before({**per, "entities": list(per["entities"])}, "room", "room", (160, 144), 6, frame=Image.new("RGB", (160, 144), "blue"))
     rows = world.options(per, "room", {}, 5)
 
     assert mem.get("entities", "guide")["status"] == "gone"
     assert mem.get("entities", "sign")["status"] == "remembered"
     assert not any(o.get("ref") == "thing:guide" and o["tool"] == "go_to" for o in rows)
+
+
+def test_actor_track_loss_is_immediate(tmp_path, monkeypatch):
+    from PIL import Image
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    mem.upsert("entities", {"id": "guide", "name": "Guide", "kind": "npc", "place": "room", "tile": [0, 0], "status": "seen", "last": 1})
+    world = World(mem, 16); world.tracker.tracks["guide"] = {"status": "lost"}; monkeypatch.setattr(world.tracker, "gone", lambda: {"guide"})
+    world.before({"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [.5, .5]}]}, "room", None, (160, 144), 2, frame=Image.new("RGB", (160, 144), "red"))
+    assert mem.get("entities", "guide")["status"] == "gone"
+
+
+def test_remembered_actor_tile_holds_a_bump_without_a_wall(tmp_path):
+    from PIL import Image
+    mem = Memory(tmp_path); place(mem, "room", "room")
+    mem.upsert("entities", {"id": "guide", "name": "Guide", "kind": "npc", "place": "room", "tile": [0, -1], "status": "remembered", "last": 1})
+    world = World(mem, 16); per = {"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [.5, .5]}]}
+    world.before(per, "room", None, (160, 144), 2, frame=Image.new("RGB", (160, 144), "red"))
+    assert (0, -1) in world.actor_tiles
+    world._odometer_fold({"moves": [], "cut": None, "gap": False, "_screen": {"screen": "world"}, "_place": "room", "_bumps": [{"dir": "UP", "shift": (0, 0), "at": 1}]}, "room", 2)
+    assert "UP" not in mem.get("tiles", "room@0,0").get("blocked", [])
+
+
+def test_unsettled_after_observation_and_view_write_nothing(tmp_path):
+    from PIL import Image
+    mem = Memory(tmp_path); place(mem, "old", "Old"); place(mem, "new", "New")
+    world = World(mem, 16); frame = Image.new("RGB", (160, 144), "red")
+    per = {"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [.5, .5]}, {"name": "Sign", "kind": "object", "at": [.6, .5]}]}
+    world.unsettled = True
+    world._record_view(per, frame, False, "old", (160, 144), 2, [.5, .5], {})
+    world.observe_after(per, frame, False, "old", (160, 144), 2)
+    assert not any(mem.rows(store) for store in ("entities", "views", "looks", "tiles", "seen")) and world._observed_per is None
+    world.unsettled = False
+    world.before(per, "new", "old", (160, 144), 3, frame=frame)
+    assert any(row.get("place") == "new" for row in mem.rows("entities"))
+
+
+def test_fresh_cut_with_unresolved_after_frame_skips_observation(tmp_path):
+    from PIL import Image
+    mem = Memory(tmp_path); place(mem, "room", "room"); world = World(mem, 16)
+    world._prepared_scene_cut = True
+    frame = Image.new("RGB", (160, 144), "red")
+    world.observe_after({"screen": "dialogue", "text": ["Hello"], "entities": [{"name": "Sign", "kind": "object", "at": [.5, .5]}]}, frame, False, "room", (160, 144), 2)
+    assert not any(mem.rows(store) for store in ("entities", "views", "looks", "tiles")) and world._observed_per is None
 
 
 def test_dialogue_overlay_does_not_mark_in_view_actor_gone(tmp_path):
@@ -1930,6 +2058,23 @@ def test_forced_cut_folds_destination_once(tmp_path, monkeypatch, final_view):
 def _odo_world(tmp_path, pid="room"):
     mem = Memory(tmp_path); place(mem, pid, pid); world = World(mem, 16); world.current_place = pid; world._odo_screen = {"screen": "world"}
     return mem, world
+
+
+def test_last_bump_in_cut_segment_is_logged_as_crossing_and_not_folded(tmp_path):
+    mem, world = _odo_world(tmp_path)
+    segment = {"start": 1, "end": 10, "moves": [], "cut": "blank", "gap": False, "arrival": None, "frames": 1, "uncertain": 0}
+    world.odometer.take = lambda **_kwargs: [segment]
+    [drained] = world._odometer_drain(10, "room", 1, [{"dir": "DOWN", "shift": (0, 0), "at": 10}])
+    assert drained["_presses"][0]["crossing"] is True and drained["_log"]["presses"] == [["DOWN", 10, True]]
+    world._odometer_fold(drained, "room", 1)
+    assert not mem.rows("tiles")
+
+
+def test_bump_without_cut_still_records_a_wall(tmp_path):
+    mem, world = _odo_world(tmp_path)
+    segment = {"moves": [], "cut": None, "gap": False, "_screen": {"screen": "world"}, "_place": "room", "_bumps": [{"dir": "DOWN", "shift": (0, 0), "at": 1}]}
+    world._odometer_fold(segment, "room", 1)
+    assert "DOWN" in mem.get("tiles", "room@0,0")["blocked"]
 
 
 def test_pixels_since_is_bounded_non_consuming_and_take_exposes_bounds(tmp_path):
@@ -2029,6 +2174,19 @@ def test_battle_style_full_band_motion_is_dropped_but_world_dialogue_folds(tmp_p
     assert world.pos == (1, 0)
 
 
+def test_odometer_trace_logs_each_segment_fate(tmp_path):
+    _, world = _odo_world(tmp_path); world.odometer_begin(); frame = camera(); world.odometer(frame(100, 100), 0)
+    seq, x, y = feed(world.odometer, frame, 0, 100, 100, 16, 0)
+    for segment in world._odometer_drain(seq, "room", 1): world._odometer_fold(segment, "room", 1)
+    [seg] = world.odometer_segments()
+    assert seg["fate"] == "folded" and seg["frames"] > 0 and seg["cut"] is None and seg["px"] == [-16, 0]
+    world.odometer_begin(); world._odo_screen = {"screen": "battle"}
+    seq, x, y = feed(world.odometer, frame, seq, x, y, 32, 0)
+    for segment in world._odometer_drain(seq, "room", 2): world._odometer_fold(segment, "room", 2)
+    [seg] = world.odometer_segments()
+    assert seg["fate"] == "dropped" and seg["px"] == [-32, 0]
+
+
 def test_gap_after_restore_does_not_move_position(tmp_path):
     _, world = _odo_world(tmp_path); world.pos = (3, 4); world.restore({"pos": [3, 4]})
     world.odometer(None, 1)
@@ -2064,25 +2222,51 @@ def test_three_tile_agent_route_uses_odometer_once(tmp_path, monkeypatch):
     assert [move["dir"] for move in units] == ["RIGHT"] * 3
 
 
-def test_route_cut_on_exit_tile_counts_crossing_and_lands_at_arrival(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit, expected, fate, absorbed", [
+    ({"src": "observed", "settled": True}, (4, 7), "absorbed", 1),
+    ({"src": "inferred", "settled": False}, (4, 8), "folded", 0),
+    ({"src": "inferred"}, (4, 8), "folded", 0),
+    ({}, (4, 7), "absorbed", 1),
+    ({"src": "inferred", "settled": False, "trace": True}, (4, 7), "absorbed", 1),
+    ({"src": "inferred", "settled": False, "view": True}, (4, 7), "absorbed", 1),
+    ({"src": "observed", "settled": True, "multi": True}, (4, 7), "absorbed", 2),
+    (None, (4, 7), "absorbed", 1),
+])
+def test_route_cut_on_exit_tile_counts_crossing_and_arrival_fate(tmp_path, monkeypatch, exit, expected, fate, absorbed):
     from agent import world as world_module
     from agent.skills import Ctx, SkillResult
     from tests.agent.fakes import GridEnv
     mem, world = _odo_world(tmp_path, "source"); place(mem, "dest", "Dest")
-    mem.upsert("tiles", {"id": "source@1,0", "place": "source", "x": 1, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": {"dir": "RIGHT", "to": "dest", "arrive": [4, 7], "src": "observed"}, "step": 1})
+    is_trace = exit is None or bool(exit and exit.pop("trace", False))
+    is_view = bool(exit and exit.pop("view", False))
+    multi = bool(exit and exit.pop("multi", False))
+    edge = {"dir": "RIGHT", "to": "dest", "arrive": [4, 7], **exit} if exit is not None else None
+    mem.upsert("tiles", {"id": "source@1,0", "place": "source", "x": 1, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": edge, "step": 1})
     env = GridEnv(); world.tracker.wrap(env); world.pa = [.5, .5]; ctx = Ctx(env, SimpleNamespace(calls=0), 16, odometer=world.odometer)
+    if is_trace: monkeypatch.setattr(world, "_arrival", lambda *_: ("dest", (4, 7), "world"))
     source, dest = camera(), camera(4); seq = 0; x = y = 100; world.odometer(source(x, y), seq)
+    if is_view: mem.remember_view("dest", (4, 7), dest(200, 216))
     def cut_step(ctx, target, player, *, exit_target=None, route=None):
         nonlocal seq, x, y
         seq, x, y = feed(world.odometer, source, seq, x, y, 16, 0)
         from PIL import Image
         seq += 1; world.odometer(Image.new("RGB", (160, 144), "white"), seq); seq += 1; world.odometer(dest(200, 200), seq)
-        image = dest(200, 200); image.info["frame_seq"] = seq
+        seq, x, y = feed(world.odometer, dest, seq, 200, 200, 0, 16)
+        if multi:
+            seq += 1; world.odometer(Image.new("RGB", (160, 144), "white"), seq); seq += 1; world.odometer(dest(x, y), seq)
+            seq, x, y = feed(world.odometer, dest, seq, x, y, 0, 16)
+        image = dest(x, y); image.info["frame_seq"] = seq
         return SkillResult("done", "scene cut", 1, 0, image, image, (-16, 0), True, [{"dir": "RIGHT", "shift": (-16, 0), "at": 0}], arrival_frame=image)
     monkeypatch.setattr(world_module, "approach", cut_step)
-    result = world.travel(ctx, [{"place": "source", "dirs": ["RIGHT"], "push": None, "expect": "dest", "exit_tile": (1, 0)}], 2)
-    assert result.status == "done" and world.pos == (4, 7), (result.status, result.reason, world.pos, world._travel_push, world._travel_segments)
+    result = world.travel(ctx, [{"place": "source", "dirs": ["RIGHT"], "push": None, "expect": "dest", "exit_tile": (1, 0)}], 2, trace=object() if is_trace else None)
+    assert result.status == ("blocked" if exit is None else "done") and world.pos == expected, (result.status, result.reason, world.pos, world._travel_push, world._travel_segments)
     assert mem.get("crossings", "source@1,0>dest")["n"] == 1
+    assert world.odometer_trace()["absorbed"] == absorbed
+    assert world.odometer_segments()[-1]["fate"] == fate
+    if is_view: assert mem.get("tiles", "source@1,0")["exit"]["settled"] is True
+    if multi:
+        fates = [segment["fate"] for segment in world.odometer_segments()]
+        assert fates[-2:] == ["absorbed", "absorbed"]
 
 
 def test_r17_walk_keeps_motion_after_600_frame_settle_cap(tmp_path):
@@ -2162,8 +2346,8 @@ def test_new_place_resolves_held_motion_and_marks_both_exit_sides(tmp_path):
     world.before({"screen": "world", "entities": []}, "dest", "room", (160, 144), 3)
 
     assert world.pos == (0, 0) and world._held is None
-    assert mem.get("tiles", "room@1,10")["exit"] == {"dir": "UP", "to": "dest", "arrive": [0, 8], "src": "observed"}
-    assert mem.get("tiles", "dest@0,8")["exit"] == {"dir": "DOWN", "to": "room", "arrive": [1, 10], "src": "inferred"}
+    assert mem.get("tiles", "room@1,10")["exit"] == {"dir": "UP", "to": "dest", "arrive": [0, 8], "src": "observed", "settled": True}
+    assert mem.get("tiles", "dest@0,8")["exit"] == {"dir": "DOWN", "to": "room", "arrive": [1, 10], "src": "inferred", "settled": False}
     assert mem.get("crossings", "room@1,10>dest")["n"] == 1
 
 
