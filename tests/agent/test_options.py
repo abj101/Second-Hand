@@ -5,9 +5,8 @@ from agent.loop import Loop
 from agent.memory import Memory
 from agent.space import mark_exit
 from agent.world import World, fail_key
-from tests.agent.fakes import GridEnv, StubModel
+from tests.agent.fakes import INPUTS, GridEnv, StubModel, at, chain, player, room, setup, tile
 
-INPUTS = GridEnv().inputs()
 BUTTONS = f"free buttons: {', '.join(INPUTS)}"
 
 
@@ -86,31 +85,6 @@ def test_unreached_note_is_shared_by_rows_to_a_tile_and_clears_on_arrival(tmp_pa
     assert len(rows) == 2 and all("not reached: stopped at (1,0) 1× (last step 3)" in o["notes"] for o in rows)
     mem.mark_reached("room", (2, 0), 4)
     assert mem.get("reach", "room@2,0")["n"] == 0 and mem.get("reach", "room@2,0")["reached"] == 4
-
-
-def at(dx, dy):  # GridEnv(wander=True) geometry: the player's centre is (88, 72), tiles are 16 px
-    return [(88 + 16 * dx) / 160, (72 + 16 * dy) / 144]
-
-
-def player(): return {"name": "player", "kind": "player", "at": at(0, 0)}
-
-
-def room(mem):
-    mem.upsert("places", {"id": "room", "name": "Room", "screen": "world", "state": "place", "first": 1, "last": 1})
-    for pid, name in (("hall", "Hall"), ("cave", "Cave")): mem.upsert("places", {"id": pid, "name": name, "screen": "world", "state": "place", "first": 1, "last": 1})
-    for x in range(-2, 3):
-        for y in range(-2, 3): tile(mem, x, y)
-
-
-def tile(mem, x, y, exit=None):
-    mem.upsert("tiles", {"id": f"room@{x},{y}", "place": "room", "x": x, "y": y, "floor": True, "blocked": [], "pushed": [], "exit": exit, "step": 1})
-
-
-def setup(mem, entities, screen="world"):
-    world = World(mem, 16); world.current_place = "room"
-    per = {"screen": screen, "text": [], "entities": [player(), *entities]}
-    world.before(per, "room", None, (160, 144), 1)
-    return world, per
 
 
 def ids(world, per): return {e["name"]: world.entity_ids[i] for i, e in enumerate(per["entities"]) if i in world.entity_ids and e.get("name")}
@@ -211,14 +185,17 @@ def test_room_lists_exits_things_explore_and_free_input_in_rule_order_with_notes
     mem, world, per = scene(tmp_path)
     opts = world.options(per, "room", {}, 120, inputs=INPUTS)
     tools = [o["tool"] for o in opts]
-    assert tools == ["go_to", "explore", "explore", "explore", "explore", "go_to", "go_to", "approach", "interact", "approach", "buttons"]
-    assert [o["state"] for o in opts] == ["new"] * 7 + ["worked"] * 2 + ["failed", "new"]  # state groups: new, worked, failed; free last
-    assert opts[0]["label"].startswith("go to Cave,") and opts[7]["label"].startswith("go through door,")
-    assert opts[9]["label"].startswith("go to fake,")
-    assert opts[8]["label"].startswith("talk to npc,") and opts[8]["notes"] == ['talked step 91: "Hi"']
-    assert opts[9]["notes"][0] == "walked into 1×"
-    assert opts[0]["action"] == {"go_to": "place:cave"} and opts[7]["action"] == {"thing": 1, "verb": "approach"}
-    assert all(o["label"].startswith("explore ") and o["action"]["dir"] for o in opts[1:5])
+    explores = [o for o in opts if o["tool"] == "explore"]
+    assert tools[:1] == ["go_to"] and tools[1:1 + len(explores)] == ["explore"] * len(explores)
+    assert tools[1 + len(explores):] == ["go_to", "go_to", "approach", "interact", "approach", "buttons"]
+    assert [o["state"] for o in opts] == ["new"] * (3 + len(explores)) + ["worked"] * 2 + ["failed", "new"]
+    assert opts[0]["label"].startswith("go to Cave,")
+    assert next(o for o in opts if o["label"].startswith("go through door,"))["action"] == {"thing": 1, "verb": "approach"}
+    fake = next(o for o in opts if o["label"].startswith("go to fake,"))
+    npc = next(o for o in opts if o["label"].startswith("talk to npc,"))
+    assert fake["notes"][0] == "walked into 1×" and npc["notes"] == ['talked step 91: "Hi"']
+    assert opts[0]["action"] == {"go_to": "place:cave"}
+    assert all(o["label"].startswith("explore ") and o["action"]["dir"] and o["action"]["frontier"] for o in explores)
     assert opts[-1]["action"] is None and all(o["ref"] for o in opts[:-1])
 
 
@@ -364,18 +341,6 @@ def test_inferred_exit_next_to_a_verified_one_is_listed_once(tmp_path):
     assert sum(o["label"].startswith("go through") for o in world.options(per, "room", {}, 3, inputs=INPUTS)) == 1
 
 
-def chain(mem):
-    """Rooms A - B - C in a line. Every floor edge is blocked or an exit, so no place has untried edges of its own. C has an unused exit (north)."""
-    for pid, name in (("a", "Room A"), ("b", "Room B"), ("c", "Room C")):
-        mem.upsert("places", {"id": pid, "name": name, "screen": "world", "state": "place", "first": 1, "last": 1})
-    def cell(place, x, y, blocked, exit=None): mem.upsert("tiles", {"id": f"{place}@{x},{y}", "place": place, "x": x, "y": y, "floor": True, "blocked": blocked, "pushed": [], "exit": exit, "step": 1})
-    cell("a", 0, 0, ["UP", "DOWN", "LEFT"], {"dir": "RIGHT", "to": "b", "arrive": [0, 0], "src": "observed"})
-    cell("b", 0, 0, ["UP", "DOWN"], {"dir": "LEFT", "to": "a", "arrive": [0, 0], "src": "observed"})
-    cell("b", 1, 0, ["UP", "DOWN"], {"dir": "RIGHT", "to": "c", "arrive": [0, 0], "src": "observed"})
-    cell("c", 0, 0, ["UP", "DOWN", "RIGHT"], {"dir": "LEFT", "to": "b", "arrive": [1, 0], "src": "observed"})
-    mem.upsert("entities", {"id": "north", "name": "exit: north", "kind": "exit", "place": "c", "tile": [0, -2], "status": "remembered", "last": 1, "seen": 1})
-
-
 def test_beyond_counts_what_lies_through_each_exit_and_finds_the_dead_end(tmp_path):
     mem = Memory(tmp_path); chain(mem)
     world = World(mem, 16)
@@ -434,27 +399,42 @@ def test_untried_edge_into_a_seen_cell_is_not_unexplored_so_the_dead_end_fires(t
 
 def test_each_explore_direction_has_a_ref_and_concrete_action(tmp_path, monkeypatch):
     world = World(two_rooms(tmp_path, []), 16); world.current_place = "a"
-    world.explore_dirs = lambda place, fails=None: {"UP": {"dirs": ["UP", "UP"], "unseen": 3, "to": [0, -2]}, "RIGHT": {"dirs": ["RIGHT"], "unseen": 1, "to": [2, 0]}}
+    fronts = [{"id": "frontier-a", "kind": "frontier", "src": "map", "place": "a", "tile": [0, -2], "cells": [[0, -2]], "size": 1, "side": "north edge", "letter": "A"}, {"id": "frontier-b", "kind": "frontier", "src": "map", "place": "a", "tile": [2, 0], "cells": [[2, 0]], "size": 1, "side": "east edge", "letter": "B"}]
+    world._listed_frontiers = lambda place: fronts
+    world._routes_to = lambda place, goals: {(0, -2): ["UP", "UP"], (2, 0): ["RIGHT"]}
     per = {"screen": "world", "text": [], "entities": [player()]}
     rows = [o for o in world.options(per, "a", {}, 3, inputs=INPUTS) if o["tool"] == "explore"]
-    assert [o["label"] for o in rows] == ["explore UP, 2 steps, 3 unexplored cells that way", "explore RIGHT, 1 steps, 1 unexplored cells that way"]
-    assert [o["ref"] for o in rows] == ["explore:a:0,-2", "explore:a:2,0"]
-    assert [o["action"] for o in rows] == [{"go_to": "unexplored", "dir": "UP"}, {"go_to": "unexplored", "dir": "RIGHT"}]
-
+    assert [o["label"] for o in rows] == ["explore east edge B (1 unseen), 1 steps", "explore north edge A (1 unseen), 2 steps"]
+    assert [o["ref"] for o in rows] == ["thing:frontier-b", "thing:frontier-a"]
+    assert [o["action"] for o in rows] == [{"go_to":"unexplored","frontier":"frontier-b","dir":"RIGHT"},{"go_to":"unexplored","frontier":"frontier-a","dir":"UP"}]
 
 def test_explore_retry_moves_to_a_new_frontier_in_the_same_direction(tmp_path):
     world = World(two_rooms(tmp_path, []), 16); world.current_place = "a"
-    route = {"dirs": ["UP"], "unseen": 1, "to": [0, -2]}
-    world.explore_dirs = lambda place, fails=None: {"UP": route}
+    frontier = {"id": "frontier-a", "kind": "frontier", "src": "map", "place": "a", "tile": [0, -2], "cells": [[0, -2], [0, -3]], "size": 2, "side": "north edge", "letter": "A"}
+    world._listed_frontiers = lambda place: [frontier]
+    world._routes_to = lambda place, goals: {tuple(cell): ["UP"] * abs(cell[1]) for cell in goals}
     per = {"screen": "world", "text": [], "entities": [player()]}
-    old_ref = "explore:a:0,-2"
-    fails = {fail_key("a", "approach", "unexplored", INPUTS, old_ref): {"why": "route blocked", "n": 1, "step": 3}}
-    failed = next(o for o in world.options(per, "a", fails, 4, inputs=INPUTS) if o["tool"] == "explore")
-    route["to"] = [0, -3]
-    fresh = next(o for o in world.options(per, "a", fails, 5, inputs=INPUTS) if o["tool"] == "explore")
-    assert failed["ref"] == old_ref and failed["state"] == "failed"
-    assert fresh["ref"] == "explore:a:0,-3" and fresh["state"] == "new" and failed["action"]["dir"] == fresh["action"]["dir"] == "UP"
+    key = fail_key("a", "approach", "unexplored", INPUTS, "explore:a:frontier-a")
+    first = next(o for o in world.options(per, "a", {}, 3, inputs=INPUTS) if o["tool"] == "explore")
+    fails = {key: {"why": "route blocked", "n": 1, "step": 3, "failed_tile": [0, -2]}}
+    retry = next(o for o in world.options(per, "a", fails, 4, inputs=INPUTS) if o["tool"] == "explore")
+    assert first["ref"] == retry["ref"] == "thing:frontier-a" and first["state"] == "new" and retry["state"] == "failed"
+    assert first["action"]["dir"] == retry["action"]["dir"] == "UP" and first["action"]["frontier"] == retry["action"]["frontier"] == "frontier-a"
+    assert first["label"].endswith(", 2 steps") and retry["label"].endswith(", 3 steps")
 
+def test_explore_frontier_retry_excludes_all_previously_failed_cells(tmp_path):
+    from agent.world import fail_key
+    world = World(two_rooms(tmp_path, []), 16); world.current_place = "a"
+    frontier = {"id": "frontier-a", "kind": "frontier", "src": "map", "place": "a", "tile": [0, -2], "cells": [[0, -2], [0, -3], [0, -4]], "size": 3, "side": "north edge", "letter": "A"}
+    world._listed_frontiers = lambda place: [frontier]
+    routed = []
+    world._routes_to = lambda place, goals: (routed.extend(goals) or {tuple(cell): ["UP"] * abs(cell[1]) for cell in goals})
+    key = fail_key("a", "approach", "unexplored", INPUTS, "explore:a:frontier-a")
+    fails = {key: {"n": 2, "failed_tile": [0, -3], "failed_tiles": [[0, -2], [0, -3]]}}
+    rows = [row for row in world.options({"screen": "world", "text": [], "entities": [player()]}, "a", fails, 5, inputs=INPUTS) if row["tool"] == "explore"]
+    retry = next(row for row in rows if row["action"]["frontier"] == "frontier-a")
+    assert (0, -2) not in routed and (0, -3) not in routed and (0, -4) in routed
+    assert retry["state"] == "failed" and retry["label"].endswith(", 4 steps")
 
 def test_same_name_group_carries_member_failure_and_note(tmp_path):
     mem = Memory(tmp_path); room(mem)
@@ -757,19 +737,24 @@ def test_free_row_reports_and_clears_consecutive_no_response(tmp_path):
 def test_explore_skips_failed_targets_and_keeps_failed_direction(tmp_path, monkeypatch):
     from agent.world import fail_key
     mem = two_rooms(tmp_path, [])
-    for pos in ((0, 0), (0, -1), (0, -2), (1, -2)):
+    for pos in ((0, 0), (0, -1), (0, -2), (0, -3), (2, -2)):
         mem.upsert("tiles", {"id": f"a@{pos[0]},{pos[1]}", "place": "a", "x": pos[0], "y": pos[1], "floor": True, "blocked": [], "pushed": [], "exit": None, "step": 1})
     world = World(mem, 16); world.current_place, world.pos, world.size = "a", (0, 0), (48, 48)
-    candidates = {(0, -2), (1, -2)}
+    candidates = {(0, -2), (0, -3), (2, -2)}
     monkeypatch.setattr("agent.world.unexplored", lambda *_: candidates)
-    ref = lambda pos: f"explore:a:{pos[0]},{pos[1]}"
-    fails = {fail_key("a", "approach", "unexplored", INPUTS, ref((0, -2))): {"n": 1}}
-    assert world.explore_dirs("a", fails)["UP"]["to"] == (1, -2)
-    fails[fail_key("a", "approach", "unexplored", INPUTS, ref((1, -2)))] = {"n": 1}
+    fronts = world.frontiers("a", 1)
+    target = next(r for r in fronts if [0, -2] in r["cells"])
+    other = next(r for r in fronts if r["id"] != target["id"])
+    key = fail_key("a", "approach", "unexplored", INPUTS, f"explore:a:{target['id']}")
+    fails = {key: {"n": 1, "failed_tile": [0, -2], "why": "blocked"}}
     per = {"screen": "world", "text": [], "entities": [player()]}
-    row = next(o for o in world.options(per, "a", fails, 3, inputs=INPUTS) if o["tool"] == "explore")
-    assert row["state"] == "failed" and row["ref"] in {ref((0, -2)), ref((1, -2))}
-
+    routed = []
+    monkeypatch.setattr(world, "_routes_to", lambda place, goals: (routed.extend(goals) or {tuple(c): ["UP"] for c in goals}))
+    rows = [o for o in world.options(per, "a", fails, 2, inputs=INPUTS) if o["tool"] == "explore"]
+    retry = next(o for o in rows if o["action"]["frontier"] == target["id"])
+    assert retry["state"] == "failed" and retry["ref"] == f"thing:{target['id']}"
+    assert (0, -2) not in routed and (0, -3) in routed
+    assert any(o["action"]["frontier"] == other["id"] and o["state"] == "new" for o in rows)
 
 def test_explore_walk_stops_at_blocked_edge_and_static_entity_and_none_grid_is_inert(tmp_path, monkeypatch):
     mem = two_rooms(tmp_path, [])
@@ -785,3 +770,17 @@ def test_explore_walk_stops_at_blocked_edge_and_static_entity_and_none_grid_is_i
     assert inert.explore_dirs("a") == {}
     per = {"screen": "world", "text": [], "entities": [player()]}
     assert not [o for o in inert.options(per, "a", {}, 4, inputs=INPUTS) if o["tool"] == "explore"]
+
+
+def test_modal_screen_offers_a_remembered_two_level_path(tmp_path):
+    mem = Memory(tmp_path); room(mem)
+    menu = [{"name": "fight", "kind": "menu_item", "at": [.3, .4], "selectable": True}, {"name": "bag", "kind": "menu_item", "at": [.3, .6], "selectable": True}]
+    world, per = setup(mem, menu, screen="menu")
+    first = mem.observe_screen(per, 4)
+    next_screen = mem.observe_screen({"screen": "menu", "entities": [{"name": "attack", "selectable": True, "at": [.3, .4], "highlighted": True}]}, 5)
+    mem.upsert("screens", {**first, "next": {"fight": next_screen["id"]}, "next_step": {"fight": 5}, "next_snapshot": {"fight": "frames/000005_after.png"}})
+    mem.upsert("screens", {**next_screen, "selected": {"attack": 7}})
+    path = next(o for o in world.options(per, "room", {}, 8, inputs=INPUTS) if "›" in o["label"])
+    assert path["label"] == "select fight › attack (as at step 7)"
+    assert path["action"]["path"]["second"] == "attack"
+    assert path["action"]["path"]["snapshot"] == "frames/000005_after.png"

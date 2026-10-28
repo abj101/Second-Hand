@@ -1,5 +1,6 @@
 """Small JSONL-backed world model used by the agent."""
 import base64
+from collections import Counter
 import json
 import re
 from pathlib import Path
@@ -13,33 +14,51 @@ RECURRING = ("menu_item", "move", "item", "option")
 ACTOR_KINDS = {"person", "npc", "character", "enemy", "monster", "animal"}
 STATIC_GATE = 1
 CLAIM_TIERS = {"text": 0, "said": 1}
+OUTCOME_CAP = 20  # enough presses to settle a majority per look+direction; raise if a look needs finer rates.
 
 
 class Looks:
     def __init__(self, path: Path, run: str):
         self.path, self.run, self.rows, self.counts = Path(path), run, {}, {}
+        self.outcome_counts, self.carry_looks = {}, set()
         if self.path.exists():
             with self.path.open(encoding="utf-8") as stream:
                 for line in stream:
                     try:
                         row = json.loads(line)
-                        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] not in self.rows:
-                            self.rows[row["id"]] = row; self._count(row)
+                        if isinstance(row, dict) and isinstance(row.get("id"), str): self._take(row)
                     except (json.JSONDecodeError, UnicodeError): continue
+    def _take(self, row):
+        ident, (head, sep, outcome) = row["id"], row.get("label", "").partition(":")
+        direction = head in ("UP", "DOWN", "LEFT", "RIGHT")
+        if ident in self.rows and not direction: return  # floor/wall rows: first wins
+        old = self.rows.get(ident); self.rows[ident] = row  # direction rows: last wins, so the index moves by the n difference
+        if direction and sep: self.outcome_counts.setdefault((row["look"], head), Counter())[outcome] += row.get("n", 1) - (old.get("n", 1) if old else 0)
+        if outcome.startswith("carried:"): self.carry_looks.add(row["look"])
+        self._count(row)
     def add(self, look, label, place, cell, step):
-        ident = f"{look}|{self.run}|{place}@{cell[0]},{cell[1]}|{label}"
-        if ident in self.rows: return self.rows[ident]
-        row = {"id": ident, "look": look, "label": label, "run": self.run, "place": place, "cell": list(cell), "step": step}
+        if label.partition(":")[0] in ("UP", "DOWN", "LEFT", "RIGHT"):
+            ident = f"{look}|{self.run}|{label}"; prev = self.rows.get(ident)
+            n = prev.get("n", 1) if prev else 0
+            if n >= OUTCOME_CAP: return prev
+            row = {"id": ident, "look": look, "label": label, "run": self.run, "place": place, "cell": list(cell), "step": step, "n": n + 1}
+        else:
+            ident = f"{look}|{self.run}|{place}@{cell[0]},{cell[1]}|{label}"
+            if ident in self.rows: return self.rows[ident]
+            row = {"id": ident, "look": look, "label": label, "run": self.run, "place": place, "cell": list(cell), "step": step}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as stream: stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-        self.rows[ident] = row
-        self._count(row)
+        self._take(row)
         return row
     def _count(self, row):
+        if row.get("label", "").partition(":")[0] in ("UP", "DOWN", "LEFT", "RIGHT"): return
         counts = self.counts.setdefault(row["look"], set()); counts.add(row["label"])
     def says(self, look):
         labels = self.counts.get(look, ())
         return next(iter(labels)) if len(labels) == 1 else "mixed" if labels else None
+
+    def outcomes(self, look, direction):
+        return Counter(self.outcome_counts.get((look, direction), {}))
 
 
 def normalize_kind(kind: str) -> str:
@@ -178,12 +197,20 @@ class Memory:
         items = [str(e["name"]) for e in per.get("entities", []) if e.get("name") and e.get("selectable") is True]
         row = self.get("screens", ident) or {"id": ident, "screen": per["screen"], "items": items, "seen": 0, "first": step, "replies": {}}
         row.pop("cursors", None)
-        return self.upsert("screens", {**row, "items": row.get("items", items) if row.get("layout") else items, "seen": row["seen"] + 1, "last": step})
-    def screen_reply(self, ident, item, step, text):
+        targets = [{"name": str(e["name"]), "at": e.get("at"), "kind": e.get("kind"), "selectable": True, "highlighted": e.get("highlighted")} for e in per.get("entities", []) if e.get("name") and e.get("selectable") is True]
+        return self.upsert("screens", {**row, "items": row.get("items", items) if row.get("layout") else items, "targets": targets, "seen": row["seen"] + 1, "last": step})
+    def screen_reply(self, ident, item, step, text=None, next_screen=None, snapshot=None):
         row = self.get("screens", ident)
         if not row or item not in row["items"]: return
-        replies = dict(row.get("replies", {})); replies[item] = [*replies.get(item, []), {"step": step, "text": str(text)[:80]}][-3:]
-        self.upsert("screens", {**row, "replies": replies})
+        updates = {"selected": {**row.get("selected", {}), item: step}}
+        if text:
+            replies = dict(row.get("replies", {})); replies[item] = [*replies.get(item, []), {"step": step, "text": str(text)[:80]}][-3:]
+            updates["replies"] = replies
+        if next_screen:
+            updates["next"] = {**row.get("next", {}), item: next_screen}
+            updates["next_step"] = {**row.get("next_step", {}), item: step}
+            updates["next_snapshot"] = {**row.get("next_snapshot", {}), item: snapshot}
+        self.upsert("screens", {**row, **updates})
 
     def call(self, entity_id: str, name: str, step: int, tier: str = "said", key: str | None = None, store: str = "entities") -> dict | None:
         """A name from the game, ranked: "text" (the planner read it in game text) < "said" (the game named the thing when the agent interacted with it).
@@ -276,21 +303,6 @@ class Memory:
             ox, oy, place = ox + row["offset"][0], oy + row["offset"][1], row["into"]
         return place, (ox, oy), row
 
-    def views_agree(self, src: str, dst: str, offset, tile_px: int | None):
-        """None: no stored views of src and dst within scroll reach of each other at this offset; else whether any pair matches."""
-        step, scores = (tile_px or 0) // 2, []
-        if not step: return None
-        load = lambda v: np.frombuffer(base64.b64decode(v["q"]), np.uint8).reshape(v["shape"])
-        home = lambda v: self._home(v["place"])
-        theirs = [(v, h[1]) for v in self.rows("views") if (h := home(v))[0] == dst]
-        for mine, (sx, sy) in ((v, h[1]) for v in self.rows("views") if (h := home(v))[0] == src):
-            at = (mine["pos"][0] + sx + offset[0], mine["pos"][1] + sy + offset[1])
-            for v, (tx, ty) in theirs:
-                dx, dy = at[0] - v["pos"][0] - tx, at[1] - v["pos"][1] - ty
-                if max(abs(dx), abs(dy)) <= VIEW_REACH and v["shape"] == mine["shape"]:
-                    scores.append(_view_score(load(v), load(mine), dx * step, dy * step))
-        return max(scores) >= VIEW_MATCH if scores else None
-
     def name_place(self, place: str, name: str, step: int) -> None:
         name, row = str(name or "").strip(), self.get("places", place)
         if not row or not _nameable(name): return
@@ -302,7 +314,7 @@ class Memory:
     def observe(self, perception: dict, place: str, step: int,
                 tiles: dict[int, tuple[int, int]] | None = None, tracks: dict[int, str] | None = None) -> dict[int, str]:
         """tracks: entity index -> id of the pixel track under it (agent/track.py). That record is the same thing whatever the model now calls it."""
-        rows = self.rows("entities")
+        rows = [r for r in self.rows("entities") if r.get("src") != "map"]
         entities, result, used = [], {}, set()
         for i, entity in enumerate(perception.get("entities", [])):
             name, kind = str(entity.get("name", "")).strip(), str(entity.get("kind", "unknown"))
@@ -342,6 +354,7 @@ class Memory:
             if not is_actor and lead[(tuple(tile), exit_)] != i:
                 continue
             hit = self.get("entities", (tracks or {}).get(i))
+            if hit and hit.get("src") == "map": hit = None
             if hit and hit.get("place") == place and hit.get("state") != "merged" and _is_exit(hit.get("kind"), hit.get("name")) == exit_:  # a track never turns a passage into its walker
                 pairs.append(((-1,), i, hit))
             for row in rows:
@@ -364,7 +377,7 @@ class Memory:
             if row is None and group and lead.get(group, i) != i:  # follows the first static perception of its category on its tile, whatever that one matched or minted
                 row = self.get("entities", result.get(lead[group]))
             if row is None and tile is not None and not (nk in ACTOR_KINDS or nk == "player"):  # a tile holds one static thing: a second perception on it in one frame is projection noise, not a new thing
-                row = next((r for r in self.rows("entities") if r.get("place") == place and r.get("state") != "merged" and not _actor(r)
+                row = next((r for r in self.rows("entities") if r.get("src") != "map" and r.get("place") == place and r.get("state") != "merged" and not _actor(r)
                             and r.get("tile") and tuple(r["tile"]) == tuple(tile) and _is_exit(r.get("kind"), r.get("name")) == _is_exit(kind, name)), None)
             if row is None:
                 recurring = kind in RECURRING and tile is None
@@ -372,7 +385,7 @@ class Memory:
                 is_actor = nk in ACTOR_KINDS or nk == "player"
                 near = []
                 for other in self.rows("entities"):
-                    if other.get("place") != place or other.get("state") == "merged" or _actor(other) != is_actor:
+                    if other.get("src") == "map" or other.get("place") != place or other.get("state") == "merged" or _actor(other) != is_actor:
                         continue
                     tile_d = max(abs(tile[0] - other["tile"][0]), abs(tile[1] - other["tile"][1])) if tile and other.get("tile") else None
                     near.append({"id": other["id"], "name": other.get("name"), "tile": other.get("tile"),
@@ -412,7 +425,7 @@ class Memory:
                 if _actor(row): row["tile"] = list(tile)
                 elif not row.get("tile") or tuple(row["tile"]) == tuple(tile): row["tile"] = list(tile); row.pop("pending_tile", None)
                 elif row.get("pending_tile") == list(tile):
-                    if not any(r["id"] != row["id"] and r.get("place") == place and r.get("state") != "merged" and not _actor(r)
+                    if not any(r["id"] != row["id"] and r.get("src") != "map" and r.get("place") == place and r.get("state") != "merged" and not _actor(r)
                                and r.get("tile") and tuple(r["tile"]) == tuple(tile) and _is_exit(r.get("kind"), r.get("name")) == _is_exit(row.get("kind"), row.get("name"))
                                for r in self.rows("entities")): row["tile"] = list(tile)
                     row.pop("pending_tile", None)
@@ -464,6 +477,3 @@ class Memory:
             row.update(text=text, src=src, step=step)
         return self.upsert("knowledge", row)["id"]
 
-def conf(rel: dict) -> float:
-    sup, con = rel.get("sup", 0), rel.get("con", 0)
-    return (sup + 1) / (sup + con + 2)

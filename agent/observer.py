@@ -35,6 +35,41 @@ def frame_shift(prev, frame, max_shift=4, tile_px=None):
     if shift is None and tile_px is not None: shift = scroll(a, b, max(4, tile_px))
     return shift if shift is not None else "cut" if changed(prev, frame) > .5 else None
 
+# horizontal left-to-right bars only; add vertical, segmented, or gradient shapes when needed.
+def bar_fill(image, box, pad=8, min_len=16):
+    """Fill fraction of the outlined bar in box (0-1 fractions), or None.
+    A bar: top and bottom lines of one colour over the same columns (>= min_len px), 2-6 rows apart, end caps of that colour on the
+    rows between, and an interior row that is a fill run then an empty run (at most one colour change). Bars inside the given box
+    win over bars only inside the padded box; then the longest. Fill = interior pixels before the colour change."""
+    w, h = image.size
+    bx = [round(box[0] * w), round(box[1] * h), round(box[2] * w), round(box[3] * h)]
+    x0, y0, x1, y1 = max(0, bx[0] - pad), max(0, bx[1] - pad), min(w, bx[2] + pad), min(h, bx[3] + pad)
+    a = np.asarray(image.convert("RGB"))[y0:y1, x0:x1].astype(np.int64); key = (a[..., 0] << 16) | (a[..., 1] << 8) | a[..., 2]
+    runs = {}
+    for y, row in enumerate(key):
+        x = 0
+        while x < len(row):
+            e = x
+            while e + 1 < len(row) and row[e + 1] == row[x]: e += 1
+            if e - x + 1 >= min_len: runs[(y, x, e)] = row[x]
+            x = e + 1
+    best = None
+    for (y, l, r), c in runs.items():
+        if l == 0 or r == key.shape[1] - 1: continue
+        for k in range(2, 7):
+            if runs.get((y + k, l, r)) != c or not all(key[i, l - 1] == c and key[i, r + 1] == c for i in range(y + 1, y + k)): continue
+            inner = key[y + 1, l:r + 1]
+            if np.count_nonzero(inner[1:] != inner[:-1]) > 1: break
+            inside = bx[0] <= l + x0 and r + x0 < bx[2] and bx[1] <= y + y0 and y + k + y0 < bx[3]
+            score = (inside, r - l)
+            if best is None or score > best[0]: best = (score, y, l, r)
+            break
+    if best is None: return None
+    _, y, l, r = best; inner = key[y + 1, l:r + 1]
+    changes = np.flatnonzero(inner[1:] != inner[:-1])
+    if len(changes): return float(changes[0] + 1) / len(inner)
+    return 0.0 if inner[0] == key[y - 1, l] else 1.0  # uniform interior: empty when it matches the background just outside, else full
+
 def changed(a: Image.Image, b: Image.Image, thresh: int = 16, mask=()) -> float:
     a, b = np.asarray(a).astype(np.int16, copy=False), np.asarray(b).astype(np.int16, copy=False)
     pixels = np.max(np.abs(a - b), axis=-1) > thresh

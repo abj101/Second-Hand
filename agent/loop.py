@@ -3,9 +3,9 @@ import hashlib, json, os, re, time
 from PIL import Image
 from agent.act import act
 from agent.brief import GENERAL, _load, load_brief
-from agent.memory import _key
+from agent.memory import VIEW_MATCH, _key
 from agent.notebook import Notebook
-from agent.observer import _blank, cut, for_model, snap, wait_settled
+from agent.observer import _blank, bar_fill, changed, cut, for_model, snap, wait_settled
 from agent.perceive import perceive
 from agent.plan import plan
 from agent.predict import PRED, effects, result as action_result
@@ -23,6 +23,22 @@ def failure_cause(intent, label, stage, reason, tile=None, blocker=None):
     if stage == "route": text += "; no crossing attempted"
     elif stage == "crossing": text += "; crossing attempted"
     return text
+def field_readings(fields, frame):
+    """Field rows -> notebook status readings. Bars are measured from pixels; a printed a/b number is dropped when a bar
+    with the same owner and label (case-insensitive) was measured and a/b disagrees with its fill by more than 0.05."""
+    measured = [(" ".join(filter(None, (f.get("owner"), f.get("label")))), f, bar_fill(frame, f["box"]) if f["kind"] == "bar" else None) for f in fields]
+    fills = {name.casefold(): fill for name, _, fill in measured if fill is not None}
+    readings = []
+    for name, field, fill in measured:
+        if field["kind"] == "bar":
+            if fill is not None: readings.append({"name": name, "value": round(100 * fill), "max": 100, "unit": "%"})
+        elif field.get("value"):
+            parts = field["value"].split("/")
+            value, maximum = int(parts[0]), int(parts[1]) if len(parts) == 2 else None
+            bar = fills.get(name.casefold())
+            if bar is not None and maximum is not None and maximum > 0 and abs(value / maximum - bar) > 0.05: continue
+            readings.append({"name": name, "value": value, "max": maximum})
+    return readings
 class Loop:
     def __init__(self, env, model, mem, game, looks=None):
         self.env, self.model, self.mem, self.game = env, model, mem, game
@@ -33,7 +49,7 @@ class Loop:
         self.trace = Trace(mem.root.parent / "trace.jsonl"); self.step_no = 0
         self.place = None; self.prev = None; self.tile_px = getattr(env, "tile_px", None)
         self.move_frames = 16; self.stuck = Stuck()
-        self.recent = self.trace.tail(5); self.cached = None; self.cached_hash = None; self.cached_marked = False; self.prev_frame = None; self.prev_frame_mark_eligible = None; self.prompt_version = "e5-perceiver-12"; self.cached_version = self.prompt_version
+        self.recent = self.trace.tail(5); self.cached = None; self.cached_hash = None; self.cached_marked = False; self.prev_frame = None; self.prev_frame_mark_eligible = None; self.prompt_version = "e5-perceiver-13"; self.cached_version = self.prompt_version
         self.seen_image, self.seen_marked = None, False
         self.cut_carry = False  # a cut seen while no world screen could be matched: the next world screen re-identifies the place
         self.pending_cut, self.pending_via, self.parse_failed, self.empty_streak, self.repair_used, self.repair_pending = False, None, False, 0, False, False
@@ -46,7 +62,9 @@ class Loop:
         self.notebook = Notebook(mem.root, ref=self.world.ref, canon=self.world.canon, label=self.world.label, ties=self.world.ties, route=self.world.exit_route, is_exit=self.world.is_exit, leads_to=self.world.leads_to,
             name=lambda ref, text, key, step: self.mem.call(ref.partition(":")[2], text, step, tier="text", key=key, store="places" if ref.startswith("place:") else "entities"),
             refs=lambda: [f"place:{p['id']}" for p in mem.rows("places") if p.get("state") != "merged"] + [f"thing:{e['id']}" for e in mem.rows("entities") if e.get("state") != "merged"],
-            place_first=lambda ref: (self.mem.get("places", str(ref).partition(":")[2]) or {}).get("first"), ground_far=self._ground_far)
+            place_first=lambda ref: (self.mem.get("places", str(ref).partition(":")[2]) or {}).get("first"), ground_far=self._ground_far,
+            frontier_state=lambda ref: self.mem.get("entities", str(ref).partition(":")[2]),
+            frontier_entered=lambda ref, prev, here, step: self.world.frontier_entered(ref, prev, here, step))
         self.text_replan = False
         self.last_plan, self._plan_row = None, None
         self.conversation, self.text_for_trigger = {"place": None, "lines": []}, ""
@@ -119,7 +137,8 @@ class Loop:
         if self.prev_frame is not None and hashlib.sha256(before.tobytes()).hexdigest() == hashlib.sha256(self.prev_frame.tobytes()).hexdigest() and self.prev_frame_mark_eligible is not None:
             before_mark = self.prev_frame_mark_eligible
         per, frame_hash, reused, _ = self._see(before, prior, screen_was_world=before_mark); marked = self.seen_marked
-        if not reused: self.notebook.status(per.get("meters"), self.step_no + 1)
+        if not reused:
+            self.notebook.status(field_readings(per.get("fields", []), before), self.step_no + 1)
         player_fix = self.world.fix_player(per, before.size); self.empty_streak = self.empty_streak + 1 if self.parse_failed else 0; self.repair_used = self.repair_used if self.parse_failed else False
         modal = self.prev and {self.prev.get("screen"), per.get("screen")} <= {"world", "dialogue", "menu"} and self.prev.get("screen") != per.get("screen") and "world" in (self.prev.get("screen"), per.get("screen")) and not (self.pending_cut or self.cut_carry or before_set.blank_seen)
         before_seq = (before_set.frame_stamp or {}).get("frame_seq", self.world.odometer.seq)
@@ -139,6 +158,8 @@ class Loop:
         drift_fix = None
         self._learn(per.get("text", []), (self.prev or {}).get("text", []), self.step_no + 1, place, per.get("screen"))
         self.world.view_flags = self.flags
+        self.world.focus_target = (self.notebook.focused_quest() or {}).get("target")
+        self.world.view_texts = self.notebook.data["text"]
         view = self.world.view(self._goal_text(), place)
         self._plan_row = None
         if (trigger := self._plan_trigger(per)):
@@ -157,14 +178,18 @@ class Loop:
             changed = any(r["result"].startswith("ok") for r in results)
             if trigger.startswith("stuck:"): self.stuck.replanned(changed)
             self.last_plan = self.step_no + 1
+            self.world.focus_target = (self.notebook.focused_quest() or {}).get("target")
+            self.world.view_texts = self.notebook.data["text"]
             self.fail_baseline = {key: value.get("n", 0) for key, value in self.fails.items()}
             self._plan_row = {"trigger": trigger, "events": events, "focus": self.notebook.focus, "ops": results, "why": p.why}
             view = self.world.view(self._goal_text(), place)
         affs, targets, intents = [], [], []  # intents: each affordance's intent key, resolved before input
         choice, player = None, next((e for e in per.get("entities", []) if e.get("kind", "").casefold() == "player"), None)
         act_route = travel_legs = None; refused = None  # route refusal reason; no route avoids the known blockers
-        options = self.world.options(per, place, self.fails, self.step_no + 1, inputs=list(self.env.inputs()),
-                                     targets=(q["target"],) if (q := self.notebook.focused_quest()) and q.get("target") else ())  # failure history is in the option notes
+        q = self.notebook.focused_quest()
+        quest_targets = [quest["target"] for quest in self.notebook.data["quests"] if quest.get("status") == "open" and str(quest.get("target", "")).startswith("thing:") and (self.mem.get("entities", quest["target"].partition(":")[2]) or {}).get("kind") == "frontier"]
+        if q and q.get("target") and q["target"] not in quest_targets: quest_targets.insert(0, q["target"])
+        options = self.world.options(per, place, self.fails, self.step_no + 1, inputs=list(self.env.inputs()), targets=tuple(quest_targets))  # failure history is in the option notes
         recent = [f"step {r.get('step')}: {(r.get('choice') or {}).get('verb', '')} {(r.get('choice') or {}).get('target') or ''} -> {r.get('verdict')}" for r in self.recent[-4:]]
         place_row = self.mem.get("places", place) or {}; here = self.world.here(place)
         if place_row.get("name") and not place_row.get("called"): here += " (a name read from the picture)"
@@ -178,8 +203,11 @@ class Loop:
         if per.get("screen") == "world" and not modal and self.tile_px: self.mem.remember_view(place, self.world.pos, before)
         action, i, onto, target_tile, target_place = a.action, None, False, None, None
         if action and "go_to" in action and action["go_to"].casefold().startswith("unexplored"):
-            act_route = self._unexplored(place, action.get("dir"))
-            if act_route and player: affs.append({"verb": "approach", "target": "unexplored", "at": player.get("at")}); targets.append(None); intents.append(self._fail_key(place, "approach", "unexplored", f"explore:{place}:{act_route['to'][0]},{act_route['to'][1]}")); i = len(affs) - 1
+            act_route = self._unexplored(place, action.get("dir"), action.get("frontier"))
+            if act_route and player:
+                explore_id = action.get("frontier") or f"{act_route['to'][0]},{act_route['to'][1]}"
+                affs.append({"verb": "approach", "target": "unexplored", "at": player.get("at")}); targets.append(None)
+                intents.append(self._fail_key(place, "approach", "unexplored", f"explore:{place}:{explore_id}")); i = len(affs) - 1
             else: act_route = action = None
         if action and "go_to" in action and act_route is None:
             resolved = self.world.resolve(action["go_to"], per, place); e = next((e for n, e in enumerate(per.get("entities", [])) if self.world.entity_ids.get(n) == resolved.get("id")), None) if resolved and resolved["kind"] == "screen" else None
@@ -211,7 +239,7 @@ class Loop:
                         entity = {**row, "at": at}
             if entity and verb in ("approach", "interact", "select", "click"):
                 target_tile = self.world._tile(ident) if ident else proj(entity.get("at")); target_place = (self.mem.get("entities", ident) or {}).get("place") or place
-                aff = {"verb": verb, "target": entity.get("name", ""), "at": entity.get("at")}
+                aff = {"verb": verb, "target": entity.get("name", ""), "at": entity.get("at"), **({"path": action["path"]} if action.get("path") else {})}
                 affs.append(aff); targets.append(ident); intents.append(self._fail_key(place, verb, aff["target"], ref=f"thing:{ident}" if ident else None)); i = 0
                 if action.get("push"): intents[-1] += f">{action['push']}"
                 if verb == "approach":
@@ -275,13 +303,15 @@ class Loop:
              "player_fix": player_fix, "options": len(affs), "choice": row_choice, "aff": affs[choice["i"]] if choice else None, "tid": targets[choice["i"]] if choice else None, "target_tile": list(target_tile) if target_tile else None, "target_place": target_place,
              "detail": "" if choice else None, "intent": intent, "unknown": unknown, "scene_cut": scene_cut,
              "exit_key": list(exit_key) if exit_key else None, "unseen_crossing": unseen_crossing, "cut_dir": cut_dir, "travel": travel_legs is not None, "route_len": len(act_route["dirs"]) if act_route else None,
-             "refused": refused, "pressed_from": list(pressed_from), "push": self.world._travel_push if travel_legs is not None and choice else (act_route or {}).get("push"), "go_to": f'go_to "{a.action["go_to"]}": not in memory' if a.action and "go_to" in a.action and choice is None else None,
+        "refused": refused, "pressed_from": list(pressed_from), "push": self.world._travel_push if travel_legs is not None and choice else (act_route or {}).get("push"), "go_to": f'go_to "{a.action["go_to"]}": not in memory' if a.action and "go_to" in a.action and choice is None else None,
+        "frontier_id": (a.action or {}).get("frontier"), "frontier_cell": list(act_route["to"]) if act_route and (a.action or {}).get("frontier") else None,
              "no_action": not a.action, "act": {"place": self.world.place_label(place), "why": a.why, "action": a.action, "replan": bool(getattr(a, "replan", False))},
              "option": {k: picked[k] for k in ("n", "tool", "label", "notes", "state")} if picked else None, "pick_key": picked.get("intent_key") if picked else None, "plan": self._plan_row,
              "probe": None,
              "world": {"cut_dir": cut_dir, "pos": list(self.world.pos), "travelled": skill is self.world._travelled, "travel_open": self.world._travel_open, "current_place": self.world.current_place}}
         try: after_set = wait_settled(self.env)
         except BaseException: self.cached = self.cached_hash = None; raise
+        skill, after_set = self._menu_path(skill, affs[choice["i"]].get("path") if choice else None, skillctx, after_set)
         self.world._odo_through = (after_set.frame_stamp or {}).get("frame_seq", self.world.odometer.seq)
         scene_cut |= after_set.blank_seen
         spatial = self.world.prepare(skill, place, scene_cut, self.step_no + 1, through=self.world._odo_through)
@@ -290,6 +320,22 @@ class Loop:
         s.update(scene_cut=scene_cut, exit_key=list(exit_key) if exit_key else None, cut_dir=cut_dir,
                  world={"cut_dir": cut_dir, "pos": list(self.world.pos), "travelled": skill is self.world._travelled, "travel_open": self.world._travel_open, "current_place": self.world.current_place})
         return self._settle(s, skill, after_set, start, calls)
+    def _menu_path(self, skill, path, ctx, after_set):
+        if not path or skill.status != "done": return skill, after_set
+        try:
+            with Image.open(self.mem.root.parent / path["snapshot"]) as reference:
+                matched = reference.size == after_set.frame.size and changed(reference, after_set.frame) < 1 - VIEW_MATCH
+        except (OSError, ValueError): matched = False
+        if not matched: return skill, after_set
+        entities = path["targets"]
+        if not ctx.tile_px or sum(e.get("highlighted") is True for e in entities) != 1 or not any(e.get("name") == path["second"] and e.get("at") is not None for e in entities): return skill, after_set
+        second = run_affordance(ctx, {"verb": "select", "target": path["second"]}, {"screen": path["screen_kind"], "entities": entities})
+        after_set = wait_settled(self.env)
+        skill.inputs += second.inputs; skill.calls += second.calls; skill.scroll = tuple(skill.scroll[i] + second.scroll[i] for i in (0, 1))
+        skill.after = after_set.frame; skill.blank_seen |= second.blank_seen; skill.moves.extend(second.moves)
+        skill.status, skill.reason, skill.failure, skill.settled = second.status, second.reason, second.failure, second.settled
+        return skill, after_set
+
     def _settle(self, s, skill, after_set, start, calls):
         """Evidence and the row for an action, using its latest after-frame."""
         per, place, choice, aff, tid, intent = s["per"], s["place"], s["choice"], s["aff"], s["tid"], s["intent"]
@@ -361,8 +407,10 @@ class Loop:
             after_lines = after_per.get("text", []); after_lines = [after_lines] if isinstance(after_lines, str) else after_lines
             before_text = " ".join(" ".join(map(str, before_text)).split()).casefold()
             new_text = next((t for t in after_lines if (line := " ".join(str(t).split()).casefold()) and line not in before_text), "")
-            if new_text: self.mem.screen_reply(screen["id"], choice.get("target"), self.step_no, new_text)
+            next_screen = self.mem.observe_screen(after_per, self.step_no) if after_per.get("screen") != "world" else None
+            self.mem.screen_reply(screen["id"], choice.get("target"), self.step_no, new_text, next_screen["id"] if next_screen else None, row["after"] if next_screen else None)
         after.save(self.mem.root.parent / row["after"])
+        self.world.learn_outcomes(getattr(skill, "moves", []), place, self.step_no, after_per.get("screen"), next_place)
         drift_fix = self.world.observe_after(after_per, after, after_reused, next_place, after.size, self.step_no, skill=skill)
         closed = self.notebook.observe(self.step_no, f"place:{next_place}" if next_place else None)
         self._closed(closed, self.step_no)
@@ -403,6 +451,10 @@ class Loop:
                 blocker = prior.get("blocker") if reuse else next((r["id"] for r in self.mem.rows("entities") if r.get("place") == place and r.get("tile") and held and tuple(r["tile"]) == held and r["id"] != tid), None) if stage == "route" else None
                 self.cause = failure_cause(intent, f"{verb} {target}".strip(), stage, skill.reason or ("no change" if "no_change" in outcome.get("effects", []) else f"verdict {v}"), held if stage == "route" else None, blocker)
                 f = self.fails.setdefault(intent, {"n": 0}); f.update(n=f["n"] + 1, why=("same reply" if repeated else "did nothing" if idle else skill.reason or f"verdict {v}")[:40], step=self.step_no, act=f"{verb} {target}".strip())
+                if s.get("frontier_id") and s.get("frontier_cell"):
+                    cell = tuple(s["frontier_cell"]); f["failed_tile"] = list(cell)
+                    failed = {tuple(c) for c in f.get("failed_tiles", [])} | {cell}
+                    f["failed_tiles"] = [list(c) for c in sorted(failed)]
                 if stage == "route" and blocker and held and not refused and blocker != tid: f.update(avoid=list(held), blocker=blocker)  # the next route goes around it
                 if thing and not route: self.mem.relate(thing, PRED["no_change"], "", src="observed", step=self.step_no, hit=False, verb=verb)  # the thing itself is contradicted; never deleted
             else:
@@ -511,10 +563,21 @@ class Loop:
         push = push or (next(iter(push_dirs(self.mem, place, t, entity.get("placement"))), None) if t is not None else None)
         result = self._screen_route(place, t, None if onto else push, [tuple(held)] if held else (), beside=beside) if t is not None and (push or beside or onto) else None
         return t, result, bool(t is not None and result is None or beside and t is None)
-    def _unexplored(self, place, d=None):
+    def _unexplored(self, place, d=None, frontier_id=None):
+        if frontier_id:
+            row = self.mem.get("entities", frontier_id) or next((r for r in self.world._listed_frontiers(place) if r.get("id") == frontier_id), {})
+            history = self.fails.get(self._fail_key(place, "approach", "unexplored", ref=f"explore:{place}:{frontier_id}")) or {}
+            failed = {tuple(c) for c in [*history.get("failed_tiles", []), history.get("failed_tile")] if c}
+            cells = [tuple(c) for c in row.get("cells", []) if tuple(c) not in failed]
+            if row.get("_dirs") and cells:
+                return {"dirs": row["_dirs"], "steps": len(row["_dirs"]), "to": cells[0], "frontier": frontier_id}
+            paths = [(route(self.mem, place, self.world.pos, cell, occupied=self.world.occupied(place)), cell) for cell in cells]
+            paths = [(path, cell) for path, cell in paths if path is not None]
+            if paths:
+                dirs, target = min(paths, key=lambda item: (len(item[0]), item[1]))
+                return {"dirs": dirs, "steps": len(dirs), "to": target, "frontier": frontier_id}
         routes = self.world.explore_dirs(place, self.fails)
         return routes.get(d) if d is not None else min(routes.values(), key=lambda row: len(row["dirs"]), default=None)
-
     def _ground_far(self, ref, since):
         if not self.tile_px or not self.world.size: return False
         place = str(ref).partition(":")[2]
@@ -553,7 +616,24 @@ class Loop:
         self.events.append({"kind": kind, "text": text, "step": step, **({"replan": self.text_replan} if kind == "T1" else {})})
     def _closed(self, keys, step):
         if not keys: return
-        self._event("T3", f"quest {', '.join(keys)} closed", step); self.stuck.progress(); self.moves = []
+        text = f"quest {', '.join(keys)} closed"
+        quest = next((q for q in self.notebook.data["quests"] if q.get("key") in keys and str(q.get("target", "")).startswith("thing:") and (self.mem.get("entities", q["target"].partition(":")[2]) or {}).get("kind") == "frontier"), None)
+        if quest:
+            target = quest["target"]; row = self.mem.get("entities", target.partition(":")[2]) or {}
+            text += f": {self.world.label(target)} {quest.get('reason', 'explored')}"
+            if quest.get("reason") == "explored":
+                next_rows = [self.mem.get("entities", ident) for ident in row.get("continues", [])]
+                next_rows = [r for r in next_rows if r and r.get("status") == "open"]
+                if next_rows:
+                    follow = min(((route(self.mem, row.get("place"), tuple(row.get("tile", self.world.pos)), tuple(r["tile"])) or [], r) for r in next_rows), key=lambda item: (len(item[0]), item[1]["id"]))
+                    label = self.world.label("thing:" + follow[1]["id"])
+                    text += f"; map continues at {label}, {len(follow[0])} further"
+            else: text += f"; you entered {self.world.place_label(self.world.current_place)}"
+        quest = next((q for q in self.notebook.data["quests"] if q.get("key") in keys and q.get("target") == "unexplored" and q.get("by") == "observe"), None)
+        place = self.world.current_place
+        offset = self.world._way_in_offset(place) if quest and place else None
+        if offset: text += f": reached new ground {offset} of where you came in into {self.world.place_label(place)}"
+        self._event("T3", text, step); self.stuck.progress(); self.moves = []
     def _evidence(self):
         since = self.last_plan or 0
         rows = [r for r in self.planner_evidence if r.get("step", 0) > since]
@@ -607,6 +687,7 @@ class Loop:
         self.observation_stamp = state.get("observation_stamp")
         self.tile_px, self.move_frames = state.get("tile_px"), int(state.get("move_frames", 16))
         self.world.tile_px = self.world.odometer.tile_px = self.tile_px; self.world.restore(state)
+        self.world.current_place = self.world.current_place or self.place  # a restored planner resolves map handles (frontiers) before the next observation
         self.world.odometer.reset(); self.world._odo_px = (0, 0); self.world._prepared_segments = []
         self.stuck.restore(state.get("stuck", {})); self.prev = state.get("perception"); self.prev_frame = self.env.screenshot()
         self.prev_frame_mark_eligible = state.get("frame_mark_eligible")

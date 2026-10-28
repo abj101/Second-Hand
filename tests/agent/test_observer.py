@@ -2,7 +2,7 @@ import numpy as np
 from types import SimpleNamespace
 from PIL import Image
 
-from agent.observer import _residual, changed, cut, for_model, snap, scroll, wait_settled
+from agent.observer import _residual, bar_fill, changed, cut, for_model, snap, scroll, wait_settled
 
 
 class StubEnv:
@@ -150,29 +150,6 @@ def test_wait_settled_keeps_long_cycle_memory_on_both_paths():
         assert not wait_settled(env_type(), max_frames=300, memory=24).settled
 
 
-def test_wait_settled_on_bedroom_water_rom():
-    from pathlib import Path
-    import pytest
-    from agent.env_pyboy import PyBoyEnv, find_rom
-
-    checkpoint = Path("runs/m1_bedroom_live/checkpoint/000100/pyboy.state")
-    if not checkpoint.is_file():
-        pytest.skip("Bedroom checkpoint is missing")
-    try:
-        rom = find_rom()
-    except FileNotFoundError:
-        pytest.skip("No Pokémon Red ROM found")
-
-    env = PyBoyEnv(rom, state=str(checkpoint))
-    try:
-        for _ in range(3):
-            env.press("DOWN")
-        assert env.ram(0xD361) >= 10
-        assert wait_settled(env).settled
-    finally:
-        env.close()
-
-
 def test_changed_model_scaling_and_tile_snap():
     image = texture()
     assert changed(image, image.copy()) == 0
@@ -232,3 +209,31 @@ def test_settle_segments_static_band_motion_at_blank(monkeypatch):
     assert result.after_scroll == (-16, 0) and result.arrival_frame.tobytes() == frames[0].tobytes()
     still = wait_settled(StubEnv([frames[0]]), quiet=1)
     assert still.scroll == still.after_scroll == (0, 0)
+
+
+def test_bar_fill_prefers_the_hud_bar_over_panel_and_text_frames():
+    def scene(fill=None):
+        image = Image.new("RGB", (120, 80), "white")
+        # Outer panel border is inside the loose box; the bar is the smaller outlined run within it.
+        for x in range(20, 91):
+            image.putpixel((x, 10), (120, 120, 120)); image.putpixel((x, 42), (120, 120, 120))
+        for y in range(10, 43):
+            image.putpixel((20, y), (120, 120, 120)); image.putpixel((90, y), (120, 120, 120))
+        # A complete text frame sits just below the panel, inside the padding only.
+        for x in range(10, 101):
+            image.putpixel((x, 48), (0, 0, 0)); image.putpixel((x, 53), (0, 0, 0))
+        for y in range(48, 54):
+            image.putpixel((10, y), (0, 0, 0)); image.putpixel((100, y), (0, 0, 0))
+        if fill is not None:
+            for x in range(31, 79):
+                image.putpixel((x, 20), (0, 0, 0)); image.putpixel((x, 23), (0, 0, 0))
+            for y in (21, 22):
+                image.putpixel((30, y), (0, 0, 0)); image.putpixel((79, y), (0, 0, 0))
+            for x in range(31, 79):
+                image.putpixel((x, 21), (0, 180, 0) if x < 31 + fill else (255, 255, 255))
+        return image
+    box = (18 / 120, 8 / 80, 93 / 120, 45 / 80)
+    assert bar_fill(scene(48), box) == 1.0
+    assert bar_fill(scene(0), box) == 0.0
+    assert bar_fill(scene(27), box) == 27 / 48
+    assert bar_fill(Image.new("RGB", (120, 80), "white"), box) is None

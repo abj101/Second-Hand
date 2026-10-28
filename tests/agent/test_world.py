@@ -1,14 +1,353 @@
 import json
+import time
 import pytest
 from types import SimpleNamespace
 
-from agent.memory import Memory
+from agent.memory import Looks, Memory
+from agent.space import fold
 from agent.world import World
 from tests.agent.fakes import GridEnv
 
 
 def place(mem, id, name, first=1):
     mem.upsert("places", {"id": id, "name": name, "screen": "world", "state": "place", "first": first, "last": first, "edges": [], "visits": 1})  # memory always sets visits
+
+def test_frontiers_group_cells_keep_ids_across_split_merge_and_name_sides(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for pos in ((0, 0), (1, 0)): mem.upsert("tiles", {"id": f"room@{pos[0]},{pos[1]}", "place": "room", "x": pos[0], "y": pos[1], "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    cells = {(x, -2) for x in range(7)}
+    monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    original = world.frontiers("room", 1)[0]
+    assert (original["size"], original["side"]) == (7, "north edge")
+    cells = {(0, -2), (1, -2), (2, -2), (5, -2), (6, -2)}
+    split = world.frontiers("room", 2)
+    assert next(r for r in split if r["id"] == original["id"])["size"] == 3
+    other = next(r for r in split if r["status"] == "open" and r["id"] != original["id"])
+    cells = {(x, -2) for x in range(7)}
+    merged = world.frontiers("room", 3)
+    assert next(r for r in merged if r["id"] == original["id"])["size"] == 7
+    assert next(r for r in merged if r["id"] == other["id"])["status"] == "resolved"
+
+def test_frontier_split_tie_uses_old_region_centroid_and_labels_stay_distinct_from_map_letters(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (640, 480)
+    cells = {(x, 0) for x in range(11)}; monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    original = world.frontiers("room", 1)[0]
+    mem.upsert("entities", {**original, "tile": [0, 0]})  # anchor differs from the remembered region centroid
+    cells = {(0, 0), (1, 0), (4, 0), (5, 0)}
+    split = world.frontiers("room", 2)
+    kept = next(r for r in split if r["id"] == original["id"])
+    assert kept["cells"] == [[4, 0], [5, 0]]
+    cells = {(x * 3, -2) for x in range(27)}
+    rows = world.frontiers("room", 3)
+    letters = [r["letter"] for r in rows if r["status"] == "open"]
+    assert len(set(letters)) == 27 and all(l[0] == "F" and l[1:].isdigit() for l in letters)  # never a map letter: "B" names a thing, not a frontier
+
+
+def test_frontier_whose_main_overlap_went_to_another_keeps_its_id_on_the_region_it_still_shares(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (640, 480)
+    cells = {(x, -3) for x in range(10)} | {(x, -6) for x in range(3)}; monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    first = {r["size"]: r["id"] for r in world.frontiers("room", 1)}
+    cells = {(x, -3) for x in range(10)} | {(0, -4), (0, -5), (0, -6)} | {(2, -6), (2, -7), (2, -8)}  # one small cell now joins the big region
+    after = {r["id"]: r for r in world.frontiers("room", 2) if r["status"] == "open"}
+    assert after[first[10]]["size"] == 13 and after[first[3]]["cells"] == [[2, -8], [2, -7], [2, -6]]
+
+def test_frontier_resolves_from_every_printed_form_and_reports_walled_approaches(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for y in range(4):  # a walked column whose right side is walled on 3 of 4 rows; ground past it is unexplored
+        mem.upsert("tiles", {"id": f"room@0,{y}", "place": "room", "x": 0, "y": y, "floor": True, "blocked": ["RIGHT"] if y else []})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    monkeypatch.setattr(spatial, "unexplored", lambda *_: {(3, y) for y in range(4)})
+    front = world.frontiers("room", 1)[0]
+    letter = front["letter"]
+    for form in (letter, f"Frontier {letter}", f"east edge {letter}", f"frontier {letter} east edge", front["name"]):
+        assert world.ref(form) == f"thing:{front['id']}", form
+    world.view_texts = [{"where": "Room", "at": [1, 1], "step": 5, "text": "Wild FOE appeared! (you chose FIGHT)"},
+                        {"where": "Room", "at": [1, 2], "step": 4, "text": "The road east is closed"}]
+    line = next(l for l in world.view("", "room").splitlines() if l.startswith("Frontier "))
+    assert "3 of 4 approaches walled" in line and 'heard: "The road east is closed"' in line  # a menu exchange is not directions
+
+def test_unchanged_small_frontier_keeps_id_beside_larger_region(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (640, 480)
+    cells = {(0, -2), (0, -3)} | {(x, y) for x in range(10, 16) for y in range(-2, 2)}
+    monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    before = {tuple(tuple(c) for c in r["cells"]): r["id"] for r in world.frontiers("room", 1)}
+    world.frontiers("room", 2)
+    after = {tuple(tuple(c) for c in r["cells"]): r["id"] for r in world.frontiers("room", 3)}
+    assert before == after
+
+def test_first_world_observation_persists_frontier_before_planner_targets(tmp_path, monkeypatch):
+    import agent.world as spatial
+    from agent.loop import Loop
+    from tests.agent.fakes import StubModel
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    loop = Loop(GridEnv(), StubModel([]), mem, "grid")
+    world = loop.world; world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    cells = {(x, -2) for x in range(3)}; monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    world.before({"screen": "world", "entities": [], "text": []}, "room", "room", (160, 144), 1)
+    stored = [r for r in mem.rows("entities") if r.get("src") == "map" and r.get("kind") == "frontier" and r.get("status") == "open"]
+    assert len(stored) == 1
+    option = next(r for r in world.options({"screen": "world", "entities": []}, "room", {}, 1, targets=(f"thing:{stored[0]['id']}",)) if r["tool"] == "explore")
+    assert option["action"]["frontier"] == stored[0]["id"]
+
+
+def test_frontier_continues_when_player_resolves_from_its_anchor(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    cells = {(0, -2), (1, -2)}; monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    old = world.frontiers("room", 1)[0]
+    world.pos = tuple(old["tile"])
+    cells = {(0, -9), (1, -9)}
+    new = next(r for r in world.frontiers("room", 2) if r["status"] == "open")
+    assert mem.get("entities", old["id"])["continues"] == [new["id"]]
+
+def test_frontier_resolution_names_far_side_continuation_and_memory_isolation(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    cells = {(0, -2), (1, -2)}; monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    old = world.frontiers("room", 1)[0]
+    cells = {(0, -9), (1, -9)}
+    new = next(r for r in world.frontiers("room", 2) if r["status"] == "open")
+    assert mem.get("entities", old["id"])["status"] == "resolved"
+    assert mem.get("entities", old["id"])["continues"] == [new["id"]]
+    row = mem.get("entities", new["id"])
+    seen = mem.observe({"screen": "world", "entities": [{"name": row["name"], "kind": "furniture", "at": [0, 0]}]}, "room", 3, {0: tuple(row["tile"])})
+    assert seen[0] != new["id"]
+
+def test_frontier_view_is_pure_and_bounds_neighbor_details(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for x in range(4): mem.upsert("tiles", {"id": f"room@{x},0", "place": "room", "x": x, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    cells = {(x, -2) for x in range(4)}; monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    front = world.frontiers("room", 1)[0]
+    mem.upsert("entities", {"id": "sign", "place": "room", "tile": [0, -1], "name": "sign", "kind": "furniture", "status": "remembered", "src": "perception"})
+    mem.upsert("relations", {"id": "checked", "s": "sign", "p": "says", "text": "checked", "step": 2, "ev": [2]})
+    world.view_texts = [{"where": "Room", "at": [1, -1], "text": "north leads onward beyond the old path" * 3}]
+    stores = ("entities", "tiles", "relations", "seen", "views")
+    before = json.dumps([mem.rows(store) for store in stores], sort_keys=True)
+    view = world.view("", "room")
+    assert json.dumps([mem.rows(store) for store in stores], sort_keys=True) == before
+    lines = [line for line in view.splitlines() if line.startswith("Frontier ")]
+    assert len(lines) == 1 and len(lines[0]) <= 140
+    assert "checked: sign" in lines[0] and 'heard: "' in lines[0] and len(lines[0].split('heard: "', 1)[1].split('"', 1)[0]) <= 40
+
+def test_frontier_view_keeps_unreachable_focused_target_without_route(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    front = {"id": "frontier-a", "kind": "frontier", "src": "map", "place": "room", "tile": [50, 50], "cells": [[50, 50]], "size": 1, "side": "east edge", "letter": "A", "name": "east edge A (1 unseen)", "status": "open"}
+    world._listed_frontiers = lambda place: [front]
+    world._routes_to = lambda place, goals: {}
+    world.focus_target = "thing:frontier-a"
+    view = world.view("", "room")
+    assert "Frontier A east edge (1 unseen) at (50, 50), ? steps" in view
+
+def test_frontier_view_covers_distinct_boundary_sides_before_nearer_duplicates(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    specs = [("frontier-a", "north edge", "A", (1, 0), 1), ("frontier-b", "north edge", "B", (2, 0), 2),
+             ("frontier-c", "inner gap", "C", (3, 0), 3), ("frontier-d", "east edge", "D", (4, 0), 4),
+             ("frontier-e", "south edge", "E", (10, 0), 10), ("frontier-f", "south edge", "F", (11, 0), 11),
+             ("frontier-g", "west edge", "G", (30, 0), 30)]
+    fronts = [{"id": ident, "kind": "frontier", "src": "map", "place": "room", "tile": list(cell), "cells": [list(cell)], "size": 1, "side": side, "letter": letter, "name": f"{side} {letter} (1 unseen)", "status": "open"} for ident, side, letter, cell, _ in specs]
+    paths = {cell: ["RIGHT"] * steps for _, _, _, cell, steps in specs}
+    world._listed_frontiers = lambda place: fronts
+    world._routes_to = lambda place, goals: paths
+    def lines(): return [line for line in world.view("", "room").splitlines() if line.startswith("Frontier ")]
+    sides = ("north edge", "south edge", "east edge", "west edge")
+    assert {next(side for side in sides if f" {side} " in line) for line in lines()} == set(sides)
+    world.focus_target = "thing:frontier-e"
+    focused = lines()
+    assert focused[0].startswith("Frontier E south edge")
+    assert {next(side for side in sides if f" {side} " in line) for line in focused} == set(sides)
+
+def test_frontier_route_tree_refuses_blocked_carried_landing(tmp_path):
+    from agent.space import DIRS, _carried, _outcomes
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    for x, y in ((0, 0), (0, 1), (0, 2), (0, 3)):
+        mem.upsert("tiles", {"id": f"room@{x},{y}", "place": "room", "x": x, "y": y, "floor": True, "blocked": [], "pushed": [], "exit": None})
+    mem.looks.add("carry", "DOWN:carried:2", "room", (0, 1), 1)
+    mem.looks.add("carry", "DOWN:carried:2", "room", (0, 1), 2)
+    mem.upsert("entities", {"id": "crate", "place": "room", "tile": [0, 2], "kind": "furniture", "name": "crate", "src": "perception", "state": "remembered"})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    path = world._routes_to("room", {(0, 3)})[(0, 3)]
+    at = (0, 0)
+    for direction in path:
+        dx, dy = DIRS[direction]; first = at[0] + dx, at[1] + dy
+        outcomes = _outcomes(mem, "room", first, direction)
+        carry = _carried(outcomes) if sum(outcomes.values()) >= 2 else 0
+        at = (at[0] + dx * carry, at[1] + dy * carry) if carry else first
+        assert at != (0, 2)
+
+def test_frontier_options_view_and_large_frontier_timing(tmp_path, monkeypatch):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for y in range(40):
+        for x in range(40): mem.upsert("tiles", {"id": f"room@{x},{y}", "place": "room", "x": x, "y": y, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (20, 20), (640, 480)
+    cells = {(x, y) for y in range(25, 40) for x in range(20, 40)}
+    assert len(cells) == 300
+    monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    front = world.frontiers("room", 1)[0]
+    start = time.perf_counter()
+    rows = world.options({"screen": "world", "entities": []}, "room", {}, 2)
+    assert time.perf_counter() - start < .5
+    explore = [r for r in rows if r["tool"] == "explore"]
+    assert len(explore) == 1 and explore[0]["action"]["frontier"] == front["id"]
+    view = world.view("", "room")
+    assert f"Frontier {front['letter']} {front['side']} ({front['size']} unseen)" in view
+
+def test_quest_distance_field_follows_one_way_carry_and_explore_notes_are_relative(tmp_path):
+    from agent.space import DIRS, ENCOUNTER_COST, _carried, _outcomes, route, UNKNOWN_COST
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    for x in range(-4, 5):
+        mem.upsert("tiles", {"id": f"room@{x},0", "place": "room", "x": x, "y": 0, "floor": True, "walks": 1, "blocked": [], "pushed": [], "exit": None})
+    mem.upsert("looks", {"id": "room@0,1", "place": "room", "x": 0, "y": 1, "look": "carry", "step": 1})
+    mem.looks.add("carry", "DOWN:carried:2", "room", (0, 1), 1)
+    mem.looks.add("carry", "DOWN:carried:2", "room", (0, 1), 2)
+    mem.upsert("tiles", {"id": "room@0,1", "place": "room", "x": 0, "y": 1, "floor": False})
+    mem.upsert("tiles", {"id": "room@0,2", "place": "room", "x": 0, "y": 2, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    def route_cost(start, directions):
+        at, total_cost = tuple(start), 0
+        for direction in directions:
+            dx, dy = DIRS[direction]; first = at[0] + dx, at[1] + dy
+            outcomes = _outcomes(mem, "room", first, direction); total = sum(outcomes.values())
+            carried = _carried(outcomes) if total >= 2 else 0
+            at = (at[0] + dx * carried, at[1] + dy * carried) if carried else first
+            floor = (mem.get("tiles", f"room@{at[0]},{at[1]}") or {}).get("floor")
+            encounter = outcomes.get("encounter", 0) / total if total >= 2 else 0
+            total_cost += (1 if carried or floor is True else UNKNOWN_COST) + encounter * ENCOUNTER_COST
+        return total_cost
+    toward = world._quest_distances("room", {(0, 2)})
+    away = world._quest_distances("room", {(0, 0)})
+    carry_path = route(mem, "room", (0, 0), (0, 2))
+    away_path = route(mem, "room", (0, 2), (0, 0))
+    assert carry_path == ["DOWN"] and route_cost((0, 0), carry_path) == toward[(0, 0)] == 1
+    assert away_path is not None and route_cost((0, 2), away_path) == away[(0, 2)]
+    unknown = world._quest_distances("room", {(1, 1)})
+    unknown_path = route(mem, "room", (1, 0), (1, 1))
+    assert unknown_path == ["DOWN"] and route_cost((1, 0), unknown_path) == unknown[(1, 0)] == UNKNOWN_COST
+    north = {"id": "frontier-1", "kind": "frontier", "src": "map", "place": "room", "tile": [0, -2], "cells": [[0, -2], [1, -2]], "size": 2, "side": "north edge", "letter": "A", "name": "north edge A (2 unseen)", "status": "open"}
+    south = {"id": "frontier-2", "kind": "frontier", "src": "map", "place": "room", "tile": [-5, 0], "cells": [[-5, 0], [-6, 0]], "size": 2, "side": "west edge", "letter": "B", "name": "west edge B (2 unseen)", "status": "open"}
+    mem.upsert("entities", north); mem.upsert("entities", south); world.focus_target = "thing:frontier-1"
+    rows = world.options({"screen": "world", "entities": []}, "room", {}, 2, targets=("thing:frontier-1",))
+    away_row = next(r for r in rows if r.get("action", {}).get("frontier") == "frontier-2")
+    toward_row = next(r for r in rows if r.get("action", {}).get("frontier") == "frontier-1")
+    assert any(n.startswith("away from north edge A") for n in away_row["notes"])
+    assert any(n.startswith("toward north edge A") for n in toward_row["notes"])
+    assert any("steps over walked ground" in n for n in away_row["notes"])
+
+def test_quest_distance_field_does_not_expand_through_goal_obstacle(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for x in range(-1, 6):
+        mem.upsert("tiles", {"id": f"room@{x},0", "place": "room", "x": x, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": None})
+    mem.upsert("entities", {"id": "crate", "place": "room", "tile": [2, 0], "kind": "furniture", "name": "crate", "src": "perception", "state": "remembered"})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    distances = world._quest_distances("room", {(0, 0)})
+    assert (1, 0) in distances and (3, 0) in distances and distances[(4, 0)] > 4
+
+def test_frontier_and_quest_routes_use_route_fallback_for_inferred_edge(tmp_path):
+    from agent.space import route
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for x in range(3):
+        mem.upsert("tiles", {"id": f"room@{x},0", "place": "room", "x": x, "y": 0, "floor": True, "blocked": ["UP", "RIGHT", "DOWN", "LEFT"] if x == 0 else [], "firm": [], "pushed": [], "exit": {"dir": "RIGHT", "src": "inferred"} if x == 0 else None})
+    mem.upsert("entities", {"id": "crate", "place": "room", "tile": [1, 0], "kind": "furniture", "name": "crate", "src": "perception", "state": "remembered"})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    expected = route(mem, "room", (0, 0), (2, 0))
+    assert expected == ["RIGHT", "RIGHT"]
+    assert world._routes_to("room", {(2, 0)})[(2, 0)] == expected
+    assert world._quest_distances("room", {(2, 0)})[(0, 0)] == 2
+
+def test_explore_way_in_note_only_without_a_spatial_quest_target(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    world = World(mem, 16); world.current_place, world.pos = "room", (0, 0)
+    front = {"id": "frontier-a", "kind": "frontier", "src": "map", "place": "room", "tile": [0, -2], "cells": [[0, -2]], "size": 1, "side": "north edge", "letter": "A", "name": "north edge A (1 unseen)"}
+    world._listed_frontiers = lambda place: [front]
+    world._routes_to = lambda place, goals: {(0, -2): ["UP", "UP"]}
+    world._way_in = lambda place: (0, 5)
+    per = {"screen": "world", "entities": []}
+    world.focus_target = "unexplored"
+    row = next(r for r in world.options(per, "room", {}, 2) if r["tool"] == "explore")
+    assert "away from where you came in" in row["notes"]
+    world.focus_target = "thing:frontier-a"
+    row = next(r for r in world.options(per, "room", {}, 2) if r["tool"] == "explore")
+    assert not any("where you came in" in n for n in row["notes"])
+
+
+def test_walked_ground_note_requires_four_steps_and_half_walked_cells(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for y in range(-1, -5, -1):
+        mem.upsert("tiles", {"id": f"room@0,{y}", "place": "room", "x": 0, "y": y, "floor": True, "walks": 1 if y == -1 else 0})
+    world = World(mem, 16); world.current_place, world.pos = "room", (0, 0)
+    front = {"id": "frontier-a", "kind": "frontier", "src": "map", "place": "room", "tile": [0, -4], "cells": [[0, -4]], "size": 1, "side": "north edge", "letter": "A", "name": "north edge A (1 unseen)"}
+    world._listed_frontiers = lambda place: [front]
+    world._routes_to = lambda place, goals: {(0, -4): ["UP"] * 4}
+    per = {"screen": "world", "entities": []}
+    row = next(r for r in world.options(per, "room", {}, 2) if r["tool"] == "explore")
+    assert not any("steps over walked ground" in n for n in row["notes"])
+    for y in (-2, -3, -4): mem.upsert("tiles", {**mem.get("tiles", f"room@0,{y}"), "walks": 1})
+    row = next(r for r in world.options(per, "room", {}, 2) if r["tool"] == "explore")
+    assert "4 of 4 steps over walked ground" in row["notes"]
+
+def test_learned_movement_outcome_labels(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    world = World(mem, 16)
+    mem.upsert("looks", {"id": "room@20,0", "place": "room", "x": 20, "y": 0, "look": "unresolved", "step": 1})
+    world.learn_outcomes([{"dir": "RIGHT", "shift": (-32, 0), "_tile": (19, 0)}], "room", 1, "world", "room")
+    assert mem.looks.outcomes("unresolved", "RIGHT") == {}
+    cases = [((0, 0), {"dir": "RIGHT", "shift": (-16, 0)}, "world", "room", "moved"),
+             ((3, 0), {"dir": "RIGHT", "shift": (0, 0)}, "world", "room", "blocked"),
+             ((5, 0), {"dir": "RIGHT", "shift": (-32, 0)}, "world", "room", "carried:2"),
+             ((8, 0), {"dir": "RIGHT", "shift": (-16, 0)}, "world", "other", "cut"),
+             ((11, 0), {"dir": "RIGHT", "shift": (-16, 0)}, "menu", "room", "encounter")]
+    for step, (start, move, screen, next_place, outcome) in enumerate(cases, 1):
+        target = (start[0] + 1, start[1]); mem.upsert("looks", {"id": f"room@{target[0]},{target[1]}", "place": "room", "x": target[0], "y": target[1], "look": f"look-{step}", "step": step})
+        fold(mem, "room", start, [move], 16, step)
+        world.learn_outcomes([move], "room", step, screen, next_place)
+        assert dict(mem.looks.outcomes(f"look-{step}", "RIGHT")) == {outcome: 1}
+    assert mem.looks.says("look-1") == "floor"
+
+def test_odometer_carry_needs_one_press_and_records_resolved_presses(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    for x in (1, 2): mem.upsert("looks", {"id": f"room@{x},0", "place": "room", "x": x, "y": 0, "look": f"look-{x}", "step": 1})
+    def fold_presses(presses, deltas):
+        world = World(mem, 16); world.pos = (0, 0)
+        segment = {"_screen": {"screen": "world"}, "_place": "room", "gap": False, "cut": None, "moves": deltas, "_presses": presses, "_bumps": []}
+        world._odometer_fold(segment, "room", 1)
+        world.learn_outcomes(presses, "room", 1, "world", "room")
+        return world
+    hop = {"dir": "RIGHT", "shift": (-32, 0), "at": 1}
+    hop_world = fold_presses([hop], [(2, -32, 0, False)])
+    assert hop_world.pos == (2, 0)
+    assert mem.get("tiles", "room@1,0") is None and mem.get("tiles", "room@2,0")["floor"] is True
+    assert dict(mem.looks.outcomes("look-1", "RIGHT")) == {"carried:2": 1}
+    two = [{"dir": "RIGHT", "shift": (-16, 0), "at": 1}, {"dir": "RIGHT", "shift": (-16, 0), "at": 3}]
+    two_world = fold_presses(two, [(2, -16, 0, False), (4, -16, 0, False)])
+    assert two_world.pos == (2, 0)
+    assert [mem.get("tiles", f"room@{x},0")["floor"] for x in range(3)] == [True, True, True]
+    assert dict(mem.looks.outcomes("look-1", "RIGHT")) == {"carried:2": 1, "moved": 1}
+    assert dict(mem.looks.outcomes("look-2", "RIGHT")) == {"moved": 1}
 
 def camera(seed=1):
     import numpy as np
@@ -242,6 +581,51 @@ def test_here_names_the_thing_that_leads_into_the_place(tmp_path):
     world = World(mem, 16)
 
     assert world.here("inside") == "Room with counters, entered through large house door"
+
+
+def test_here_reports_offset_from_latest_known_way_in_and_restores(tmp_path):
+    mem = Memory(tmp_path); place(mem, "source", "Source"); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "source@0,0", "place": "source", "x": 0, "y": 0, "exit": {"arrive": [-3, 0]}})
+    mem.upsert("crossings", {"id": "source@0,0>room", "n": 1, "last": 5})
+    world = World(mem, 16); world.current_place, world.pos = "room", (0, 0)
+
+    assert world.here("room") == "Room, now 3 right of where you came in"
+    restored = World(Memory(tmp_path), 16); restored.restore(world.state())
+    assert restored.here("room") == world.here("room")
+    world.pos = (-1, 0)
+    assert world.here("room") == "Room"
+    world.pos = (0, 0)
+    mem.upsert("crossings", {"id": "other@1,1>room", "n": 1, "last": 6})
+    mem.upsert("tiles", {"id": "other@1,1", "place": "other", "x": 1, "y": 1, "exit": None})
+    assert world.here("room") == "Room"
+    mem.unplaced = "room"
+    assert world.here("room") == "Room"
+
+
+def test_explore_options_note_direction_from_known_way_in_without_changing_labels(tmp_path, monkeypatch):
+    mem = Memory(tmp_path); place(mem, "source", "Source"); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "source@0,0", "place": "source", "x": 0, "y": 0, "exit": {"arrive": [-3, 0]}})
+    mem.upsert("crossings", {"id": "source@0,0>room", "n": 1, "last": 5})
+    mem.upsert("seen", {"id": "room", "cells": [], "open": ["2,0", "-2,0", "0,-2"]})
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": None, "step": 1})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    import agent.world as spatial
+    monkeypatch.setattr(spatial, "unexplored", lambda *_: {(-2, 0), (2, 0), (0, -2)})
+
+    rows = world.options({"screen": "world", "entities": []}, "room", {}, 6)
+    left = next(row for row in rows if row.get("action", {}).get("dir") == "LEFT")
+    right = next(row for row in rows if row.get("action", {}).get("dir") == "RIGHT")
+    up = next(row for row in rows if row.get("action", {}).get("dir") == "UP")
+    assert left["label"].startswith("explore ") and left["notes"].count("back toward where you came in") == 1
+    assert right["label"].startswith("explore ") and right["notes"].count("away from where you came in") == 1
+    assert up["notes"] == []
+    empty = Memory(tmp_path / "empty"); place(empty, "room", "Room")
+    empty.upsert("seen", {"id": "room", "cells": [], "open": ["2,0", "-2,0", "0,-2"]})
+    empty.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": None, "step": 1})
+    no_way_in = World(empty, 16); no_way_in.current_place, no_way_in.pos, no_way_in.size = "room", (0, 0), (160, 144)
+    rows = no_way_in.options({"screen": "world", "entities": []}, "room", {}, 6)
+    left = next(row for row in rows if row.get("action", {}).get("dir") == "LEFT")
+    assert left["notes"] == [] and left["label"].startswith("explore ")
 
 
 def test_here_says_when_the_place_is_unsettled(tmp_path):
@@ -1635,7 +2019,7 @@ def test_beyond_suffix_counts_in_words_and_drops_zero_parts():
 
 
 def test_view_exit_lines_say_status_and_the_dead_end_line_names_the_through_exit(tmp_path):
-    from tests.agent.test_options import chain  # rooms A - B - C; C has an unverified north exit
+    from tests.agent.fakes import chain  # rooms A - B - C; C has an unverified north exit
     mem = Memory(tmp_path); chain(mem)
     mem.upsert("tiles", {"id": "c@1,2", "place": "c", "x": 1, "y": 2, "floor": True, "blocked": ["UP", "DOWN", "LEFT", "RIGHT"], "pushed": [], "exit": None, "step": 1})
     entity(mem, "hatch", "exit: hatch", "c", [1, 2])
@@ -2467,3 +2851,21 @@ def test_travel_no_response_followed_by_dialogue_drops_evidence(tmp_path, monkey
     assert travel.status == "blocked" and travel.reason == "travel: leg 1 no response" and len(world._silent) == 1
     world.before({"screen": "dialogue", "entities": []}, "room", "room", (160, 144), 2)
     assert not world._silent and not any(row.get("silent") or row.get("blocked") or row.get("walled") for row in mem.rows("tiles"))
+
+
+def test_seen_rim_of_walkable_ground_is_a_frontier_and_a_rim_ring_splits_by_side(tmp_path):
+    from agent.world import frontier_cells, _side_regions
+    mem = Memory(tmp_path / "memory"); place(mem, "road", "Road")
+    mem.looks = Looks(tmp_path / "looks.jsonl", run="t")
+    for _ in range(3): mem.looks.add("ground", "UP:moved", "road", (0, 0), 1)
+    mem.looks.add("edge", "UP:blocked", "road", (0, 0), 1)
+    for y in range(3): mem.upsert("tiles", {"id": f"road@0,{y}", "place": "road", "x": 0, "y": y, "floor": True})
+    seen = {(x, y) for x in range(-1, 2) for y in range(-2, 3)}  # walked column x=0, y 0..2; seen one beyond on every side
+    mem.upsert("seen", {"id": "road", "cells": sorted(f"{x},{y}" for x, y in seen), "step": 1})
+    for x, y in seen: mem.upsert("looks", {"id": f"road@{x},{y}", "place": "road", "x": x, "y": y, "look": "ground" if y < 0 else "edge"})
+    cells = frontier_cells(mem, "road")
+    assert {(x, -2) for x in (-1, 0, 1)} <= cells  # seen ground at the far end of the corridor: the road may go on
+    assert not {(-1, 1), (1, 1)} & cells  # seen cells whose look was only ever blocked are not a way on
+    ring = {(0, -2), (0, 4), (2, 1), (-2, 1), (1, -1), (-1, -1), (1, 3), (-1, 3), (2, 0), (2, 2), (-2, 0), (-2, 2)}
+    sides = sorted(len(r) for r in _side_regions(ring, [(0, y) for y in range(3)]))
+    assert len(sides) >= 4 and sum(sides) == len(ring)  # one ring around the walked area becomes one frontier per side

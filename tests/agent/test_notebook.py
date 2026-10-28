@@ -19,7 +19,7 @@ def closed_setup():
     return [add("q"), {"op": "drop", "key": "q", "reason": "No longer needed"}]
 
 
-def test_status_is_optional_persisted_recent_first_and_inert_without_meters(tmp_path):
+def test_status_is_optional_persisted_recent_first_and_inert_without_fields(tmp_path):
     legacy = tmp_path / "legacy"
     legacy.mkdir()
     (legacy / "notebook.json").write_text('{"text": [], "quests": []}', encoding="utf-8")
@@ -33,9 +33,19 @@ def test_status_is_optional_persisted_recent_first_and_inert_without_meters(tmp_
     nb.status([{"name": "M2", "value": 9, "max": 10}], 4)
     line = "Status (last seen): M2 9/10 (step 4); M4 4/10 (step 3); M3 3/10 (step 3); M1 1/10 (step 3)"
     assert line in nb.render() and line in nb.render_focus(lambda ref: str(ref))
+    nb.status([{"name": "Health", "value": 56, "max": 100, "unit": "%"}], 5)
+    assert "Health 56% (step 5)" in nb.render() and "Health 56% (step 5)" in nb.render_focus(lambda ref: str(ref))
     loaded = notebook(tmp_path)
-    assert loaded.data["status"] == {name: {"value": value, "max": 10, "step": step}
-                                     for name, value, step in (("M0", 0, 3), ("M1", 1, 3), ("M3", 3, 3), ("M4", 4, 3), ("M2", 9, 4))}
+    assert loaded.data["status"] == ({name: {"value": value, "max": 10, "step": step}
+                                      for name, value, step in (("M0", 0, 3), ("M1", 1, 3), ("M3", 3, 3), ("M4", 4, 3), ("M2", 9, 4))}
+                                     | {"Health": {"value": 56, "max": 100, "step": 5, "unit": "%"}})
+
+
+def test_status_names_differing_only_in_case_are_one_entry(tmp_path):
+    nb = notebook(tmp_path)
+    nb.status([{"name": "Charmander HP", "value": 10, "max": 20}], 1)
+    nb.status([{"name": "CHARMANDER HP", "value": 12, "max": 20}], 2)
+    assert nb.data["status"] == {"CHARMANDER HP": {"value": 12, "max": 20, "step": 2}}
 
 
 CASES = [
@@ -565,3 +575,43 @@ def test_place_target_refused_where_you_are(tmp_path):
     assert nb.apply_ops([{"op": "target", "key": "q", "target": "place:here"}], 4)[0]["result"] == f"error: {here}"
     assert nb.data["quests"][0]["target"] == "place:there"
     assert nb.apply_ops([{"op": "target", "key": "q", "target": "place:elsewhere"}], 5)[0]["result"] == "ok"
+
+def test_frontier_targets_resolve_by_id_and_label_and_close_with_map_result(tmp_path):
+    frontiers = {"f1": {"id": "f1", "kind": "frontier", "src": "map", "name": "north edge A (2 unseen)", "status": "open", "continues": ["f2"]},
+                 "f2": {"id": "f2", "kind": "frontier", "src": "map", "name": "north edge B (3 unseen)", "status": "open"}}
+    refs = {"north edge A (2 unseen)": "thing:f1", "f1": "thing:f1"}
+    nb = notebook(tmp_path, ref=lambda target: refs.get(str(target), target if str(target).startswith("thing:") else None),
+                  canon=lambda target: target, label=lambda target: frontiers[str(target).partition(":")[2]]["name"],
+                  frontier_state=lambda target: frontiers.get(str(target).partition(":")[2]))
+    assert nb._resolve("f1") == "thing:f1"
+    assert nb._resolve("north edge A (2 unseen)") == "thing:f1"
+    nb.apply_ops([add("q", target="north edge A (2 unseen)")], 1, "")
+    nb.observe(2, "place:room")
+    frontiers["f1"].update(status="resolved", resolved_step=3)
+    closed = nb.observe(3, "place:room")
+    assert closed == ["q"] and nb.data["quests"][0]["reason"] == "explored"
+    assert "map continues at north edge B" in nb._evidence(nb.data["quests"][0])
+
+def test_notebook_resolves_frontier_with_world_id_and_exact_short_or_full_label(tmp_path):
+    from agent.memory import Memory
+    from agent.world import World
+    mem = Memory(tmp_path / "memory")
+    mem.upsert("places", {"id": "room", "name": "Room", "screen": "world", "state": "place", "first": 1, "last": 1, "edges": [], "visits": 1})
+    mem.upsert("entities", {"id": "frontier-1", "kind": "frontier", "src": "map", "place": "room", "tile": [0, -2], "cells": [[0, -2]], "size": 1, "side": "north edge", "letter": "B", "name": "north edge B (1 unseen)", "status": "open"})
+    world = World(mem, 16); world.current_place, world.pos = "room", (0, 0)
+    nb = Notebook(tmp_path / "notes", ref=world.ref, canon=world.canon, label=world.label,
+                  frontier_state=lambda ref: mem.get("entities", str(ref).partition(":")[2]))
+    expected = "thing:frontier-1"
+    assert [nb._resolve(value) for value in ("frontier-1", "thing:frontier-1", "North EDGE b", "north edge B (1 unseen)")] == [expected] * 4
+
+def test_frontier_quest_closes_when_entering_new_place_through_it(tmp_path):
+    frontiers = {"f1": {"id": "f1", "kind": "frontier", "src": "map", "name": "north edge A (2 unseen)", "status": "open"}}
+    nb = notebook(tmp_path, ref=lambda target: "thing:f1" if target == "north edge A (2 unseen)" else None,
+                  canon=lambda target: target, label=lambda target: "north edge A",
+                  frontier_state=lambda target: frontiers.get(str(target).partition(":")[2]),
+                  frontier_entered=lambda *args: True)
+    nb.observe(1, "place:room")
+    nb.apply_ops([add("q", target="north edge A (2 unseen)")], 2, "")
+    assert nb.observe(3, "place:new") == ["q"]
+    assert nb.data["quests"][0]["reason"] == "entered"
+    assert "entered north edge A" in nb._evidence(nb.data["quests"][0])

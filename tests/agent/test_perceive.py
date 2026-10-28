@@ -80,16 +80,16 @@ def test_dialogue_over_furniture_has_no_selectable_flags():
     assert all("selectable" not in e for e in out["entities"])
 
 
-def test_meters_are_optional_and_normalized():
+def test_fields_are_optional_and_normalized():
     from agent.perceive import normalize, SCHEMA
-    assert "meters" not in normalize({"text": ["plain screen"]})
-    assert SCHEMA["properties"]["meters"]["items"]["required"] == ["name", "value", "max"]
-    assert normalize({"text": ["HP: 2/ 21"], "meters": [{"name": " HP ", "value": 2, "max": 21}, {"name": "bad", "value": True, "max": 4}, {"name": "bad"}]})["meters"] == [{"name": "HP", "value": 2, "max": 21}]
+    assert "fields" not in normalize({"text": ["plain screen"]})
+    assert SCHEMA["properties"]["fields"]["items"]["required"] == ["owner", "label", "kind", "box"]
+    rows = [{"owner": " CHAMP ", "label": " HP ", "kind": "number", "value": "2/21", "box": [10, 20, 80, 40]}, {"owner": None, "label": "Health", "kind": "bar", "value": "90", "box": [100, 20, 200, 40]}, {"owner": None, "label": "bad", "kind": "number", "box": [5, 5, 5, 9]}]
+    assert normalize({"text": ["HP: 2/21"], "fields": rows})["fields"] == [{"owner": "CHAMP", "label": "HP", "kind": "number", "value": "2/21", "box": [.01, .02, .08, .04]}, {"owner": None, "label": "Health", "kind": "bar", "box": [.1, .02, .2, .04]}]
 
 
-def test_meters_need_their_digits_on_screen():
+def test_fields_need_printed_number_digits_and_valid_boxes():
     from agent.perceive import normalize
-    text = ["RATTATA :L3", "HP:", "CHARMANDER", "TYPE/ NORMAL 32/35", "16/ 19", "LEVEL 5"]
-    meters = [{"name": "Charmander HP", "value": 16, "max": 19}, {"name": "Rattata HP", "value": 1, "max": 7},
-              {"name": "Rattata HP", "value": 3, "max": 5}, {"name": "Level", "value": 5, "max": None}, {"name": "Gold", "value": 9, "max": None}]
-    assert normalize({"text": text, "meters": meters})["meters"] == [meters[0], meters[3]]  # a guessed bar value (1/7), 3/5 from "32/35", and an unprinted 9 are dropped
+    fields = [{"owner": "Charmander", "label": "HP", "kind": "number", "value": "16/19", "box": [1, 1, 10, 10]}, {"owner": "Rattata", "label": "HP", "kind": "bar", "value": "1/7", "box": [20, 1, 30, 10]}, {"owner": None, "label": "Level", "kind": "number", "value": "5", "box": [30, 1, 40, 10]}, {"owner": None, "label": "Gold", "kind": "number", "value": "9", "box": [40, 1, 50, 10]}]
+    result = normalize({"text": ["TYPE/NORMAL 32/35", "16/19", "LEVEL 5"], "fields": fields})["fields"]
+    assert [row.get("value") for row in result] == ["16/19", None, "5", None]

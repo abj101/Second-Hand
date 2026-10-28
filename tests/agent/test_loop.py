@@ -2,13 +2,14 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from agent.loop import Loop
+from agent.loop import Loop, field_readings
+from agent import loop as loop_module
+from PIL import Image
 from agent.memory import Memory
 from agent.notebook import Notebook
 from agent.space import mark_exit
-from tests.agent.fakes import GridEnv, StubModel
-from tests.agent.test_skills import Busy, short_settle
-from tests.agent.test_options import INPUTS, room
+from agent.skills import SkillResult
+from tests.agent.fakes import Busy, GridEnv, INPUTS, SavedEnv, StubModel, room, short_settle
 from agent.model import ModelUnavailable
 
 def reply(data): return type("Reply", (), {"data": data})()
@@ -205,7 +206,7 @@ def test_twenty_steps_have_contract_keys_and_reuse(tmp_path):
     from collections import deque
     class Roles(StubModel):
         def __init__(self):
-            observed = perception(); observed["meters"] = [{"name": "HP", "value": 5, "max": 20}]; observed["text"] = [*observed.get("text", []), "HP 5/20"]
+            observed = perception(); observed["fields"] = [{"owner": None, "label": "HP", "kind": "number", "value": "5/20", "box": [10, 10, 20, 20]}]; observed["text"] = [*observed.get("text", []), "HP 5/20"]
             super().__init__([]); self.replies = {"perceiver": deque([reply(observed), reply(perception())]),
                                                    "act": deque(act_reply(None) for _ in range(20))}
         def ask(self, *args, **kwargs):
@@ -518,7 +519,7 @@ def test_perceiver_guides_whole_name_entry(tmp_path):
     assert "visible editable text field with its on-screen keyboard" not in model.prompt
     assert "Previous-place memory is reference only" not in model.prompt
     assert 'List every visible passage (door, stairs, door mat, opening) as an entity named "exit: <what it is>"' in model.prompt
-    assert loop.prompt_version == "e5-perceiver-12"
+    assert loop.prompt_version == "e5-perceiver-13"
 
 def test_dialogue_opening_over_world_keeps_place(tmp_path, monkeypatch):
     from agent import loop as loop_module
@@ -901,40 +902,27 @@ def test_interact_without_place_change_contradicts_leads_to_only_when_complete(t
     assert len(relations) == 1 and relation["sup"] == 1 and relation["con"] == expected_con and relation["state"] == "live"
     assert relation["verb"] == "approach"
 
-def test_runner_press_exception_and_truncation(tmp_path, monkeypatch):
-    from scripts import run_agent
-    class Broken(GridEnv):
+def test_runner_press_exception_and_truncation(tmp_path, stub_runner):
+    class Broken(SavedEnv):
         def press(self,*a,**k): raise RuntimeError("focus lost")
-        def save(self,path): Path(path).write_text("state")
-        def close(self): pass
     model=StubModel([reply(perception()),reply({"i": 1, "why": "test"})]); model._post=lambda p: None
-    monkeypatch.setattr(run_agent,"PyBoyEnv",lambda *a,**k: Broken())
-    monkeypatch.setattr(run_agent,"find_rom",lambda:"rom")
-    monkeypatch.setattr(run_agent,"Ollama",lambda *a,**kw:model)
-    monkeypatch.setattr(run_agent,"_ledger",lambda *a:None)
-    monkeypatch.setattr(run_agent,"read",lambda env:{"map":1})
+    run_agent=stub_runner(Broken, model, read=lambda env:{"map":1})
     run=tmp_path/"run"
     assert run_agent.main(["--headless","--steps","1","--max-calls","5","--run",str(run)]) == 0
     assert (run/"checkpoint/000000/harness.json").exists()
     path=tmp_path/"rows.jsonl"; path.write_text('{"step":1}\n{"step":2}\n')
     run_agent._truncate(path,1); assert len(path.read_text().splitlines()) == 1
 
-def test_runner_call_cap_and_unavailable_checkpoint(tmp_path, monkeypatch):
-    from scripts import run_agent
-    class Saved(GridEnv):
-        def save(self,path): Path(path).write_text("state")
-        def close(self): pass
-    monkeypatch.setattr(run_agent,"PyBoyEnv",lambda *a,**k:Saved()); monkeypatch.setattr(run_agent,"find_rom",lambda:"rom")
-    monkeypatch.setattr(run_agent,"_ledger",lambda *a:None); monkeypatch.setattr(run_agent,"read",lambda env:{})
+def test_runner_call_cap_and_unavailable_checkpoint(tmp_path, stub_runner):
     class Posts(StubModel):
         def ask(self,*a,**k): self._post({}); return super().ask(*a,**k)
-    monkeypatch.setattr(run_agent,"Ollama",lambda *a,**k:model)
     model=Posts([reply(perception()),reply({"i": 1, "why": "test"})]); model._post=lambda p:None
+    run_agent=stub_runner(SavedEnv, model, read=lambda env:{})
     assert run_agent.main(["--headless","--steps","1","--max-calls","1","--run",str(tmp_path/"cap")]) == 3
     assert (tmp_path/"cap/checkpoint/000000/harness.json").exists()
     class Offline(StubModel):
         def ask(self,*a,**k): raise ModelUnavailable("offline")
-    model=Offline([]); model._post=lambda p:None; monkeypatch.setattr(run_agent,"Ollama",lambda *a,**k:model)
+    model=Offline([]); model._post=lambda p:None; stub_runner(model=model)
     assert run_agent.main(["--headless","--steps","1","--max-calls","5","--run",str(tmp_path/"offline")]) == 4
     assert (tmp_path/"offline/checkpoint/000000/harness.json").exists()
 
@@ -974,11 +962,7 @@ def test_stage_b_cap_override_keeps_phase_and_m1_limits(tmp_path, monkeypatch):
     with pytest.raises(run_agent.CallCap): run_agent._ledger(Path("runs/m1"),"b",300)
     assert json.loads(path.read_text()) == m1_exhausted
 
-def test_stage_b_override_reaches_invocation_guard(tmp_path, monkeypatch):
-    from scripts import run_agent
-    class Saved(GridEnv):
-        def save(self,path): Path(path).write_text("state")
-        def close(self): pass
+def test_stage_b_override_reaches_invocation_guard(tmp_path, monkeypatch, stub_runner):
     class Model(StubModel):
         def __init__(self): super().__init__([])
         def _post(self,payload): self.calls+=1
@@ -989,66 +973,48 @@ def test_stage_b_override_reaches_invocation_guard(tmp_path, monkeypatch):
             self.step_no+=1
             return {"step":self.step_no,"place":"","task":"","choice":{},"verdict":""}
         def state(self): return {"step":self.step_no}
-    monkeypatch.setattr(run_agent,"PyBoyEnv",lambda *a,**k:Saved()); monkeypatch.setattr(run_agent,"find_rom",lambda:"rom")
-    monkeypatch.setattr(run_agent,"Loop",ManyRequests); monkeypatch.setattr(run_agent,"read",lambda env:{})
-    monkeypatch.setattr(run_agent,"_ledger",lambda *a:None); monkeypatch.setattr(run_agent,"Ollama",lambda *a,**k:Model())
+    run_agent=stub_runner(SavedEnv, Model(), read=lambda env:{})
+    monkeypatch.setattr(run_agent,"Loop",ManyRequests)
     common=["--steps","1","--max-calls","300","--stage","b"]
     assert run_agent.main(["--headless",*common,"--run",str(tmp_path/"default")]) == 3
+    stub_runner(model=Model())
     assert run_agent.main(["--headless",*common,"--stage-b-cap","300","--run",str(tmp_path/"override")]) == 0
 
-def test_from_step_zero_rebuilds_boot_and_preserves_ledger(tmp_path, monkeypatch):
-    from scripts import run_agent
+def test_from_step_zero_rebuilds_boot_and_preserves_ledger(tmp_path, monkeypatch, stub_runner):
     monkeypatch.chdir(tmp_path); run=tmp_path/"runs/m1"; (run/"checkpoint/000025/memory").mkdir(parents=True)
     (run/"checkpoint/000025/harness.json").write_text('{"step":25}')
     (run/"memory").mkdir(); (run/"memory/places.jsonl").write_text('{"id":"old"}\n')
     for name in ("trace.jsonl","chooser.jsonl","calls.jsonl","truth.jsonl"): (run/name).write_text('{"step":25}\n')
     budget=tmp_path/"runs/e3_budget.json"; budget.parent.mkdir(exist_ok=True); budget.write_text('{"total":33,"m1":33,"smoke":0}')
-    class Saved(GridEnv):
-        def save(self,path): Path(path).write_text("state")
-        def close(self): pass
-    monkeypatch.setattr(run_agent,"PyBoyEnv",lambda *a,**k:Saved()); monkeypatch.setattr(run_agent,"find_rom",lambda:"rom")
-    monkeypatch.setattr(run_agent,"read",lambda env:{"map":1})
-    model=StubModel([reply(perception()),act_reply(None)]); model._post=lambda p:None; monkeypatch.setattr(run_agent,"Ollama",lambda *a,**k:model)
+    model=StubModel([reply(perception()),act_reply(None)]); model._post=lambda p:None
+    run_agent=stub_runner(SavedEnv, model, ledger=True, read=lambda env:{"map":1})
     assert run_agent.main(["--headless","--resume","--from-step","0","--steps","1","--max-calls","5","--run",str(run)]) == 0
     assert (run/"checkpoint/000000/harness.json").exists() and not (run/"checkpoint/000025").exists()
     assert not list((run/"checkpoint/000000/memory").glob("*.jsonl"))
     assert [json.loads(x)["step"] for x in (run/"trace.jsonl").read_text().splitlines()] == [1]
     assert json.loads(budget.read_text())["total"] == 33
 
-def test_resume_prunes_checkpoints_after_selected_step(tmp_path, monkeypatch):
-    from scripts import run_agent
+def test_resume_prunes_checkpoints_after_selected_step(tmp_path, monkeypatch, stub_runner):
     monkeypatch.chdir(tmp_path); run=tmp_path/"runs/m1"
     for n in (10,25):
         cp=run/f"checkpoint/{n:06d}"; (cp/"memory").mkdir(parents=True); (cp/"harness.json").write_text(json.dumps({"step":n,"place":None,"stuck":{}})); (cp/"pyboy.state").write_text("state")
     (run/"trace.jsonl").parent.mkdir(parents=True,exist_ok=True); (run/"trace.jsonl").write_text("".join(json.dumps({"step":n})+"\n" for n in range(1,26)))
-    class Saved(GridEnv):
-        def save(self,path): Path(path).write_text("state")
-        def close(self): pass
-    monkeypatch.setattr(run_agent,"PyBoyEnv",lambda *a,**k:Saved()); monkeypatch.setattr(run_agent,"find_rom",lambda:"rom"); monkeypatch.setattr(run_agent,"read",lambda env:{})
-    model=StubModel([reply(perception()),act_reply(None)]); model._post=lambda p:None; monkeypatch.setattr(run_agent,"Ollama",lambda *a,**k:model); monkeypatch.setattr(run_agent,"_ledger",lambda *a:None)
+    model=StubModel([reply(perception()),act_reply(None)]); model._post=lambda p:None
+    run_agent=stub_runner(SavedEnv, model, read=lambda env:{})
     assert run_agent.main(["--headless","--resume","--from-step","10","--steps","1","--max-calls","5","--run",str(run)]) == 0
     assert not (run/"checkpoint/000025").exists() and (run/"checkpoint/000011").exists()
     assert [json.loads(x)["step"] for x in (run/"trace.jsonl").read_text().splitlines()] == list(range(1,12))
 
-def test_keyboard_interrupt_writes_checkpoint(tmp_path, monkeypatch):
-    from scripts import run_agent
-    class Saved(GridEnv):
-        def save(self,path): Path(path).write_text("state")
-        def close(self): pass
+def test_keyboard_interrupt_writes_checkpoint(tmp_path, stub_runner):
     class Interrupted(StubModel):
         def ask(self,*a,**k): raise KeyboardInterrupt
-    monkeypatch.setattr(run_agent,"PyBoyEnv",lambda *a,**k:Saved()); monkeypatch.setattr(run_agent,"find_rom",lambda:"rom")
-    monkeypatch.setattr(run_agent,"read",lambda env:{}); model=Interrupted([]); model._post=lambda p:None
-    monkeypatch.setattr(run_agent,"Ollama",lambda *a,**k:model); monkeypatch.setattr(run_agent,"_ledger",lambda *a:None)
+    model=Interrupted([]); model._post=lambda p:None
+    run_agent=stub_runner(SavedEnv, model, read=lambda env:{})
     run=tmp_path/"interrupted"
     assert run_agent.main(["--headless","--steps","1","--max-calls","5","--run",str(run)]) == 0
     assert (run/"checkpoint/000000/harness.json").exists()
 
-def test_probe_stage_stops_at_thirty_invocations(tmp_path, monkeypatch):
-    from scripts import run_agent
-    class Saved(GridEnv):
-        def save(self, path): Path(path).write_text("state")
-        def close(self): pass
+def test_probe_stage_stops_at_thirty_invocations(tmp_path, monkeypatch, stub_runner):
     class Model(StubModel):
         def __init__(self): super().__init__([])
         def _post(self, payload): self.calls += 1
@@ -1060,17 +1026,12 @@ def test_probe_stage_stops_at_thirty_invocations(tmp_path, monkeypatch):
             return {"step": self.step_no, "place": "p", "task": "t", "choice": {}, "verdict": ""}
         def state(self): return {"step": self.step_no}
     ledger = []
-    monkeypatch.setattr(run_agent, "PyBoyEnv", lambda *a, **k: Saved()); monkeypatch.setattr(run_agent, "find_rom", lambda: "rom")
-    monkeypatch.setattr(run_agent, "Loop", ManyRequests); monkeypatch.setattr(run_agent, "read", lambda env: {"map": 1})
-    monkeypatch.setattr(run_agent, "_ledger", lambda *a: ledger.append(a)); monkeypatch.setattr(run_agent, "Ollama", lambda *a, **k: Model())
+    run_agent = stub_runner(SavedEnv, Model(), read=lambda env: {"map": 1})
+    monkeypatch.setattr(run_agent, "Loop", ManyRequests); monkeypatch.setattr(run_agent, "_ledger", lambda *a: ledger.append(a))
     assert run_agent.main(["--headless", "--steps", "1", "--max-calls", "100", "--stage", "p", "--run", str(tmp_path/"m1")]) == 3
     assert len(ledger) == 30
 
-def test_probe_stage_stops_after_reaching_town(tmp_path, monkeypatch):
-    from scripts import run_agent
-    class Saved(GridEnv):
-        def save(self, path): Path(path).write_text("state")
-        def close(self): pass
+def test_probe_stage_stops_after_reaching_town(tmp_path, monkeypatch, stub_runner):
     class OneStep:
         def __init__(self, env, model, mem, game, looks=None): self.env, self.mem, self.step_no = env, mem, 0
         def step(self): self.step_no += 1; return {"step": self.step_no, "place": "p", "task": "t", "choice": {}, "verdict": ""}
@@ -1078,12 +1039,11 @@ def test_probe_stage_stops_after_reaching_town(tmp_path, monkeypatch):
     steps = []
     class CountStep(OneStep):
         def step(self): steps.append(1); return super().step()
-    monkeypatch.setattr(run_agent, "PyBoyEnv", lambda *a, **k: Saved()); monkeypatch.setattr(run_agent, "find_rom", lambda: "rom")
-    monkeypatch.setattr(run_agent, "Loop", CountStep); monkeypatch.setattr(run_agent, "read", lambda env: {"map": 0})
-    monkeypatch.setattr(run_agent, "_ledger", lambda *a: pytest.fail("Town stop should precede any model call"))
     class Model(StubModel):
         def _post(self, payload): self.calls += 1
-    monkeypatch.setattr(run_agent, "Ollama", lambda *a, **k: Model([]))
+    run_agent = stub_runner(SavedEnv, Model([]), read=lambda env: {"map": 0})
+    monkeypatch.setattr(run_agent, "Loop", CountStep)
+    monkeypatch.setattr(run_agent, "_ledger", lambda *a: pytest.fail("Town stop should precede any model call"))
     run = tmp_path/"m1"
     assert run_agent.main(["--headless", "--steps", "15", "--max-calls", "30", "--stage", "p", "--run", str(run)]) == 0
     assert steps == [1] and json.loads((run/"checkpoint/000001/harness.json").read_text())["step"] == 1
@@ -2703,6 +2663,36 @@ def test_unexplored_closes_on_new_ground_only_half_a_screen_beyond_old_ground(tm
     assert loop._ground_far("place:map", 10)  # New ground is far from each tile, despite sitting inside their bounding box.
 
 
+def test_unexplored_closure_names_new_ground_offset_but_keeps_reached_reason(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.upsert("places", {"id": "map", "name": "Map", "screen": "world", "state": "place", "first": 12, "last": 12, "edges": [], "visits": 1})
+    mem.upsert("tiles", {"id": "source@0,0", "place": "source", "x": 0, "y": 0, "exit": {"arrive": [-3, 0]}})
+    mem.upsert("crossings", {"id": "source@0,0>map", "n": 1, "last": 11})
+    loop = Loop(GridEnv(), StubModel([]), mem, "grid"); loop.world.current_place, loop.world.pos = "map", (0, 0)
+    loop.notebook.apply_ops([{"op": "add", "key": "q", "text": "Explore", "why": "Explore", "target": "unexplored"}], 10)
+
+    closed = loop.notebook.observe(12, "place:map")
+    loop._closed(closed, 12)
+
+    assert loop.notebook.data["quests"][0]["reason"] == "reached"
+    assert loop.events[-1]["text"] == "quest q closed: reached new ground 3 right of where you came in into Map"
+    loop.events = []
+    loop._closed(["ordinary"], 13)
+    assert loop.events[-1]["text"] == "quest ordinary closed"
+
+
+
+def test_closed_frontier_event_names_continuation_through_loop(tmp_path):
+    mem = Memory(tmp_path / "memory")
+    mem.upsert("places", {"id": "room", "name": "Room", "screen": "world", "state": "place", "first": 1, "last": 1, "edges": [], "visits": 1})
+    for x in range(4): mem.upsert("tiles", {"id": f"room@{x},0", "place": "room", "x": x, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": None})
+    mem.upsert("entities", {"id": "frontier-a", "kind": "frontier", "src": "map", "place": "room", "tile": [0, 0], "cells": [[0, 0]], "size": 1, "side": "north edge", "letter": "A", "name": "north edge A (1 unseen)", "status": "resolved", "continues": ["frontier-b"]})
+    mem.upsert("entities", {"id": "frontier-b", "kind": "frontier", "src": "map", "place": "room", "tile": [3, 0], "cells": [[3, 0]], "size": 1, "side": "north edge", "letter": "B", "name": "north edge B (1 unseen)", "status": "open"})
+    loop = Loop(GridEnv(), StubModel([]), mem, "grid")
+    loop.notebook.apply_ops([{"op": "add", "key": "q", "text": "Explore edge", "why": "map remains", "target": "thing:frontier-a"}], 1)
+    loop.notebook.data["quests"][0].update(status="done", reason="explored", by="observe")
+    loop._closed(["q"], 2)
+    assert loop.events[-1]["text"] == "quest q closed: north edge A (1 unseen) explored; map continues at north edge B (1 unseen), 3 further"
+
 def test_unflagged_text_is_kept_without_a_plan_and_dialogue_flag_survives_flush(tmp_path):
     loop = Loop(GridEnv(), StubModel([]), Memory(tmp_path / "memory"), "grid")
     loop.notebook.data["quests"] = [{"key": "q", "text": "Find path", "status": "open"}]
@@ -2718,7 +2708,7 @@ def test_unflagged_text_is_kept_without_a_plan_and_dialogue_flag_survives_flush(
     assert "A guide speaks." in loop._plan_trigger({"screen": "world"})
 
 
-def test_captured_act_prompt_contains_status_meter(tmp_path):
+def test_captured_act_prompt_contains_status_field(tmp_path):
     from agent.act import act
 
     class Capture(StubModel):
@@ -2727,7 +2717,71 @@ def test_captured_act_prompt_contains_status_meter(tmp_path):
             return reply({"i": 1, "why": "Recorded status."})
 
     model, nb = Capture([]), Notebook(tmp_path / "memory")
-    nb.status([{"name": "CHAMP HP", "value": 2, "max": 21}], 262)
+    nb.status([{"name": "CHAMP HP", "value": 56, "max": 100, "unit": "%"}], 262)
     act(model, {"screen": "battle", "text": []}, nb.render_focus(lambda ref: str(ref), recent=[]),
         [{"n": 1, "label": "Wait", "action": None, "tool": "approach"}], [], "")
-    assert "Status (last seen): CHAMP HP 2/21 (step 262)" in model.prompt
+    assert "Status (last seen): CHAMP HP 56% (step 262)" in model.prompt
+
+
+def _outlined_bar(fill):
+    """A 48px bar (x 31-78, rows 20-23) whose interior is green up to `fill` px, then white."""
+    image = Image.new("RGB", (120, 80), "white")
+    for x in range(31, 79):
+        image.putpixel((x, 20), (0, 0, 0)); image.putpixel((x, 23), (0, 0, 0))
+        for y in (21, 22): image.putpixel((x, y), (0, 180, 0) if x < 31 + fill else (255, 255, 255))
+    for y in (21, 22):
+        image.putpixel((30, y), (0, 0, 0)); image.putpixel((79, y), (0, 0, 0))
+    return image
+
+
+def test_printed_fraction_contradicting_its_owners_bar_is_dropped():
+    box = (18 / 120, 8 / 80, 93 / 120, 45 / 80)
+    fields = [
+        {"kind": "bar", "owner": "Foe", "label": "HP", "box": box},
+        {"kind": "number", "owner": "FOE", "label": "HP", "box": box, "value": "27/35"},
+        {"kind": "number", "owner": "FOE", "label": "HP", "box": box, "value": "5/10"},
+        {"kind": "number", "owner": "FOE", "label": "HP", "box": box, "value": "43/100"},
+        {"kind": "number", "owner": "FOE", "label": "HP", "box": box, "value": "48/100"},
+        {"kind": "number", "owner": "Ally", "label": "HP", "box": box, "value": "7/21"},
+    ]
+    assert field_readings(fields, _outlined_bar(24)) == [
+        {"name": "Foe HP", "value": 50, "max": 100, "unit": "%"},
+        {"name": "FOE HP", "value": 5, "max": 10},
+        {"name": "FOE HP", "value": 48, "max": 100},
+        {"name": "Ally HP", "value": 7, "max": 21},
+    ]
+
+
+def test_remembered_menu_path_executes_second_select_after_pixel_match(tmp_path, monkeypatch):
+    loop = Loop.__new__(Loop); loop.mem = Memory(tmp_path / "memory"); loop.env = object()
+    loop.mem.upsert("screens", {"id": "menu|second", "screen": "menu"})
+    frame = Image.new("RGB", (16, 16), "black")
+    reference = tmp_path / "frames" / "saved.png"; reference.parent.mkdir(); frame.save(reference)
+    first = SkillResult("done", "", 1, 0, frame, frame, (0, 0), False)
+    path = {"snapshot": "frames/saved.png", "screen": "menu|second", "screen_kind": "menu", "second": "go", "targets": [{"name": "go", "at": [.5, .5], "selectable": True, "highlighted": True}]}
+    calls = []
+    second = SkillResult("done", "", 1, 0, frame, frame, (0, 0), False)
+    monkeypatch.setattr(loop_module, "run_affordance", lambda ctx, aff, per: calls.append((aff, per)) or second)
+    monkeypatch.setattr(loop_module, "wait_settled", lambda env: SimpleNamespace(frame=frame, frame_stamp=None))
+    result, settled = loop._menu_path(first, path, SimpleNamespace(tile_px=16), SimpleNamespace(frame=frame))
+    assert calls[0][0]["target"] == "go" and calls[0][1]["screen"] == "menu"
+    assert result.inputs == 2 and result.status == "done" and settled.frame is frame
+
+
+def test_remembered_menu_path_stops_when_intermediate_pixels_do_not_match(tmp_path, monkeypatch):
+    loop = Loop.__new__(Loop); loop.mem = Memory(tmp_path / "memory"); loop.env = object()
+    frame = Image.new("RGB", (16, 16), "white")
+    reference = tmp_path / "frames" / "saved.png"; reference.parent.mkdir(); Image.new("RGB", (16, 16), "black").save(reference)
+    first = SkillResult("done", "", 1, 0, frame, frame, (0, 0), False)
+    path = {"snapshot": "frames/saved.png", "screen": "menu|second", "screen_kind": "menu", "second": "go", "targets": [{"name": "go", "at": [.5, .5], "selectable": True, "highlighted": True}]}
+    monkeypatch.setattr(loop_module, "run_affordance", lambda *args, **kwargs: pytest.fail("second select must stop after pixel mismatch"))
+    result, settled = loop._menu_path(first, path, SimpleNamespace(tile_px=16), SimpleNamespace(frame=frame))
+    assert result.inputs == 1 and result.status == "done" and settled.frame is frame
+
+
+def test_restored_loop_resolves_map_handles_before_the_next_observation(tmp_path, monkeypatch):
+    short_settle(monkeypatch)
+    loop = Loop(GridEnv(), StubModel([reply(perception()), act_reply(None), reply(perception())]), Memory(tmp_path / "memory"), "grid")
+    loop.step()
+    resumed = Loop(GridEnv(), StubModel([]), loop.mem, "grid"); resumed.restore(loop.state())
+    assert resumed.place and resumed.world.current_place == resumed.place

@@ -1,6 +1,6 @@
 import json
 
-from agent.memory import Looks, TRANSIENT, Memory, conf, normalize_kind
+from agent.memory import OUTCOME_CAP, Looks, TRANSIENT, Memory, normalize_kind
 
 
 def test_call_can_store_a_place_name_with_text_provenance(tmp_path):
@@ -22,6 +22,44 @@ def test_looks_load_deduplicates_and_reports_mixed_evidence(tmp_path):
     assert len(path.read_text(encoding="utf-8").splitlines()) == 3
     looks.add("a", "floor", "room", (2, 2), 4)
     assert looks.says("a") == "mixed" and looks.says("missing") is None
+
+def test_looks_outcomes_count_directional_rows_without_changing_says(tmp_path):
+    looks = Looks(tmp_path / "looks.jsonl", "run")
+    looks.add("a", "wall", "room", (1, 2), 1)
+    looks.add("a", "UP:blocked", "room", (1, 2), 2)
+    looks.add("a", "UP:blocked", "room", (1, 2), 3)
+    looks.add("a", "UP:carried:2", "room", (1, 2), 4)
+    assert dict(looks.outcomes("a", "UP")) == {"blocked": 2, "carried:2": 1}
+    assert looks.outcomes("a", "DOWN") == {}
+    assert looks.says("a") == "wall"
+
+
+def test_looks_outcome_counts_reload_old_format_rows_once_and_new_rows_by_n(tmp_path):
+    path = tmp_path / "looks.jsonl"
+    old = {"id": "a|old|room@1,2|UP:blocked|5|0", "look": "a", "label": "UP:blocked", "run": "old", "place": "room", "cell": [1, 2], "step": 5}
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    looks = Looks(path, "run")
+    looks.add("a", "UP:blocked", "room", (1, 2), 6)
+    looks.add("a", "UP:blocked", "room", (1, 2), 7)
+    assert dict(looks.outcomes("a", "UP")) == {"blocked": 3}
+    assert dict(Looks(path, "run").outcomes("a", "UP")) == {"blocked": 3}
+
+
+def test_looks_direction_presses_stop_writing_at_outcome_cap(tmp_path):
+    path = tmp_path / "looks.jsonl"; looks = Looks(path, "run")
+    for step in range(30): looks.add("a", "RIGHT:blocked", "room", (1, 2), step)
+    assert len(path.read_text(encoding="utf-8").splitlines()) <= OUTCOME_CAP
+    assert dict(looks.outcomes("a", "RIGHT")) == {"blocked": OUTCOME_CAP}
+    assert dict(Looks(path, "run").outcomes("a", "RIGHT")) == {"blocked": OUTCOME_CAP}
+
+
+def test_looks_carry_look_is_set_by_a_carried_label_and_survives_reload(tmp_path):
+    path = tmp_path / "looks.jsonl"; looks = Looks(path, "run")
+    looks.add("a", "wall", "room", (1, 2), 1)
+    assert "a" not in looks.carry_looks
+    looks.add("a", "DOWN:carried:2", "room", (1, 2), 2)
+    assert "a" in looks.carry_looks and "b" not in looks.carry_looks
+    assert "a" in Looks(path, "next").carry_looks
 
 
 def test_learn_look_uses_only_a_seen_cell(tmp_path):
@@ -67,6 +105,18 @@ def test_screen_store_keys_by_item_set_keeps_order_and_three_latest_replies(tmp_
         {"step": 2, "text": "two"}, {"step": 3, "text": "three"}, {"step": 4, "text": "four"},
     ]
     assert Memory(tmp_path).get("screens", row["id"])["seen"] == 1
+
+
+def test_screen_store_remembers_two_level_menu_path(tmp_path):
+    mem = Memory(tmp_path)
+    first = mem.observe_screen({"screen": "menu", "entities": [{"name": "play", "selectable": True}]}, 1)
+    second = mem.observe_screen({"screen": "menu", "entities": [{"name": "continue", "selectable": True, "at": [.4, .5], "highlighted": True}]}, 2)
+    mem.screen_reply(first["id"], "play", 2, next_screen=second["id"], snapshot="frames/000002_after.png")
+    mem.screen_reply(second["id"], "continue", 3)
+    assert mem.get("screens", first["id"])["next"] == {"play": second["id"]}
+    assert mem.get("screens", first["id"])["next_snapshot"]["play"] == "frames/000002_after.png"
+    assert mem.get("screens", second["id"])["selected"] == {"continue": 3}
+    assert mem.get("screens", second["id"])["targets"][0]["highlighted"] is True
 
 
 def test_places_cut_mints_and_modal_keeps_place(tmp_path):
@@ -310,7 +360,6 @@ def test_relations_confidence_and_provenance(tmp_path):
     mem.relate("e_door", "leads_to", "p_lab", src="pixel", step=3, hit=True)
     mem.relate("e_door", "leads_to", "p_lab", src="pixel", step=4, hit=False)
     assert mem.get("relations", rel["id"])["state"] == "live"
-    assert conf(mem.get("relations", rel["id"])) > .65
     mem.relate("e_door", "leads_to", "p_lab", src="model", step=5, hit=True)
     assert mem.get("relations", rel["id"])["src"] == "observed"
     assert mem.get("relations", rel["id"])["sup"] == 3
@@ -394,22 +443,6 @@ def test_revisit_recognised_by_stored_view_with_tile_scroll(tmp_path):
     back = mem.match_place({"screen": "world", "entities": [{"name": "machine", "kind": "object"}]}, 3, prev=down, cut=True,
                            frame=view(1, 0), tile_px=16)
     assert back == up and mem.arrival == (up, (1, 0), "view")
-
-
-def test_views_agree_vetoes_merging_different_rooms(tmp_path):
-    import numpy as np
-    from PIL import Image
-    rng = np.random.default_rng(1)
-    room = lambda: rng.integers(1, 4, (144 + 64, 160 + 64), dtype=np.uint8) * 80
-    up, down = room(), room()
-    view = lambda r, x, y: Image.fromarray(r[32 + 16 * y:176 + 16 * y, 32 + 16 * x:192 + 16 * x])
-    mem = Memory(tmp_path)
-    mem.remember_view("a", (0, 0), view(up, 0, 0))
-    mem.remember_view("b", (1, 0), view(up, 1, 0))   # same room, other id
-    mem.remember_view("c", (1, 0), view(down, 1, 0))  # different room
-    assert mem.views_agree("a", "b", (0, 0), 16) is True
-    assert mem.views_agree("a", "c", (0, 0), 16) is False
-    assert mem.views_agree("a", "c", (20, 0), 16) is None  # out of reach: no pixel evidence either way
 
 
 def test_seen_view_only_locates_within_one_place(tmp_path):

@@ -11,7 +11,7 @@ def _refs(value):
 
 
 class Notebook:
-    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None, name=None, place_first=None, ground_far=None) -> None:
+    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None, name=None, place_first=None, ground_far=None, frontier_state=None, frontier_entered=None) -> None:
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
         self.file, self.history = root / "notebook.json", root / "notebook.history"
@@ -23,6 +23,8 @@ class Notebook:
         self.name = name or (lambda ident, text, key, step: None)  # applies a name the planner read in game text
         self.place_first = place_first or (lambda place: None)
         self.ground_far = ground_far or (lambda place, since: False)
+        self.frontier_state = frontier_state or (lambda ref: None)
+        self.frontier_entered = frontier_entered or (lambda ref, prev, here, step: False)
         try:
             loaded = json.loads(self.file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -48,18 +50,20 @@ class Notebook:
         return next((q for q in self.data["quests"] if q.get("status") == "open"), None)
 
     def status(self, meters, step):
+        # stale readings stay visible after a screen changes; add expiry only if they mislead.
         if not isinstance(meters, list): return
         valid = []
         for meter in meters:
             if not isinstance(meter, dict) or not isinstance(meter.get("name"), str) or not meter["name"].strip(): continue
             name, value, maximum = meter["name"].strip(), meter.get("value"), meter.get("max")
             if isinstance(value, bool) or not isinstance(value, (int, float)) or (maximum is not None and (isinstance(maximum, bool) or not isinstance(maximum, (int, float)))): continue
-            valid.append((name, value, maximum))
+            unit = meter.get("unit") if meter.get("unit") == "%" else None
+            valid.append((name, value, maximum, unit))
         if not valid: return
         latest = self.data.setdefault("status", {})
-        for name, value, maximum in valid:
-            latest.pop(name, None)
-            latest[name] = {"value": value, "max": maximum, "step": step}
+        for name, value, maximum, unit in valid:
+            for old in [key for key in latest if key.casefold() == name.casefold()]: latest.pop(old)
+            latest[name] = {"value": value, "max": maximum, "step": step, **({"unit": unit} if unit else {})}
         self._save([{"step": step, "op": "status", "value": latest}])
 
     def _known_key(self, key):
@@ -210,6 +214,12 @@ class Notebook:
                     closed.append(quest["key"]); events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
                 # any newly minted place satisfies this target; add a directional frontier only if quests need precision.
                 continue
+            if target.startswith("thing:") and (frontier := self.frontier_state(target)) and frontier.get("kind") == "frontier" and frontier.get("src") == "map":
+                reason = "explored" if frontier.get("status") == "resolved" and frontier.get("resolved_step", step) >= since else "entered" if here and prev != here and self.frontier_entered(target, prev, here, step) else None
+                if reason:
+                    quest.update(status="done", closed=step, reason=reason, by="observe")
+                    closed.append(quest["key"]); events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
+                continue
             if target.partition(":")[0] != "place": continue
             if (type(since) is int and step < since) or prev == here or here != self.canon(target): continue
             quest.update(status="done", closed=step, reason="reached", by="observe")
@@ -272,6 +282,11 @@ class Notebook:
         if q.get("by") != "observe" or not target:
             return q.get("reason", "")
         if target == "unexplored": return "reached a place you have not been before"
+        if target.startswith("thing:") and (frontier := self.frontier_state(target)) and frontier.get("kind") == "frontier" and frontier.get("src") == "map":
+            if q.get("reason") == "entered": return f"entered {self.label(target)}"
+            next_rows = [self.frontier_state(f"thing:{ident}") for ident in frontier.get("continues", [])]
+            labels = [self.label(f"thing:{row['id']}") for row in next_rows if row]
+            return f"{self.label(target)} explored" + (f"; map continues at {', '.join(labels)}" if labels else "")
         if target.startswith("place:"): return f"reached {self.label(target)}"
         if q.get("reason") == "crossed" and self.is_exit(target): return f"went through {self.label(target)}"
         if q.get("reason") == "entered":
@@ -300,7 +315,7 @@ class Notebook:
         lines.extend(f"- {row.get('op')} {row.get('key')}: {row.get('result')}" for row in last.get("results", []))
         lines.extend(["Your last why:", str(last.get("why", "")), "Open quests (first is worked on now):"])
         status = list(d.get("status", {}).items())[-4:][::-1]
-        if status: lines.append("Status (last seen): " + "; ".join(f"{name} {row['value']}/{row['max']} (step {row['step']})" if row.get("max") is not None else f"{name} {row['value']} (step {row['step']})" for name, row in status))
+        if status: lines.append("Status (last seen): " + "; ".join(f"{name} {row['value']}{row.get('unit') or ('/' + str(row.get('max')) if row.get('max') is not None else '')} (step {row['step']})" for name, row in status))
         for q in open_quests:
             target = f" [target: {self.label(q['target'])}]" if q.get("target") else ""
             lines.append(f"- {q['key']}: {q['text']}{target}")
@@ -326,7 +341,7 @@ class Notebook:
         quest = self.focused_quest()
         lines = []
         status = list(self.data.get("status", {}).items())[-4:][::-1]
-        if status: lines.append("Status (last seen): " + "; ".join(f"{name} {row['value']}/{row['max']} (step {row['step']})" if row.get("max") is not None else f"{name} {row['value']} (step {row['step']})" for name, row in status))
+        if status: lines.append("Status (last seen): " + "; ".join(f"{name} {row['value']}{row.get('unit') or ('/' + str(row.get('max')) if row.get('max') is not None else '')} (step {row['step']})" for name, row in status))
         if quest:
             target = quest.get("target")
             done_when = ""

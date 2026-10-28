@@ -37,8 +37,8 @@ List every visible passage (door, stairs, door mat, opening) as an entity named 
 - Set "selectable": true only for an item the player can choose right now in a menu, list, or yes/no prompt, and set "highlighted": true only for the selectable item currently under the cursor; omit scenery, characters, objects behind dialogue box, text, and cursors."""
 
 _POINT = {"type": "array", "items": {"type": "number"}}
-METERS_SENTENCE = '- "meters": every labelled gauge or counter on screen that measures something about a character or the player (a bar or "value/max" numbers), with its owner and label as name, e.g. {"name": "<owner> <label>", "value": 7, "max": 20}; [] when none.'
-PROMPT += "\n" + METERS_SENTENCE
+_BOX = {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
+PROMPT += '\n- "fields": every on-screen readout measures something (a bar or gauge, "value/max" or single number, counter), {"owner": printed name belongs or null, "label": printed label or two-word description, "kind": "bar" or "number", "value": digits exactly printed (numbers only; omit bars), "box": [x0, y0, x1, y1] tightly around readout on 0-1000 grid}; [] none.'
 
 SCHEMA = {
     "type": "object",
@@ -46,9 +46,9 @@ SCHEMA = {
         "screen": {"type": "string", "enum": ["world", "dialogue", "menu", "keyboard", "battle", "title", "other"]},
         "place": {"type": ["string", "null"]},
         "text": {"type": "array", "items": {"type": "string"}},
-        "meters": {"type": "array", "items": {"type": "object", "properties": {
-            "name": {"type": "string"}, "value": {"type": "number"}, "max": {"type": ["number", "null"]}},
-            "required": ["name", "value", "max"]}},
+"fields": {"type": "array", "items": {"type": "object", "properties": {
+"owner": {"type": ["string", "null"]}, "label": {"type": "string"}, "kind": {"type": "string", "enum": ["bar", "number"]}, "value": {"type": "string"}, "box": _BOX},
+"required": ["owner", "label", "kind", "box"]}},
         "entities": {"type": "array", "items": {"type": "object", "properties": {
             "kind": {"type": "string"}, "name": {"type": "string"}, "at": _POINT, "placement": {"type": "string", "enum": list(PLACEMENTS)}, "selectable": {"type": "boolean"}, "highlighted": {"type": "boolean"}},
             "required": ["kind", "name", "at"]}},
@@ -77,26 +77,31 @@ def _point(value) -> list[float] | None:
     return [min(max(x / 1000, 0.0), 1.0), min(max(y / 1000, 0.0), 1.0)]
 
 
-def _printed(meter, text: str) -> bool:  # a meter counts only when its digits appear in the screen's text: a bar without numbers or a guess is dropped
-    number = lambda v: rf"(?<![\d.]){re.escape(f'{v:g}')}(?![\d.])"
-    return re.search(number(meter["value"]) + (rf"\s*/\s*{number(meter['max'])}" if meter["max"] is not None else ""), text) is not None
+def _printed(value, text: str) -> bool:
+    return isinstance(value, str) and re.search(r"(?<!\d)" + re.escape(value.strip()).replace("/", r"\s*/\s*") + r"(?!\d)", text) is not None
 
 
 def normalize(data: dict | None) -> dict:
-    """Model JSON -> screen fractions; drops rows without a usable point. Never raises on bad output."""
+    """Model JSON -> screen fractions; drops rows without usable point. Never raises on bad output."""
     data = data or {}
     text = data.get("text") or []
-    if isinstance(text, str): text = text.splitlines()  # Gemma sometimes ignores the array schema
+    if isinstance(text, str): text = text.splitlines()
     screen = data.get("screen")
-    out = {"screen": screen if screen in ("world", "dialogue", "menu", "keyboard", "battle", "title", "other") else "other", "text": [str(t) for t in text if t],
-           "entities": [], **({"place": data["place"].strip()[:40]} if isinstance(data.get("place"), str) and data["place"].strip() else {})}
-    meters = data.get("meters")
-    if isinstance(meters, list):
-        out["meters"] = [{"name": m["name"].strip(), "value": m["value"], "max": m["max"]} for m in meters
-                          if isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"].strip()
-                          and isinstance(m.get("value"), (int, float)) and not isinstance(m["value"], bool)
-                          and "max" in m and (m["max"] is None or isinstance(m["max"], (int, float)) and not isinstance(m["max"], bool))
-                          and _printed(m, " ".join(out["text"]))]
+    out = {"screen": screen if screen in ("world", "dialogue", "menu", "keyboard", "battle", "title", "other") else "other", "text": [str(t) for t in text if t], "entities": [], **({"place": data["place"].strip()[:40]} if isinstance(data.get("place"), str) and data["place"].strip() else {})}
+    fields = data.get("fields")
+    if isinstance(fields, list):
+        out["fields"] = []
+        for field in fields:
+            if not isinstance(field, dict) or field.get("kind") not in ("bar", "number") or not isinstance(field.get("label"), str): continue
+            box = field.get("box")
+            if not isinstance(box, (list, tuple)) or len(box) != 4: continue
+            try: x0, y0, x1, y1 = (float(v) for v in box)
+            except (TypeError, ValueError): continue
+            if not 0 <= x0 < x1 <= 1000 or not 0 <= y0 < y1 <= 1000: continue
+            row = {"owner": field["owner"].strip() if isinstance(field.get("owner"), str) and field["owner"].strip() else None, "label": field["label"].strip()[:80], "kind": field["kind"], "box": [x0 / 1000, y0 / 1000, x1 / 1000, y1 / 1000]}
+            value = field.get("value")
+            if field["kind"] == "number" and isinstance(value, str) and re.fullmatch(r"\d+(?:\s*/\s*\d+)?", value.strip()) and _printed(value, " ".join(out["text"])): row["value"] = value.strip()
+            out["fields"].append(row)
     for e in data.get("entities") or []:
         if isinstance(e, dict) and (at := _point(e.get("at"))):
             out["entities"].append({"kind": str(e.get("kind") or ""), "name": str(e.get("name") or ""), "at": at,

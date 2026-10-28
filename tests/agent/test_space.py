@@ -1,7 +1,7 @@
 import pytest
 
 from agent.memory import Looks, Memory
-from agent.space import DIRS, exit_to, fold, frontier, mark_exit, outward, route, tile_of, walls_written
+from agent.space import DIRS, exit_to, fold, frontier, mark_exit, outward, route, route_refuses, tile_of, walls_written
 from agent.world import World
 
 
@@ -40,7 +40,7 @@ def test_tile_of(tmp_path):
 def test_fold_walk_blocked_and_none(tmp_path):
     mem = Memory(tmp_path)
     assert fold(mem, "hall", (0, 0), [("RIGHT", (-48, 0)), ("RIGHT", (0, 0)), None], 16, 4) == (3, 0)
-    assert [mem.get("tiles", f"hall@{x},0")["floor"] for x in range(4)] == [True] * 4
+    assert [mem.get("tiles", f"hall@{x},0") and mem.get("tiles", f"hall@{x},0")["floor"] for x in range(4)] == [None, None, None, True]
     assert mem.get("tiles", "hall@3,0")["blocked"] == ["RIGHT"]
     blank = Memory(tmp_path / "blank")
     fold(blank, "hall", (0, 0), [None], 16, 1)
@@ -49,6 +49,64 @@ def test_fold_walk_blocked_and_none(tmp_path):
     lines = (tmp_path / "blank" / "tiles.jsonl").read_text().splitlines()
     fold(blank, "hall", (0, 0), [("RIGHT", (0, 0))], 16, 2)
     assert len((tmp_path / "blank" / "tiles.jsonl").read_text().splitlines()) == len(lines)
+
+def test_fold_records_each_normal_resolved_landing(tmp_path):
+    mem = Memory(tmp_path)
+    fold(mem, "hall", (0, 0), [{"dir": "RIGHT", "shift": (-16, 0)}], 16, 2)
+    assert (mem.get("tiles", "hall@1,0")["walks"], mem.get("tiles", "hall@1,0")["walked"]) == (1, 2)
+    fold(mem, "hall", (1, 0), [{"dir": "RIGHT", "shift": (-16, 0)}], 16, 3)
+    assert mem.get("tiles", "hall@1,0")["walks"] == 1
+    assert (mem.get("tiles", "hall@2,0")["walks"], mem.get("tiles", "hall@2,0")["walked"]) == (1, 3)
+
+def test_fold_carry_only_confirms_landing_cell(tmp_path):
+    mem = Memory(tmp_path)
+    assert fold(mem, "hall", (0, 0), [("RIGHT", (-32, 0))], 16, 1) == (2, 0)
+    assert mem.get("tiles", "hall@0,0") is None
+    assert mem.get("tiles", "hall@1,0") is None
+    assert mem.get("tiles", "hall@2,0")["floor"] is True
+
+def test_fold_records_walk_counts_on_landings_and_keeps_old_floor_as_walked(tmp_path):
+    mem = Memory(tmp_path)
+    fold(mem, "hall", (0, 0), [{"dir": "RIGHT", "shift": (-32, 0)}], 16, 3)
+    assert mem.get("tiles", "hall@1,0") is None
+    assert (mem.get("tiles", "hall@2,0")["walks"], mem.get("tiles", "hall@2,0")["walked"]) == (1, 3)
+    mem.upsert("tiles", {"id": "hall@3,0", "place": "hall", "x": 3, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": None})
+    fold(mem, "hall", (2, 0), [{"dir": "RIGHT", "shift": (-16, 0)}], 16, 4)
+    assert mem.get("tiles", "hall@3,0")["walks"] == 2
+    fold(mem, "hall", (2, 0), [{"dir": "RIGHT", "shift": (-16, 0)}], 16, 5)
+    assert mem.get("tiles", "hall@3,0")["walks"] == 3
+
+def _learn_outcome(mem, pos, label, step):
+    mem.upsert("looks", {"id": f"room@{pos[0]},{pos[1]}", "place": "room", "x": pos[0], "y": pos[1], "look": f"look-{pos[0]}-{pos[1]}", "step": step})
+    mem.learn_look("room", pos, label, step)
+
+def test_route_uses_directional_blocked_and_carry_outcomes(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    for step in (1, 2): _learn_outcome(mem, (1, 0), "RIGHT:blocked", step)
+    assert route_refuses(mem, "room", (0, 0), "RIGHT")
+    assert route(mem, "room", (0, 0), (2, 0))[0] != "RIGHT"
+    carried = Memory(tmp_path / "carried"); carried.looks = Looks(tmp_path / "carry.jsonl", "run")
+    for step in (1, 2): _learn_outcome(carried, (1, 0), "RIGHT:carried:2", step)
+    tile(carried, "room", (1, 0), floor=False)
+    tile(carried, "room", (2, 0))
+    assert route(carried, "room", (0, 0), (2, 0)) == ["RIGHT"]
+    assert route_refuses(carried, "room", (1, 1), "UP")
+
+def test_route_keeps_below_two_sample_fallback_and_prices_encounters(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    _learn_outcome(mem, (1, 0), "RIGHT:blocked", 1)
+    assert not route_refuses(mem, "room", (0, 0), "RIGHT")
+    priced = Memory(tmp_path / "priced"); priced.looks = Looks(tmp_path / "priced.jsonl", "run")
+    for pos in ((1, 0), (2, 0)):
+        for step in (1, 2): _learn_outcome(priced, pos, "RIGHT:encounter", step)
+    assert route(priced, "room", (0, 0), (2, 0))[0] != "RIGHT"
+
+def test_carry_restrictions_follow_look_across_cells_and_runs(tmp_path):
+    path = tmp_path / "looks.jsonl"; learned = Looks(path, "first-run")
+    learned.add("shared-look", "DOWN:carried:2", "old-room", (4, 5), 1)
+    current = Memory(tmp_path / "memory"); current.looks = Looks(path, "second-run")
+    current.upsert("looks", {"id": "new-room@1,0", "place": "new-room", "x": 1, "y": 0, "look": "shared-look", "step": 2})
+    assert route_refuses(current, "new-room", (0, 0), "RIGHT")
 
 
 def test_actor_zero_motion_records_held_without_a_wall(tmp_path):
@@ -423,3 +481,20 @@ def test_fold_counts_only_new_blocked_edges(tmp_path):
     assert walls_written(mem, "hall", 1) == 1
     fold(mem, "hall", (0, 0), [("RIGHT", (0, 0))], 16, 2)
     assert walls_written(mem, "hall", 2) == 0
+
+
+def test_route_over_a_large_look_store_and_grid_is_fast(tmp_path):
+    import json, time
+    path = tmp_path / "looks.jsonl"
+    with path.open("w", encoding="utf-8") as stream:
+        for i in range(5000):
+            stream.write(json.dumps({"id": f"noise{i}|old|room@0,0|UP:blocked|{i}|{i}", "look": f"noise{i}", "label": "UP:blocked", "run": "old", "place": "room", "cell": [0, 0], "step": i}) + "\n")
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(path, "run")
+    for x in range(30):
+        for y in range(30):
+            tile(mem, "room", (x, y))
+            mem.upsert("looks", {"id": f"room@{x},{y}", "place": "room", "x": x, "y": y, "look": f"look-{x}-{y}", "step": 1})
+            mem.looks.add(f"look-{x}-{y}", "RIGHT:moved", "room", (x, y), 1)
+    started = time.perf_counter()
+    assert route(mem, "room", (0, 0), (29, 29)) is not None
+    assert time.perf_counter() - started < 1.0

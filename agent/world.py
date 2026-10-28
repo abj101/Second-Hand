@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw
 from numpy import ndarray
 from agent.memory import ACTOR_KINDS, STATIC_GATE, TRANSIENT, _actor, _base, _distance, _is_exit as _memory_is_exit, _nameable, normalize_kind, place_aliases, place_name
 from agent.observer import changed, cut
-from agent.space import DIRS, exit_to, fold, frontier, mark_exit, outward, push_dirs, push_failed, route, route_refuses, tile_of
+from agent.space import DIRS, ENCOUNTER_COST, UNKNOWN_COST, _carried, _outcomes, _refuses, _route_context, exit_to, fold, frontier, mark_exit, outward, push_dirs, push_failed, route, route_refuses, tile_of
 from agent.skills import SkillResult, approach, on_player, press
 from agent.track import Tracker
 
@@ -88,6 +88,73 @@ def unexplored(mem, pid):
     return {tuple(map(int, cell.split(","))) for cell in open_cells(mem, pid)} | {
         (tile[0] + DIRS[d][0], tile[1] + DIRS[d][1]) for tile, d in unseen_edges(mem, pid)} | edge
 
+def frontier_cells(mem, pid):
+    """unexplored() plus the rim of the seen area: a seen, never-walked cell beside unseen ground. unexplored() only keeps
+    seen cells that were once past a screen edge, so ground seen directly on screen (the far end of a corridor) never counted."""
+    row = mem.get("seen", pid) or {}; seen = set(row.get("cells", []))
+    tiles = [r for r in mem.rows("tiles") if r.get("place") == pid]
+    known = {(r["x"], r["y"]) for r in tiles} | {(r["x"] + DIRS[d][0], r["y"] + DIRS[d][1]) for r in tiles for d in r.get("blocked", []) if d in DIRS}
+    store = getattr(mem, "looks", None)
+    def walkable(c):  # the movement model has walked onto this look more than it was blocked: ground, not a wall, tree or room edge
+        look = mem.get("looks", f"{pid}@{c[0]},{c[1]}")
+        if not (look and store and hasattr(store, "outcomes")): return False
+        counts = [store.outcomes(look["look"], d) for d in DIRS]
+        went = sum(n for c_ in counts for o, n in c_.items() if o == "moved" or o.startswith("carried:")); stopped = sum(c_.get("blocked", 0) for c_ in counts)
+        return went >= 2 and went > stopped
+    # a look never walked on stays out of the rim; unknown ground beyond it still shows through unexplored().
+    rim = {c for c in (tuple(map(int, s.split(","))) for s in seen) if c not in known and any(f"{c[0]+dx},{c[1]+dy}" not in seen for dx, dy in DIRS.values()) and walkable(c)}
+    return unexplored(mem, pid) | rim
+
+def _side_regions(cells, walked):  # a rim can wrap the seen area: a region reaching opposite sides is split by side, so each edge is its own frontier
+    out = []
+    for region in _regions(cells):
+        sides = {}
+        for c in region: sides.setdefault(_frontier_side({c}, walked), set()).add(c)
+        ring = {"north edge", "south edge"} <= sides.keys() or {"east edge", "west edge"} <= sides.keys()
+        out += [part for side in sorted(sides) for part in _regions(sides[side])] if ring else [region]
+    return out
+
+def _regions(cells):
+    todo, out = set(cells), []
+    while todo:
+        seed = min(todo); todo.remove(seed); region, stack = {seed}, [seed]
+        while stack:
+            x, y = stack.pop()
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    p = x + dx, y + dy
+                    if (dx or dy) and p in todo: todo.remove(p); region.add(p); stack.append(p)
+        out.append(region)
+    return out
+
+def _frontier_name(row): return f"{row['side']} {row['letter']} ({row['size']} unseen)"
+def _frontier_letter(index): return f"F{index + 1}"  # its own label space: map letters A, B, ... name things, so "B" never means a frontier
+def _anchor_letter(tile):
+    x, y = (2 * value if value >= 0 else -2 * value - 1 for value in tile)
+    total = x + y
+    return _frontier_letter(total * (total + 1) // 2 + y)
+def _centroid(cells):
+    return tuple(sum(p[i] for p in cells) / len(cells) for i in (0, 1))
+def _frontier_side(region, walked):
+    cx, cy = _centroid(region); lx, hx = min(x for x, _ in walked), max(x for x, _ in walked); ly, hy = min(y for _, y in walked), max(y for _, y in walked)
+    amount, side = max(((ly-cy, "north edge"), (cy-hy, "south edge"), (cx-hx, "east edge"), (lx-cx, "west edge")))
+    return side if amount > 0 else "inner gap"
+
+def _approaches(walked, region, side, reach=6):
+    """(walled, tried): along the region's span, the outermost walked tile of each row/column on its side, and how many of
+    those have a blocked side facing it. A frontier behind a wall line looks like open ground but cannot be reached that way."""
+    way, axis = {"north edge": ("UP", 0), "south edge": ("DOWN", 0), "east edge": ("RIGHT", 1), "west edge": ("LEFT", 1)}.get(side, (None, None))
+    if way is None: return 0, 0
+    sign = 1 if way in ("RIGHT", "DOWN") else -1
+    near = {}  # row/column -> depths of region cells along the side
+    for p in region: near.setdefault(p[axis], []).append(p[1 - axis] * sign)
+    outer = {}
+    for (x, y), row in walked.items():
+        key, depth = (x, y)[axis], (x, y)[1 - axis] * sign
+        if key in near and (key not in outer or depth > outer[key][0]): outer[key] = (depth, row)
+    facing = [row for key, (depth, row) in outer.items() if any(0 < d - depth <= reach for d in near[key])]  # the frontier lies within reach (about half a screen) past this tile
+    return sum(way in row.get("blocked", []) for row in facing), len(facing)
+
 def _direction(pos, target):
     dx, dy = target[0] - pos[0], target[1] - pos[1]
     if not dx and not dy: return None
@@ -97,7 +164,7 @@ def _open_edge(frame, t):
     """{side: [i, ...]}: the edge tiles (i-th along that side) that show something, not uniform void, so the place may continue past them.
     <=2 grey levels in a tile = void (Game Boy black/white borders); a game with textured void needs a better test"""
     g = frame.convert("L"); w, h = g.size; cols, rows = w // t, h // t
-    drawn = lambda x, y: len(set(g.crop((x * t, y * t, x * t + t, y * t + t)).getdata())) > 2
+    drawn = lambda x, y: g.crop((x * t, y * t, x * t + t, y * t + t)).getcolors(2) is None  # None = more than 2 levels
     return {"LEFT": [y for y in range(rows) if drawn(0, y)], "RIGHT": [y for y in range(rows) if drawn(cols - 1, y)],
             "UP": [x for x in range(cols) if drawn(x, 0)], "DOWN": [x for x in range(cols) if drawn(x, rows - 1)]}
 
@@ -230,6 +297,7 @@ class World:
         self.entities = [{"id": ids.get(i), "name": e.get("name"), "kind": e.get("kind"), "at": e.get("at")}
                          for i, e in enumerate(per.get("entities", []))]
         if per.get("screen") == "world": self._tiers(per, place, ids)
+        if not reused and per.get("screen") == "world" and place and self.tile_px: self.frontiers(place, step)
         return proj, tiles, ids
     def _hits(self, per):  # entity index -> id of the live pixel track under it (within a tile)
         if not self.tile_px or self.tracker.arr is None: return {}
@@ -487,19 +555,31 @@ class World:
             if segment.get("cut") or segment.get("gap"): self._odo_px = (0, 0)
             return None
         moves, px = [], list(self._odo_px); tile_delta, prev_delta, origin, last_dir = [0, 0], [0, 0], self.pos, None
+        press, pending = None, []
+        def flush():
+            nonlocal press
+            for item in pending:
+                if press and moves and moves[-1].get("_press") is press and moves[-1]["dir"] == item["dir"]:
+                    old = moves[-1]["shift"]; moves[-1]["shift"] = (old[0] + item["shift"][0], old[1] + item["shift"][1])
+                else: moves.append({**item, "_press": press} if press else item)
+            pending.clear(); press = None
         events = [(m.get("at"), 1, m) for m in segment.get("_bumps", [])]
         events.extend((m.get("at"), 1, m) for m in segment.get("_presses", []))
         events.extend((seq, 0, (dx, dy, held)) for seq, dx, dy, held in segment["moves"])
         for _seq, kind, move in sorted(events, key=lambda e: (e[0], e[1])):
             if kind == 1:
-                if move.get("crossing"): continue
+                flush()
                 move["_tile"] = (origin[0] + tile_delta[0], origin[1] + tile_delta[1])
+                if move.get("crossing"):
+                    if move.get("dir") in DIRS: move.update(_resolved="moved", _target=(move["_tile"][0] + DIRS[move["dir"]][0], move["_tile"][1] + DIRS[move["dir"]][1]))
+                    continue
                 if move.get("shift") in ((0, 0), 0) and move.get("dir") in DIRS:
                     at = (origin[0] + tile_delta[0], origin[1] + tile_delta[1]); target = (at[0] + DIRS[move["dir"]][0], at[1] + DIRS[move["dir"]][1])
                     self._promote(i for i, tile in self.entity_tiles.items() if tile == target)
                     moves.append(move)
                 elif move.get("no_response") and move.get("shift") is None and move.get("dir") in DIRS: # unrelated text drops a real bump; text-only actions never become walls, and failure notes persist
                     self._silent.append({"place": place, "tile": move["_tile"], "dir": move["dir"], "step": step, "actors": sorted(self.actor_tiles)})
+                elif move.get("dir") in DIRS: press = move
                 continue
             dx, dy, _held = move; px[0] += dx; px[1] += dy
             after = [round(-v / self.tile_px) for v in px]
@@ -507,8 +587,11 @@ class World:
                 if not unit: continue
                 direction = ("RIGHT" if unit > 0 else "LEFT") if axis == 0 else ("DOWN" if unit > 0 else "UP")
                 shift = [-self.tile_px if unit > 0 else self.tile_px, 0] if axis == 0 else [0, -self.tile_px if unit > 0 else self.tile_px]
-                moves.extend({"dir": direction, "shift": tuple(shift)} for _ in range(abs(unit))); tile_delta[axis] += unit; last_dir = direction
+                if press: pending.append({"dir": direction, "shift": tuple(v * abs(unit) for v in shift)})
+                else: moves.extend({"dir": direction, "shift": tuple(shift)} for _ in range(abs(unit)))
+                tile_delta[axis] += unit; last_dir = direction
             prev_delta = after
+        flush()
         if not segment.get("gap") and moves: self.pos = fold(self.mem, place, self.pos, moves, self.tile_px, step, actors=self.actor_tiles)
         self._odo_px = (0, 0) if segment.get("cut") or segment.get("gap") else tuple(px[i] + self.tile_px * prev_delta[i] for i in (0, 1))
         self._settle([segment], "folded")
@@ -671,6 +754,17 @@ class World:
             hud = self._hud.setdefault(ident, {"crop": None, "changed": None}); crop = frame.crop(box)
             if hud["crop"] is not None and changed(hud["crop"], crop) > .05: hud["changed"] = step
             hud["crop"] = crop
+    def learn_outcomes(self, moves, place, step, screen, next_place):
+        if not self.mem.looks: return
+        moves = [m for m in moves if isinstance(m, dict) and m.get("dir") in DIRS and (m.get("_resolved") or m.get("no_response"))]
+        for i, move in enumerate(moves):
+            direction, outcome = move["dir"], move.get("_resolved", "blocked")
+            if i == len(moves) - 1 and next_place != place: outcome = "cut"
+            elif i == len(moves) - 1 and screen != "world" and next_place == place: outcome = "encounter"
+            target = move.get("_target") or tuple(move.get("_tile", (0, 0))[axis] + DIRS[direction][axis] for axis in (0, 1))
+            # sprite on tile changes its look; actor tiles are skipped today.
+            if target not in self.actor_tiles: self.mem.learn_look(place, target, f"{direction}:{outcome}", step)
+
     def observe_after(self, per, frame, reused, place, size, step, before=None, skill=None):
         if self.unsettled or self._prepared_scene_cut and per.get("screen") != "world":
             self._observed_per = None
@@ -851,6 +945,14 @@ class World:
     def ref(self, text):
         text = str(text or "").strip()
         if not text: return None
+        transient = self._listed_frontiers(self.current_place) if self.current_place else []
+        forms = lambda r: {r.get("name", _frontier_name(r)), f"{r.get('side', '')} {r.get('letter', '')}", f"frontier {r.get('letter', '')}", f"frontier {r.get('letter', '')} {r.get('side', '')}"} | ({r["letter"]} if str(r.get("letter", "")).startswith("F") else set())  # every form the view prints
+        frontier = [r for r in transient if text.casefold() in {f.casefold() for f in forms(r)}]
+        if (row := next((r for r in transient if r.get("id") == text), None)): return f"thing:{row['id']}"
+        transient_id = text.removeprefix("thing:") if text.startswith("thing:frontier:") else text
+        if transient_id.startswith("frontier:") and ((row := self.mem.get("entities", transient_id)) and row.get("src") == "map" or any(r.get("id") == transient_id for r in transient)): return f"thing:{transient_id}"
+        if text.startswith("frontier:") and (row := self.mem.get("entities", text)) and row.get("src") == "map": return f"thing:{text}"
+        if len(frontier) == 1: return f"thing:{frontier[0]['id']}"
         if text.startswith(("thing:", "exit:", "place:")) and self.known(text):
             ref = self.canon(text)
             return ref if not ref.startswith("place:") or (self.mem.get("places", ref.split(":", 1)[1]) or {}).get("screen") == "world" else None
@@ -877,7 +979,7 @@ class World:
     def _named_things(self, text):  # live things on a world map whose name or alias is text
         maps = {p["id"] for p in self.mem.rows("places") if p.get("state") != "merged" and p.get("screen") == "world"}
         key = str(text or "").strip().casefold()
-        things = [e for e in self.mem.rows("entities") if e.get("state") != "merged" and e.get("place") in maps
+        things = [e for e in self.mem.rows("entities") if e.get("src") != "map" and e.get("state") != "merged" and e.get("place") in maps
                   and key in {str(n).casefold() for n in [e.get("name"), e.get("called"), *e.get("aliases", [])] if n}]
         here = [e for e in things if e["place"] == self.current_place]
         return here if len(things) > 1 and len(here) == 1 else things  # a name shared across places means the one here
@@ -939,7 +1041,7 @@ class World:
         if ref:
             kind, _, ident = ref.partition(":")
             if kind == "thing":
-                if not str(name).strip().startswith("thing:"):
+                if not str(name).strip().startswith("thing:") and not ((self.mem.get("entities", ident) or {}).get("src") == "map"):
                     screen = [(i, e) for i, e in enumerate(per.get("entities", [])) if e.get("name") and
                               (_distance(e.get("name", ""), name) <= 1 or str(e.get("called", "")).casefold() == str(name).casefold())]
                     if screen:
@@ -977,7 +1079,7 @@ class World:
         dist = {p: len(path) for p, path in self._paths(place).items()}
         screen = [(i, e) for i, e in enumerate(per.get("entities", [])) if e.get("name") and matches({**e, "called": (self.mem.get("entities", self.entity_ids.get(i, "")) or {}).get("called", "")})]
         if screen: i, e = min(screen, key=lambda pair: (match_distance({**pair[1], "called": (self.mem.get("entities", self.entity_ids.get(pair[0], "")) or {}).get("called", "")}), -(self.mem.get("entities", self.entity_ids.get(pair[0], "")) or {}).get("seen", 0))); ident = self.entity_ids.get(i); return {"kind": "screen", "place": place, "tile": self.entity_tiles.get(ident), "id": ident, "stale": False}
-        rows = [e for e in self.mem.rows("entities") if e.get("place") in live and (self.mem.get("places", e["place"]) or {}).get("screen") == "world" and e.get("tile") and matches(e)]
+        rows = [e for e in self.mem.rows("entities") if e.get("src") != "map" and e.get("state") != "merged" and e.get("place") in live and (self.mem.get("places", e["place"]) or {}).get("screen") == "world" and e.get("tile") and matches(e)]
         if rows: e = min(rows, key=lambda e: (str(e.get("called", "")).casefold() != name.casefold(), e["place"] != place, dist.get(e["place"], 10**9), -e.get("seen", 0))); return {"kind": "memory", "place": e["place"], "tile": tuple(e["tile"]), "id": e["id"], "stale": e.get("status") == "stale"}
         rows = [p for p in self.mem.rows("places") if p.get("id") in live and any(_distance(v, name) <= 1 for v in [p.get("name", ""), *p.get("aliases", [])])]
         if not rows: return None
@@ -1008,12 +1110,34 @@ class World:
         entered = []
         seen = set()
         for thing in self.mem.rows("entities"):
+            if thing.get("src") == "map" or thing.get("status") in ("gone", "merged") or thing.get("state") == "merged": continue
             ref = self.canon(f"thing:{thing['id']}")
             if ref in seen or f"thing:{thing['id']}" != ref: continue
             seen.add(ref)
             if place in self.leads_to(ref): entered.append(self.label(ref))
         hint = (self.mem.get("places", place.split(":", 1)[1]) or {}).get("looks_like")
-        return (f"{label}, entered through {', '.join(entered)}" if entered else label) + (f", partly looks like {self.place_label(hint[0])} ({hint[1]})" if hint else "") + unknown
+        line = (f"{label}, entered through {', '.join(entered)}" if entered else label) + (f", partly looks like {self.place_label(hint[0])} ({hint[1]})" if hint else "") + unknown
+        offset = self._way_in_offset(place)
+        return line + (f", now {offset} of where you came in" if offset else "")
+
+    def _way_in_offset(self, place):
+        way_in = self._way_in(place)
+        if way_in is None: return None
+        dx, dy = self.pos[0] - way_in[0], self.pos[1] - way_in[1]
+        if abs(dx) + abs(dy) < 3: return None
+        return _away(way_in, self.pos)
+
+    def _way_in(self, place):
+        place = str(place).partition(":")[2] if str(place).startswith("place:") else str(place)
+        if not place or place == self.mem.unplaced: return None
+        crossings = [r for r in self.mem.rows("crossings") if r.get("id", "").rsplit(">", 1)[-1] == place and type(r.get("last")) is int]
+        if not crossings: return None
+        crossing = max(crossings, key=lambda r: r["last"])
+        tile = self.mem.get("tiles", crossing["id"].partition(">")[0])
+        arrive = ((tile or {}).get("exit") or {}).get("arrive")
+        if not isinstance(arrive, (list, tuple)) or len(arrive) != 2: return None
+        try: return tuple(map(int, arrive))
+        except (TypeError, ValueError): return None
 
     def label(self, ref, place=None):  # place: where an exit ref's tile lies (exit refs carry no place); default the current place
         ref = self.canon(ref)
@@ -1093,6 +1217,180 @@ class World:
                         "status": status, "option_status": option_status, "crossed": crossed, "reason": reason, "placement": best["row"].get("placement")})
         return sorted(out, key=lambda x: _yx(x["tile"], x["name"] or x["dir"]))
 
+    def frontiers(self, place, step=0, focus=None):
+        """Refresh and return stable map handles for unexplored regions in one place."""
+        cells = frontier_cells(self.mem, place) if self.tile_px else set()
+        old = [r for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier" and r.get("src") == "map" and r.get("status") == "open"]
+        focus_id = str(focus or "").partition(":")[2]
+        focused = {tuple(c) for c in (self.mem.get("entities", focus_id) or {}).get("cells", [])}
+        regions = _side_regions(cells, [(r["x"], r["y"]) for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True] or [self.pos])
+        candidates = []
+        for ri, region in enumerate(regions):
+            cx, cy = sum(x for x, _ in region) / len(region), sum(y for _, y in region) / len(region)
+            for row in old:
+                overlap = len(region & {tuple(c) for c in row.get("cells", [])})
+                prior_cells = [tuple(c) for c in row.get("cells", [])] or [tuple(row.get("tile", (cx, cy)))]
+                px, py = _centroid(prior_cells)
+                if overlap: candidates.append((-overlap, (px-cx)**2 + (py-cy)**2, row["id"], ri))
+        matched, used = {}, set()
+        for _, _, ident, ri in sorted(candidates):  # greedy by shared cells: an id whose best region is taken keeps the next region it shares
+            if ri not in matched and ident not in used: matched[ri] = ident; used.add(ident)
+        walked = [(r["x"], r["y"]) for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True] or [self.pos]
+        lx, hx = min(x for x, _ in walked), max(x for x, _ in walked); ly, hy = min(y for _, y in walked), max(y for _, y in walked)
+        ids = [int(r["id"].rsplit("-", 1)[1]) for r in self.mem.rows("entities") if r.get("kind") == "frontier" and r.get("id", "").rsplit("-", 1)[-1].isdigit()]
+        next_id = max(ids, default=0) + 1
+        old_by_id = {r["id"]: r for r in old}; current, resolved = set(), []
+        for ri, region in enumerate(regions):
+            xs, ys = [x for x, _ in region], [y for _, y in region]; cx, cy = sum(xs)/len(xs), sum(ys)/len(ys)
+            side = _frontier_side(region, walked)
+            tile = min(region, key=lambda p: ((p[0]-cx)**2 + (p[1]-cy)**2, p))
+            ident = matched.get(ri)
+            if not ident: ident = f"frontier-{next_id}"; next_id += 1
+            prior = old_by_id.get(ident)
+            if prior: letter = prior.get("letter", "A")
+            else:
+                taken = {r.get("letter") for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier"}
+                index = 0
+                while _frontier_letter(index) in taken: index += 1
+                letter = _frontier_letter(index)
+            row = {"id": ident, "kind": "frontier", "src": "map", "place": place, "tile": list(tile), "cells": [list(p) for p in sorted(region)], "size": len(region), "side": side, "letter": letter, "status": "open", "first": prior.get("first", step) if prior else step, "last": step}
+            row["name"] = _frontier_name(row)
+            if row != self.mem.get("entities", ident): self.mem.upsert("entities", row)
+            current.add(ident)
+        for row in old:
+            if row["id"] in current or row.get("status") == "resolved": continue
+            row = {**row, "status": "resolved", "resolved_step": step, "resolved_from": list(self.pos)}; self.mem.upsert("entities", row); resolved.append(row)
+        opened = [r for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier" and r.get("src") == "map" and r.get("status") == "open"]
+        span = max(1, self.size[0] // self.tile_px if self.size and self.tile_px else 10)
+        for row in resolved:
+            origin = tuple(row.get("resolved_from", self.pos)); center = tuple(row.get("tile", origin)); vector = (center[0]-origin[0], center[1]-origin[1])
+            if vector == (0, 0):
+                vector = {"north edge": (0, -1), "south edge": (0, 1), "east edge": (1, 0), "west edge": (-1, 0)}.get(row.get("side"), tuple(center[i] - _centroid(walked)[i] for i in (0, 1)))
+            continues = [r["id"] for r in opened if any((tuple(b)[0]-center[0])**2 + (tuple(b)[1]-center[1])**2 <= span**2 and (tuple(b)[0]-center[0])*vector[0] + (tuple(b)[1]-center[1])*vector[1] > 0 for b in r.get("cells", []))]
+            if row.get("continues") != continues: self.mem.upsert("entities", {**row, "continues": continues})
+        return sorted((r for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier" and r.get("src") == "map"), key=lambda r: r["id"])
+
+    def frontier_entered(self, ref, previous, current, step):
+        ident = str(ref).partition(":")[2]; row = self.mem.get("entities", ident) or {}
+        prev = str(previous).partition(":")[2]; dest = str(current).partition(":")[2]
+        if row.get("status") != "open" or row.get("place") != prev or (self.mem.get("places", dest) or {}).get("first") != step: return False
+        for crossing in self.mem.rows("crossings"):
+            if crossing.get("last") != step or not crossing.get("n"): continue
+            source, _, other = crossing.get("id", "").partition(">")
+            if not source.startswith(prev + "@") or other != dest: continue
+            try: tile = tuple(map(int, source.partition("@")[2].split(",")))
+            except ValueError: continue
+            if any(max(abs(tile[i]-tuple(cell)[i]) for i in (0, 1)) <= 1 for cell in row.get("cells", [])): return True
+        return False
+
+    def _spatial_goals(self, place, ref):
+        kind, _, ident = str(ref or "").partition(":")
+        if kind == "thing":
+            row = self.mem.get("entities", ident) or next((r for r in self._listed_frontiers(place) if r.get("id") == ident), {})
+            if row.get("place") == place: return {tuple(c) for c in row.get("cells", [])} or ({tuple(row["tile"])} if row.get("tile") else set())
+        if kind == "exit":
+            try: return {tuple(map(int, ident.split(",")))}
+            except ValueError: return set()
+        if kind == "place": return {tuple(d["tile"]) for e in self._exits(place, {p["id"] for p in self.mem.rows("places") if p.get("state") != "merged"}) if e.get("dest") == ident for d in e.get("doors", [])}
+        return set()
+
+    def _quest_distances(self, place, goals, endpoints=()):
+        import heapq
+        goals = set(goals)
+        if not goals: return {}
+        tiles = [r for r in self.mem.rows("tiles") if r.get("place") == place]
+        xs = [r["x"] for r in tiles] + [x for x, _ in goals] + [x for x, _ in endpoints]; ys = [r["y"] for r in tiles] + [y for _, y in goals] + [y for _, y in endpoints]
+        bounds = min(xs)-1, max(xs)+1, min(ys)-1, max(ys)+1
+        static = {mode: _route_context(self.mem, place, min(goals), min(goals), mode)[0] for mode in (True, False)}; occupied = self.occupied(place)
+        strict = {True: {}, False: {}}; best = {True: {}, False: {}}; queue = []; serial = 0
+        for mode in (True, False):
+            for goal in sorted(goals):
+                best[mode][goal] = (0, 0); heapq.heappush(queue, (0, 0, not mode, serial, mode, goal)); serial += 1
+        while queue:
+            cost, unknown, _, _, mode, at = heapq.heappop(queue)
+            if best[mode].get(at) != (cost, unknown): continue
+            strict[mode][at] = (cost, unknown)
+            for direction, (dx, dy) in DIRS.items():
+                for count in range(1, max(bounds[1]-bounds[0], bounds[3]-bounds[2]) + 2):
+                    prev = at[0]-dx*count, at[1]-dy*count
+                    if not (bounds[0] <= prev[0] <= bounds[1] and bounds[2] <= prev[1] <= bounds[3]): break
+                    first = prev[0]+dx, prev[1]+dy; outcomes = _outcomes(self.mem, place, first, direction)
+                    carried = _carried(outcomes) if sum(outcomes.values()) >= 2 else 0
+                    if (count == 1 and carried) or (count > 1 and carried != count): continue
+                    goal = at if at in goals else None; source = self.mem.get("tiles", f"{place}@{prev[0]},{prev[1]}") or {}
+                    if prev not in goals and (prev in static[mode] or prev in occupied or source.get("floor") is False or (source.get("exit") or {}).get("src") == "observed"): continue
+                    if _refuses(self.mem, place, prev, direction, first, goal, occupied, static[mode], bounds, mode): continue
+                    cell = self.mem.get("tiles", f"{place}@{at[0]},{at[1]}") or {}; total = sum(outcomes.values())
+                    encounter = outcomes.get("encounter", 0) / total if total >= 2 else 0
+                    step_cost = (1 if carried or cell.get("floor") is True else UNKNOWN_COST) + encounter * ENCOUNTER_COST
+                    score = cost + step_cost, unknown + (cell.get("floor") is not True)
+                    if score >= best[mode].get(prev, (float("inf"), float("inf"))): continue
+                    best[mode][prev] = score; heapq.heappush(queue, (*score, not mode, serial, mode, prev)); serial += 1
+        result = {}
+        for at in strict[True].keys() | strict[False].keys():
+            result[at] = (strict[True].get(at) or strict[False][at])[0]
+        return result
+    def _route_tiles(self, place, dirs):
+        at, result = tuple(self.pos), []
+        for direction in dirs:
+            dx, dy = DIRS[direction]; nxt = at[0]+dx, at[1]+dy
+            outcomes = _outcomes(self.mem, place, nxt, direction); count = _carried(outcomes) if sum(outcomes.values()) >= 2 else 0
+            at = (at[0]+dx*count, at[1]+dy*count) if count else nxt
+            result.append(at)
+        return result
+    def _routes_to(self, place, goals):
+        """One route tree per obstacle mode, matching route's strict then relaxed search."""
+        import heapq
+        goals = set(goals)
+        if not goals: return {}
+        tiles = [r for r in self.mem.rows("tiles") if r.get("place") == place]
+        xs = [self.pos[0], *(r["x"] for r in tiles), *(x for x, _ in goals)]; ys = [self.pos[1], *(r["y"] for r in tiles), *(y for _, y in goals)]
+        bounds = min(xs)-1, max(xs)+1, min(ys)-1, max(ys)+1
+        static = {mode: _route_context(self.mem, place, self.pos, min(goals), mode)[0] for mode in (True, False)}; occupied = self.occupied(place)
+        best = {True: {tuple(self.pos): (0, 0)}, False: {tuple(self.pos): (0, 0)}}
+        found = {True: {}, False: {}}; queue = []; serial = 0
+        for mode in (True, False): heapq.heappush(queue, (0, 0, not mode, serial, mode, tuple(self.pos), [])); serial += 1
+        while queue and (len(found[True]) < len(goals) or len(found[False]) < len(goals)):
+            cost, unknown, _, _, mode, at, path = heapq.heappop(queue)
+            if best[mode].get(at) != (cost, unknown): continue
+            if at in goals:
+                found[mode][at] = path
+                cell = self.mem.get("tiles", f"{place}@{at[0]},{at[1]}") or {}
+                if at in static[mode] or at in occupied or cell.get("floor") is False or (cell.get("exit") or {}).get("src") == "observed": continue
+            for direction, (dx, dy) in DIRS.items():
+                nxt = at[0]+dx, at[1]+dy
+                if _refuses(self.mem, place, at, direction, nxt, nxt if nxt in goals else None, occupied, static[mode], bounds, mode): continue
+                outcomes = _outcomes(self.mem, place, nxt, direction); total = sum(outcomes.values()); carry = _carried(outcomes) if total >= 2 else 0
+                if carry:
+                    landing = at[0]+dx*carry, at[1]+dy*carry; cell = self.mem.get("tiles", f"{place}@{landing[0]},{landing[1]}") or {}
+                    if landing in occupied or landing in static[mode] and landing not in goals or cell.get("floor") is False and landing not in goals: continue
+                    if not (bounds[0] <= landing[0] <= bounds[1] and bounds[2] <= landing[1] <= bounds[3]): continue
+                else: landing = nxt; cell = self.mem.get("tiles", f"{place}@{landing[0]},{landing[1]}") or {}
+                score = cost + (1 if carry or cell.get("floor") is True else UNKNOWN_COST) + (outcomes.get("encounter", 0) / total * ENCOUNTER_COST if total >= 2 else 0)
+                next_unknown = unknown + (cell.get("floor") is not True)
+                if (score, next_unknown) >= best[mode].get(landing, (float("inf"), float("inf"))): continue
+                best[mode][landing] = score, next_unknown; serial += 1
+                heapq.heappush(queue, (score, next_unknown, not mode, serial, mode, landing, path + [direction]))
+        return {goal: found[True].get(goal, found[False].get(goal)) for goal in goals if goal in found[True] or goal in found[False]}
+    def _listed_frontiers(self, place):
+        rows = [r for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier" and r.get("src") == "map" and r.get("status") == "open"]
+        if rows: return rows
+        result = []
+        walked = [(r["x"], r["y"]) for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True] or [self.pos]
+        regions = _side_regions(frontier_cells(self.mem, place) if self.tile_px else set(), walked)
+        legacy = {}
+        if not regions:
+            for item in self.explore_dirs(place).values():
+                anchor = tuple(item["to"]); legacy[anchor] = item; regions.append({anchor})
+        for region in regions:
+            cx = sum(x for x, _ in region) / len(region); cy = sum(y for _, y in region) / len(region)
+            tile = min(region, key=lambda p: ((p[0]-cx)**2 + (p[1]-cy)**2, p))
+            ident = f"frontier:{place}:{tile[0]},{tile[1]}"
+            row = {"id": ident, "kind": "frontier", "src": "map", "place": place, "tile": list(tile), "cells": [list(p) for p in sorted(region)], "size": len(region), "side": _frontier_side(region, walked), "letter": _anchor_letter(tile), "status": "open"}
+            if tile in legacy: row["_dirs"] = legacy[tile]["dirs"]
+            row["name"] = _frontier_name(row); result.append(row)
+        return result
+
     def view(self, goal_text, place):
         live ={p["id"] for p in self.mem.rows("places") if p.get("state") != "merged" and p.get("screen") == "world"}  # navigable places only: the run-start place never lists
         populated = {r.get("place") for r in self.mem.rows("tiles")} | {e.get("place") for e in self.mem.rows("entities")}
@@ -1128,11 +1426,11 @@ class World:
         x0, y0 = self.pos[0] - MAP_W // 2, self.pos[1] - MAP_H // 2
         x1, y1 = x0 + MAP_W - 1, y0 + MAP_H - 1
         cells = {(r["x"], r["y"]): r for r in tiles}
-        eligible = lambda e: e.get("status", "remembered") != "gone" and not (
+        eligible = lambda e: e.get("state") != "merged" and e.get("status", "remembered") not in ("gone", "merged") and not (
             e.get("src") == "model" and not e.get("tile") and not e.get("seen", 0))
-        current_entities = [e for e in self.mem.rows("entities") if e.get("place") == place
+        current_entities = [e for e in self.mem.rows("entities") if e.get("place") == place and e.get("src") != "map"
                             and tier(e) == "interest" and eligible(e)]
-        entities = [e for e in self.mem.rows("entities") if e.get("place") == place and e.get("tile")
+        entities = [e for e in self.mem.rows("entities") if e.get("place") == place and e.get("src") != "map" and e.get("tile")
                     and eligible(e) and tier(e) in ("interest", "landmark")]
         landmarks = sorted((e for e in entities if tier(e) == "landmark"), key=lambda e: (-e.get("seen", 0), e["id"]))[:LANDMARKS_PER_PLACE]
         entities = [e for e in entities if tier(e) == "interest"] + landmarks
@@ -1242,7 +1540,7 @@ class World:
             other_unseen = len(unexplored(self.mem, pid))
             groups = {}
             for e in self.mem.rows("entities"):
-                if e.get("place") == pid and tier(e) == "interest" and eligible(e):
+                if e.get("place") == pid and e.get("src") != "map" and tier(e) == "interest" and eligible(e):
                     groups.setdefault(_base(e.get("name", e["id"])), []).append(e)
             rendered = []
             for base, group in sorted(groups.items()):
@@ -1265,6 +1563,59 @@ class World:
             if len("\n".join((*output, line))) <= VIEW_TOKENS * 4:
                 if 1 <= i <= MAP_H: grid_indexes[i - 1] = len(output)
                 output.append(line)
+        fronts = self._listed_frontiers(place)
+        frontier_cells = {tuple(cell) for row in fronts for cell in row.get("cells", [])}
+        paths = self._routes_to(place, frontier_cells) if fronts else {}
+        ranked = []
+        for row in fronts:
+            choices = [(len(path), cell) for cell in map(tuple, row.get("cells", [])) if (path := paths.get(cell)) is not None]
+            if choices:
+                steps, cell = min(choices)
+                ranked.append((steps, row["id"], row, cell))
+        ranked.sort()
+        focus = str(getattr(self, "focus_target", "")).partition(":")[2]
+        target = next((row for row in fronts if row.get("id") == focus), None) if focus else None
+        listed = [target] if target else []
+        chosen = {target["id"] for target in listed}
+        sides = ("north edge", "south edge", "east edge", "west edge")
+        represented = {target.get("side")} if target and target.get("side") in sides else set()
+        boundaries = [next((item for item in ranked if item[2].get("side") == side and item[2]["id"] not in chosen), None) for side in sides if side not in represented]
+        boundaries = sorted((item for item in boundaries if item), key=lambda item: (item[0], item[1]))
+        for _, _, row, _ in boundaries:
+            if len(listed) == 4: break
+            listed.append(row); chosen.add(row["id"]); represented.add(row.get("side"))
+        for _, _, row, _ in ranked:
+            if len(listed) == 4: break
+            if row["id"] not in chosen: listed.append(row); chosen.add(row["id"])
+        walked_rows = {(r["x"], r["y"]): r for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True}
+        texts = getattr(self, "view_texts", [])
+        menu_steps = {t.get("step") for t in texts if "(you chose" in str(t.get("text", ""))}  # the loop's own mark of a menu exchange (battles, shops): not directions
+        for row in listed:
+            cells = [tuple(cell) for cell in row.get("cells", [])]
+            checked = []
+            for entity in self.mem.rows("entities"):
+                if entity.get("place") != place or entity.get("src") == "map" or entity.get("state") == "merged" or entity.get("status") in ("gone", "merged") or not entity.get("tile") or not entity.get("name"): continue
+                history = self.history(f"thing:{entity['id']}", place)
+                if history.get("checked") is None: continue
+                distance = min(max(abs(entity["tile"][i]-cell[i]) for i in (0, 1)) for cell in cells) if cells else 10**6
+                if distance <= 3: checked.append((distance, entity["name"]))
+            checked_names = list(dict.fromkeys(name for _, name in sorted(checked)))[:1]
+            span = max(self.size[i] // self.tile_px for i in (0, 1)) if self.size and self.tile_px else 10
+            heard = []
+            for text in reversed(texts):  # latest first
+                at = text.get("at"); value = str(text.get("text", ""))
+                if text.get("where") != self.place_label(place) or text.get("step") in menu_steps or not isinstance(at, (list, tuple)) or len(at) != 2 or not value: continue
+                if cells and min(max(abs(at[i]-cell[i]) for i in (0, 1)) for cell in cells) <= span: heard.append(value[:40])
+            heard = list(dict.fromkeys(heard))[:1]
+            found = next((item for item in ranked if item[2]["id"] == row["id"]), None)
+            steps, cell = (found[0], found[3]) if found else ("?", tuple(row["tile"]))
+            line = f"Frontier {row['letter']} {row['side']} ({row['size']} unseen) at {cell}, {steps} steps"
+            walled, tried = _approaches(walked_rows, cells, row.get("side"), span // 2 + 1)
+            if tried: line += f"; {walled} of {tried} approaches walled"
+            if checked_names: line += f"; checked: {checked_names[0]}"
+            if heard: line += f'; heard: "{heard[0]}"'
+            line = line[:140]
+            if len("\n".join((*output, line))) <= VIEW_TOKENS * 4: output.append(line)
         def add_detail_bundle(label, detail):
             if not detail or len("\n".join((*output, label, detail[0]))) > VIEW_TOKENS * 4: return
             output.extend((label, detail[0]))
@@ -1302,10 +1653,16 @@ class World:
         Modal choices stay in their existing order. Navigable rows are exits, actors, things, explore directions, places, then free buttons."""
         ents, modal, fails = per.get("entities", []), per.get("screen") != "world", fails or {}
         live = {p["id"] for p in self.mem.rows("places") if p.get("state") != "merged"}
+        focus_target = self.canon(getattr(self, "focus_target", None))
+        frontier_rows = self._listed_frontiers(place) if not modal else []
+        frontier_by_id = {r["id"]: r for r in frontier_rows}
+        spatial_goals = self._spatial_goals(place, focus_target)
+        frontier_cells = {tuple(cell) for row in frontier_rows for cell in row.get("cells", [])}
+        quest_distances = self._quest_distances(place, spatial_goals, frontier_cells) if not modal and spatial_goals else {}
         def thing_ref(ident): return f"thing:{ident}" if ident else None
-        def option(tool, label, action, verb=None, target=None, ref=None, ident=None, door=None, note=None, push=None):
+        def option(tool, label, action, verb=None, target=None, ref=None, ident=None, door=None, note=None, push=None, route_hint=None, intent_key=None):
             ref = ref or thing_ref(ident)
-            key = fail_key(place, verb, target, inputs, f"{ref}>{push}" if push else ref) if verb and target is not None else None
+            key = intent_key or (fail_key(place, verb, target, inputs, f"{ref}>{push}" if push else ref) if verb and target is not None else None)
             hit = fails.get(key) if key else None
             history = self.history(ref, place) if ref else {}
             notes = []
@@ -1334,6 +1691,24 @@ class World:
                 ident = str(ref or "").partition(":")[2]
                 said = max((r for r in self.mem.rows("relations") if r.get("s") == ident and r.get("p") == "says"), key=lambda r: r.get("step", 0), default={})
                 notes.append(f"checked step {said.get('step', 0)}: {str(history['checked'] or 'nothing')[:60]}")
+            end_tile = tuple(door["tile"]) if door and door.get("tile") else reach_tile
+            if route_hint is not None and route_hint:
+                end_tile = self._route_tiles(place, route_hint)[-1]
+            elif route_hint is None and ref and ref.startswith("thing:"):
+                entity = self.mem.get("entities", ref.partition(":")[2]) or {}
+                if entity.get("kind") == "frontier" and entity.get("cells"):
+                    paths = [(route(self.mem, place, self.pos, tuple(c), occupied=self.occupied(place)), tuple(c)) for c in entity["cells"]]
+                    paths = [(p, c) for p, c in paths if p is not None]
+                    if paths: end_tile = min(paths, key=lambda item: (len(item[0]), item[1]))[1]
+            if not modal and end_tile and reach_place == place:
+                path = route_hint if route_hint is not None else route(self.mem, place, self.pos, tuple(end_tile), occupied=self.occupied(place))
+                if path:
+                    walked_cells = self._route_tiles(place, path)
+                    k = sum((self.mem.get("tiles", f"{place}@{p[0]},{p[1]}") or {}).get("walks", int((self.mem.get("tiles", f"{place}@{p[0]},{p[1]}") or {}).get("floor") is True)) > 0 for p in walked_cells)
+                    if len(walked_cells) >= 4 and k * 2 >= len(walked_cells): notes.append(f"{k} of {len(walked_cells)} steps over walked ground")
+                    here_distance, end_distance = quest_distances.get(tuple(self.pos)), quest_distances.get(tuple(end_tile))
+                    if here_distance is not None and end_distance is not None and here_distance != end_distance:
+                        notes.append(f"{'toward' if end_distance < here_distance else 'away from'} {self.label(focus_target)} ({here_distance} → {end_distance})")
             state = "failed" if hit or history.get("status") == "refuted" else "worked" if history.get("talked") or history.get("checked") is not None or history.get("uses", 0) else "new"
             return {"tool": tool, "label": label, "action": action, "notes": notes, "intent_key": key,
                     "exit": door, "ref": ref, "state": state}
@@ -1356,6 +1731,14 @@ class World:
                 row = option("select", f"select {e['name']}", {"thing": i, "verb": "select"}, "select", e["name"], thing_ref(self.entity_ids.get(i)))
                 if (replies := screen.get("replies", {}).get(e["name"])): row["notes"].append(f'chosen step {replies[-1]["step"]}: "{replies[-1]["text"]}"')
                 rows.append(row)
+                # two-level paths only; deeper chains when a game needs them.
+                next_id = screen.get("next", {}).get(e["name"])
+                next_screen = self.mem.get("screens", next_id) if next_id else None
+                chosen = max((step for step in (next_screen or {}).get("selected", {}).values() if step > screen.get("next_step", {}).get(e["name"], 0)), default=0)
+                second = next((item for item, step in (next_screen or {}).get("selected", {}).items() if step == chosen), None)
+                if second and (snapshot := screen.get("next_snapshot", {}).get(e["name"])):
+                    path = {"second": second, "screen": next_id, "screen_kind": next_screen["screen"], "targets": next_screen.get("targets", []), "snapshot": snapshot, "step": chosen}
+                    rows.append(option("select", f"select {e['name']} › {second} (as at step {chosen})", {"thing": i, "verb": "select", "path": path}, "select", e["name"], thing_ref(self.entity_ids.get(i)), note=f"then select {second}"))
             rows += [option("advance", "advance", {"verb": "advance"}, "advance", "", "modal:advance"), option("cancel", "cancel", {"verb": "cancel"}, "cancel", "", "modal:cancel")]
             if any(normalize_kind(e.get("kind")) in TYPING for e in ents):
                 rows.append(option("type", "type text into the field", {"verb": "type"}, "type", "", "modal:type"))
@@ -1424,13 +1807,13 @@ class World:
                 x0, y0, x1, y1 = rect
                 candidates.extend((-1, r, r["id"]) for r in self.mem.rows("entities")
                                   if r.get("place") == place and r.get("tile") and x0 <= r["tile"][0] <= x1 and y0 <= r["tile"][1] <= y1
-                                  and r["id"] not in on and r["id"] not in listed and r.get("state") != "merged" and r.get("status") != "gone"
+                                  and r["id"] not in on and r["id"] not in listed and r.get("state") != "merged" and r.get("status") != "gone" and r.get("src") != "map"
                                   and normalize_kind(r.get("kind")) not in TRANSIENT | ACTOR_KINDS and not _actor(r) and not _is_exit(r))
             def group_history(name, verb):
                 # scan remembered names per group (O(n²)); index only if place entity counts justify it.
                 members, seen = [], set()
                 for r in self.mem.rows("entities"):
-                    if r.get("place") != place or r.get("status") == "gone" or r.get("state") == "merged" or (str(r.get("name") or "").casefold() != name.casefold() and self.label(f"thing:{r['id']}").casefold() != name.casefold()): continue
+                    if r.get("place") != place or r.get("src") == "map" or r.get("status") == "gone" or r.get("state") == "merged" or (str(r.get("name") or "").casefold() != name.casefold() and self.label(f"thing:{r['id']}").casefold() != name.casefold()): continue
                     ref = f"thing:{r['id']}"; seen.add(r["id"])
                     members.append((ref, self.history(ref, place), fails.get(fail_key(place, verb, name if verb == "interact" else ref, inputs, ref))))
                 for i, e, ident in candidates:
@@ -1474,7 +1857,7 @@ class World:
             things = [row for _, row in sorted(things, key=lambda t: t[0])]
             far_groups, goal = {}, {self.canon(t) for t in targets}
             for r in self.mem.rows("entities"):
-                if r.get("place") != place or not r.get("tile") or not r.get("name") or r["id"] in on or r["id"] in listed or r.get("status") == "gone" or normalize_kind(r.get("kind")) in TRANSIENT or _is_exit(r): continue
+                if r.get("place") != place or r.get("src") == "map" or r.get("state") == "merged" or not r.get("tile") or not r.get("name") or r["id"] in on or r["id"] in listed or r.get("status") in ("gone", "merged") or normalize_kind(r.get("kind")) in TRANSIENT or _is_exit(r): continue
                 ref = f"thing:{r['id']}"
                 history = self.history(ref, place)
                 if not history.get("talked") and history.get("checked") is None and not history.get("walked_into") and fail_key(place, "approach", ref, inputs, ref) not in fails:
@@ -1502,11 +1885,39 @@ class World:
                         row["notes"].append(f"{len(others)} other{'' if len(others) == 1 else 's'} named {self.label(ref)} here: {outcome}")
                 remembered.append((_yx(tile, r["name"]), row))
             remembered = [row for _, row in sorted(remembered, key=lambda t: t[0])]
-            for direction, route in sorted(self.explore_dirs(place, fails).items(), key=lambda item: _yx(item[1]["to"], item[0])):
-                label = f"explore {direction}, {route.get('steps', len(route['dirs']))} steps, {route.get('unseen', 0)} unexplored cells that way"
-                ref = f"explore:{place}:{route['to'][0]},{route['to'][1]}"
-                # changed frontiers can be retried; each failed route shrinks known frontiers.
-                explores.append(option("explore", label, {"go_to": "unexplored", "dir": direction}, "approach", "unexplored", ref))
+            fronts = frontier_rows
+            frontier_targets = {self.canon(t) for t in targets if str(t).startswith("thing:") and ((self.mem.get("entities", str(t).partition(":")[2]) or {}).get("kind") == "frontier" or str(t).partition(":")[2] in frontier_by_id)}
+            focus = self.canon(getattr(self, "focus_target", None)) if self.canon(getattr(self, "focus_target", None)) in frontier_targets else next(iter(sorted(frontier_targets)), None)
+            if fronts:
+                available = []
+                failed_cells = {}
+                for frontier_row in fronts:
+                    ident = frontier_row["id"]
+                    intent = fail_key(place, "approach", "unexplored", inputs, f"explore:{place}:{ident}")
+                    hit = fails.get(intent) or {}
+                    failed = {tuple(cell) for cell in [*hit.get("failed_tiles", []), hit.get("failed_tile")] if cell}
+                    if failed: failed_cells[ident] = failed
+                goals = {tuple(cell) for frontier_row in fronts for cell in frontier_row.get("cells", []) if tuple(cell) not in failed_cells.get(frontier_row["id"], set())}
+                paths_by_cell = self._routes_to(place, goals)
+                for frontier_row in fronts:
+                    if frontier_row.get("_dirs"):
+                        for cell in frontier_row.get("cells", []):
+                            if tuple(cell) in goals: paths_by_cell[tuple(cell)] = frontier_row["_dirs"]
+                for frontier_row in fronts:
+                    paths = [(paths_by_cell[cell], cell) for cell in map(tuple, frontier_row.get("cells", [])) if cell in paths_by_cell and cell not in failed_cells.get(frontier_row["id"], set())]
+                    if paths:
+                        path, cell = min(paths, key=lambda item: (len(item[0]), item[1]))
+                        available.append((len(path), _yx(cell, frontier_row["id"]), frontier_row, path, cell))
+                selected = sorted(available, key=lambda item: (item[0], item[1]))[:4]
+                selected += [item for item in available if f"thing:{item[2]['id']}" in frontier_targets and item not in selected]
+                for steps, _, frontier_row, path, cell in selected:
+                    ident = frontier_row["id"]; ref = f"thing:{ident}"
+                    way_note = None
+                    if not spatial_goals and (way_in := self._way_in(place)) and sum(abs(self.pos[i]-way_in[i]) for i in (0, 1)) >= 3 and path:
+                        vx, vy = DIRS[path[0]]; dot = vx*(self.pos[0]-way_in[0]) + vy*(self.pos[1]-way_in[1])
+                        if dot: way_note = "away from where you came in" if dot > 0 else "back toward where you came in"
+                    row = option("explore", f"explore {_frontier_name(frontier_row)}, {steps} steps", {"go_to": "unexplored", "frontier": ident, "dir": path[0] if path else _direction(self.pos, cell)}, "approach", "unexplored", ref, ident, note=way_note, route_hint=path, intent_key=fail_key(place, "approach", "unexplored", inputs, f"explore:{place}:{ident}"))
+                    explores.append(row)
             for p in self.mem.rows("places"):
                 pid = p["id"]
                 if pid == place or pid not in live or p.get("screen") != "world": continue
