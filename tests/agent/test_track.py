@@ -1,6 +1,7 @@
 import numpy as np
 from PIL import Image
-from agent.track import Tracker
+import agent.track as track_module
+from agent.track import Odometer, Tracker
 
 W, H = 160, 144
 RNG = np.random.default_rng(1)
@@ -327,3 +328,80 @@ def test_odometer_held_label_is_set_while_tracked_press_runs():
     tracker = Tracker(); env = tracker.wrap(ListeningEnv()); env.press("RIGHT", 3)
     assert any(move[3] == "RIGHT" for seg in tracker.odometer.take() for move in seg["moves"])
     assert tracker.odometer.held is None
+
+
+def test_odometer_records_forced_one_tile_shift_without_held_key():
+    odo = Odometer(16); odo(frame(0), 0); odo(frame(16), 1)
+    [move] = odo.take()[0]["moves"]
+    assert move[0] == 1 and abs(move[1]) == 16 and move[2] == 0 and move[3] is None
+
+
+def test_odometer_verdict_uses_sequence_coverage_and_rejects_gaps_and_arrivals():
+    odo = Odometer(16); still = frame(0); odo(still, 0); odo(still, 1)
+    assert odo.verdict(1) == (0, 0)
+    odo(None, 2); assert odo.verdict(2) is None
+    odo(still, 3); assert odo.verdict(3) is None
+    odo.reset(); assert odo.verdict(1) is None
+
+
+def test_odometer_terminal_blank_is_not_a_camera_still_verdict():
+    odo = Odometer(16); odo(frame(0), 0); odo(Image.new("RGB", (W, H), "black"), 1)
+    assert odo.verdict(1) is None
+
+
+def test_tracker_reuses_still_verdict_and_still_updates_actor(monkeypatch):
+    before = frame(0, (60, 60)); after = before.copy()
+    pixels = np.asarray(after).copy(); pixels[64:68, 64:68] ^= 255; after = Image.fromarray(pixels)
+    odo = Odometer(16); odo(before, 0); odo(after, 1)
+    calls = []; tracker = Tracker(); tracker.seed([("npc", (68 / W, 68 / H), True)], before); tracker.odometer = odo
+    tracker.live_generation, tracker.live_seq = "g", 0; after.info.update(generation="g", frame_seq=1)
+    monkeypatch.setattr(track_module, "scroll", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("tracker searched")))
+    patch = tracker._patch
+    monkeypatch.setattr(tracker, "_patch", lambda *args: (calls.append(args), patch(*args))[1])
+    tracker._consume_live(after)
+    assert calls and tracker.frame is after and tracker.live_seq == 1 and tracker.tracks["npc"]["status"] == "live"
+
+
+def test_tracker_motion_verdict_preserves_existing_search_track_position(monkeypatch):
+    before, after = frame(0, (60, 60)), frame(1, (61, 60))
+    old, reused = Tracker(), Tracker()
+    seed = [("npc", (68 / W, 68 / H), True)]
+    old.seed(seed, before); reused.seed(seed, before)
+    odo = Odometer(16); odo(before, 0); odo(after, 1); reused.odometer = odo
+    searches = []; scroll = track_module.scroll
+    monkeypatch.setattr(track_module, "scroll", lambda *args, **kwargs: (searches.append(args), scroll(*args, **kwargs))[1])
+    old.update(after); reused.update(after, 1)
+    assert len(searches) == 2
+    for axis in ("x", "y"):
+        assert abs(old.tracks["npc"][axis] - reused.tracks["npc"][axis]) <= .5
+
+
+def test_tracker_preserves_old_search_for_large_odometer_shifts():
+    for dx in (4, 16):
+        before, after = frame(0, (60, 60)), frame(dx, (60 + dx, 60))
+        old, reused = Tracker(), Tracker(); seed = [("npc", (68 / W, 68 / H), False)]
+        old.seed(seed, before); reused.seed(seed, before)
+        odo = Odometer(16); odo(before, 0); odo(after, 1); reused.odometer = odo
+        assert max(map(abs, odo.verdict(1))) > 2
+        old.update(after); reused.update(after, 1)
+        assert old.tracks.keys() == reused.tracks.keys()
+        for ident in old.tracks:
+            assert all(np.array_equal(old.tracks[ident][key], reused.tracks[ident][key]) if key == "patch" else old.tracks[ident][key] == reused.tracks[ident][key] for key in old.tracks[ident])
+
+
+def test_live_camera_cut_keeps_tracker_clear_behavior():
+    before = frame(0); after = Image.fromarray(np.random.default_rng(33).integers(0, 256, (H, W, 3), dtype=np.uint8))
+    odo = Odometer(16); odo(before, 0); odo(after, 1)
+    tracker = Tracker(); tracker.seed([("sign", (.5, .5), False)], before); tracker.odometer = odo
+    tracker.live_generation, tracker.live_seq = "g", 0; after.info.update(generation="g", frame_seq=1)
+    tracker._consume_live(after)
+    assert tracker.live_seq == 1 and not tracker.tracks
+
+
+def test_live_terminal_blank_still_clears_tracker_tracks():
+    before, blank = frame(0), Image.new("RGB", (W, H), "black")
+    odo = Odometer(16); odo(before, 0); odo(blank, 1)
+    tracker = Tracker(); tracker.seed([("sign", (.5, .5), False)], before); tracker.odometer = odo
+    tracker.live_generation, tracker.live_seq = "g", 0; blank.info.update(generation="g", frame_seq=1)
+    tracker._consume_live(blank)
+    assert tracker.live_seq == 1 and not tracker.tracks

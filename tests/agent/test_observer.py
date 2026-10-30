@@ -2,6 +2,7 @@ import numpy as np
 from types import SimpleNamespace
 from PIL import Image
 
+import agent.observer as observer
 from agent.observer import _residual, bar_fill, changed, cut, for_model, snap, scroll, wait_settled
 
 
@@ -237,3 +238,62 @@ def test_bar_fill_prefers_the_hud_bar_over_panel_and_text_frames():
     assert bar_fill(scene(0), box) == 0.0
     assert bar_fill(scene(27), box) == 27 / 48
     assert bar_fill(Image.new("RGB", (120, 80), "white"), box) is None
+
+
+def test_frame_shift_skips_when_zero_profiles_are_strictly_best(monkeypatch):
+    rng = np.random.default_rng(31)
+    before = rng.integers(0, 256, (144, 160, 3), dtype=np.uint8)
+    after = before.copy()
+    for y in (2, 55, 94, 138): after[y:y + 3, 40:43] ^= 255
+    monkeypatch.setattr(observer, "scroll", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("scroll searched")))
+    assert observer._zero_profile_is_best(before, after, 4)
+    assert observer.frame_shift(Image.fromarray(before), Image.fromarray(after)) is None
+
+
+def test_frame_shift_profile_tie_keeps_full_search(monkeypatch):
+    checker = (np.indices((144, 160)).sum(0) % 2 * 255).astype(np.uint8)
+    before = np.repeat(checker[..., None], 3, axis=2); after = np.roll(before, 1, axis=0)
+    calls = []; monkeypatch.setattr(observer, "scroll", lambda *args, **kwargs: (calls.append(args), (0, -1))[1])
+    assert not observer._zero_profile_is_best(before, after, 4)
+    assert observer.frame_shift(Image.fromarray(before), Image.fromarray(after)) == (0, -1) and calls
+
+
+def test_frame_shift_keeps_old_zero_shift_decision_on_high_change(monkeypatch):
+    rng = np.random.default_rng(37); before = rng.integers(0, 256, (144, 160, 3), dtype=np.uint8)
+    after = before[..., [1, 2, 0]].copy(); calls = []
+    assert observer._zero_profile_is_best(before, after, 4) and changed(Image.fromarray(before), Image.fromarray(after)) > .5
+    monkeypatch.setattr(observer, "scroll", lambda *args, **kwargs: (calls.append(args), (0, 0))[1])
+    assert observer.frame_shift(Image.fromarray(before), Image.fromarray(after)) == (0, 0) and calls
+
+
+def test_frame_shift_keeps_existing_textured_translation_answers():
+    rng = np.random.default_rng(32)
+    texture = rng.integers(0, 256, (176, 192, 3), dtype=np.uint8)
+    for dx, dy in ((1, 0), (4, 0), (16, 0), (0, 1), (0, 4), (0, 16)):
+        before = texture[16:160, 16:176]
+        after = texture[16 + dy:160 + dy, 16 + dx:176 + dx]
+        old = observer.scroll(before, after, 4)
+        if old is None: old = observer.scroll(before, after, 16)
+        expected = old if old is not None else ("cut" if changed(Image.fromarray(before), Image.fromarray(after)) > .5 else None)
+        assert observer.frame_shift(Image.fromarray(before), Image.fromarray(after), tile_px=16) == expected
+
+
+def test_frame_shift_tile_retry_range_participates_in_profile_check(monkeypatch):
+    rng = np.random.default_rng(36); texture = rng.integers(0, 256, (144, 176, 3), dtype=np.uint8)
+    before, after = texture[:, :160], texture[:, 16:176]
+    calls = []; outcomes = iter((None, (-16, 0)))
+    monkeypatch.setattr(observer, "scroll", lambda *args, **kwargs: (calls.append(args), next(outcomes))[1])
+    assert not observer._zero_profile_is_best(before, after, 16)
+    assert observer.frame_shift(Image.fromarray(before), Image.fromarray(after), tile_px=16) == (-16, 0)
+    assert len(calls) == 2
+
+
+def test_frame_shift_keeps_66_and_71_row_translations():
+    for rows, expected_rows in ((list(range(4, 133, 4)), 66), (list(range(4, 141, 4)) + [142, 143], 71)):
+        rng = np.random.default_rng(expected_rows)
+        before = np.full((144, 160, 3), 80, dtype=np.uint8)
+        for y in rows: before[y] = rng.integers(0, 256, (160, 3), dtype=np.uint8)
+        after = before.copy(); after[2:] = before[:-2]
+        assert np.count_nonzero(np.any(before != after, axis=(1, 2))) == expected_rows
+        assert not observer._zero_profile_is_best(before, after, 4)
+        assert observer.frame_shift(Image.fromarray(before), Image.fromarray(after)) == observer.scroll(before, after, 4)

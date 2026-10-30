@@ -249,6 +249,161 @@ def test_skill_result_carries_last_non_none_self_at(monkeypatch):
     assert [move["self_at"] for move in result.moves] == [(.4, .5), (.6, .5), None]
 
 
+def test_route_fast_steps_only_nonfinal_presses_and_fully_settles_final(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from agent.observer import Settle
+    settled = []
+    class Odo:
+        seq = 0
+        tile_px = 16
+        def __call__(self, _frame): self.seq += 1
+        def pixels_since(self, at, through=None): return (-16, 0) if (through or self.seq) > at else (0, 0)
+    class Env(RecordingEnv):
+        def __init__(self):
+            super().__init__(); self.door = (-5, -5); self.npc = (-6, -6)
+        def press(self, key, frames=8, on_frame=None):
+            super().press(key, frames, None)
+            first = self.screenshot().copy(); first.putpixel((20 + len(self.keys), 20), (255, 0, 0))
+            for image in (first, first.copy()): self.odo(image); on_frame(image)
+    env = Env(); env.odo = Odo()
+    def wait(_env, **_kw):
+        settled.append(True)
+        return Settle(_env.screenshot(), True, 24, False)
+    monkeypatch.setattr(skills, "wait_settled", wait)
+    monkeypatch.setattr(skills, "scroll", lambda a, b, *args, **kw: (0, 0) if a.tobytes() == b.tobytes() else (-16, 0))
+    c = ctx(env); c.odometer = env.odo
+    result = approach(c, [.9, .5], [.5, .5], route={"dirs": ["RIGHT"] * 4})
+    assert result.status == "done" and result.inputs == 4
+    assert len(settled) == 2  # initial perception and the final route press only
+
+
+@pytest.mark.parametrize("pixels,blank,cut_frame,fast", [
+    ((16, 0), False, False, True), ((32, 0), False, False, True),
+    ((0, 0), False, False, False), ((8, 0), False, False, False),
+    ((16, 0), True, False, False), ((16, 0), False, True, False),
+])
+def test_continuing_step_fast_path_requires_whole_tile_and_clean_frames(monkeypatch, pixels, blank, cut_frame, fast):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from agent.observer import Settle
+    before = Image.new("RGB", (32, 32))
+    moved = before.copy(); moved.putpixel((16, 16), (255, 0, 0))
+    frames = [before, moved, moved]
+    if cut_frame: frames[-1] = Image.new("RGB", (32, 32), "white")
+    if blank: frames[-1] = Image.new("RGB", (32, 32), "white")
+    class Odo:
+        seq = 3
+        tile_px = 16
+        def pixels_since(self, _at, _through): return pixels
+    class Env:
+        pointer = False
+        def press(self, _direction, _count, on_frame=None):
+            for frame in frames[1:]: on_frame(frame)
+    c = Ctx(Env(), StubModel([]), tile_px=16, odometer=Odo())
+    c._last_press_at = 1
+    monkeypatch.setattr(skills, "_settled", lambda _ctx, **_kw: Settle(before, True, 6, blank))
+    monkeypatch.setattr(skills, "_blank", lambda _frame: blank)
+    monkeypatch.setattr(skills, "cut", lambda *_args, **_kw: cut_frame)
+    monkeypatch.setattr(skills, "scroll", lambda a, b, *args, **kw: (-16, 0) if a.tobytes() != b.tobytes() else (0, 0))
+    end, move, saw_blank, _ = skills._step(c, "RIGHT", before, continuing=True)
+    assert isinstance(end, Settle) and (end.waited == 0) is fast
+    assert saw_blank is blank
+
+
+def test_continuing_step_with_no_camera_shift_falls_back_and_marks_no_response(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from agent.observer import Settle
+    frame = Image.new("RGB", (32, 32))
+    class Odo:
+        seq = 1
+        tile_px = 16
+        def pixels_since(self, _at, _through): return (0, 0)
+    class Env:
+        pointer = False
+        def press(self, _direction, _count, on_frame=None): pass
+    c = Ctx(Env(), StubModel([]), tile_px=16, odometer=Odo())
+    c._last_press_at = 1
+    monkeypatch.setattr(skills, "_settled", lambda _ctx, **_kw: Settle(frame, True, 6, False))
+    end, move, blank, _ = skills._step(c, "RIGHT", frame, continuing=True)
+    assert end.no_response and move is None and not blank
+
+
+def test_live_stamped_step_falls_back_when_odometer_is_ahead_of_snapshot(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from agent.observer import Settle
+    before = Image.new("RGB", (32, 32)); one, two, latest = (before.copy() for _ in range(3))
+    one.info.update(generation=4, frame_seq=11); two.info.update(generation=4, frame_seq=12)
+    latest.info.update(generation=4, frame_seq=14)
+    class Odo:
+        seq = 15
+        tile_px = 16
+        def pixels_since(self, _at, _through): return (-16, 0)
+    class Env:
+        pointer = False
+        def press(self, _direction, _count, on_frame=None): on_frame(one); on_frame(two)
+        def snapshot(self): return SimpleNamespace(generation=4, frame_seq=14, image=latest)
+    settled = []
+    monkeypatch.setattr(skills, "_settled", lambda _ctx, **_kw: settled.append(True) or Settle(latest, True, 24, False))
+    monkeypatch.setattr(skills, "scroll", lambda a, b, *_args, **_kw: (-16, 0) if a is before and b is one else (0, 0))
+    c = Ctx(Env(), StubModel([]), tile_px=16, odometer=Odo())
+    end, _, _, _ = skills._step(c, "RIGHT", before, continuing=True)
+    assert settled and end.waited == 24
+    assert two.info["frame_seq"] == 12
+
+
+def test_live_stamped_step_uses_snapshot_when_callback_frames_are_older(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from agent.observer import Settle
+    before = Image.new("RGB", (32, 32)); ImageDraw.Draw(before).rectangle((0, 0, 7, 7), fill="red")
+    one, two, latest = (before.copy() for _ in range(3))
+    one.info.update(generation=4, frame_seq=11); two.info.update(generation=4, frame_seq=12)
+    latest.info.update(generation=4, frame_seq=14)
+    class Odo:
+        seq = 14
+        tile_px = 16
+        def pixels_since(self, _at, _through): return (-16, 0)
+    class Env:
+        pointer = False
+        def press(self, _direction, _count, on_frame=None): on_frame(one); on_frame(two)
+        def snapshot(self): return SimpleNamespace(generation=4, frame_seq=14, image=latest)
+    settled = []
+    monkeypatch.setattr(skills, "_settled", lambda _ctx, **_kw: settled.append(True) or Settle(latest, True, 24, False))
+    monkeypatch.setattr(skills, "scroll", lambda a, b, *_args, **_kw: (-16, 0) if a is before and b is one else (0, 0))
+    c = Ctx(Env(), StubModel([]), tile_px=16, odometer=Odo())
+    end, _, _, _ = skills._step(c, "RIGHT", before, continuing=True)
+    assert end.waited == 0 and end.frame is latest and not settled
+    assert two.info["frame_seq"] == 12
+
+
+def test_route_blank_during_nonfinal_press_falls_back_and_reports_scene_cut(monkeypatch):
+    import agent.skills as skills
+    from types import SimpleNamespace
+    from agent.observer import Settle
+    before = Image.new("RGB", (32, 32)); before.putpixel((2, 2), (255, 0, 0))
+    blank = Image.new("RGB", (32, 32), "white"); settles = []
+    class Odo:
+        seq = 0
+        tile_px = 16
+        def pixels_since(self, _at, _through): return (-16, 0)
+    class Env:
+        pointer = False
+        def screenshot(self): return before
+        def press(self, _direction, _count, on_frame=None):
+            self.odo.seq += 1; on_frame(blank)
+    env = Env(); env.odo = Odo()
+    def wait(_env, **_kw):
+        settles.append(True)
+        return Settle(before, True, 24, False) if len(settles) == 1 else Settle(blank, True, 24, True)
+    monkeypatch.setattr(skills, "wait_settled", wait)
+    result = approach(Ctx(env, StubModel([]), tile_px=16, odometer=env.odo), [.9, .5], [.5, .5], route={"dirs": ["RIGHT", "RIGHT"]})
+    assert result.status == "done" and result.reason == "scene cut"
+    assert len(settles) == 2
+
+
 def test_press_seq_presses_in_order_and_stops_at_blocked_key():
     env = RecordingEnv()
     result = press_seq(ctx(env), ["UP", "RIGHT", "NOPE", "A"])

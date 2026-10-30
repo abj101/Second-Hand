@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw
 from agent.env import Env
 from agent.locate import refine
 from agent.model import Ollama
-from agent.observer import _blank, _residual, changed, cut, for_model, scroll, wait_settled
+from agent.observer import Settle, _blank, _residual, changed, cut, for_model, scroll, wait_settled
 from agent.track import Odometer
 INTERACT_MIN_CHANGED_TILE_FRACTION = 0.25  # quarter-tile minimum change, calibrated on m1_building_live_150 S146-149 vs S123/S126; raise if sprite noise exceeds it
 @dataclass
@@ -51,13 +51,48 @@ def _result(status, reason, inputs, calls, before, after, total=(0, 0), blank=Fa
     moves = moves or []
     return SkillResult(status, reason, inputs, calls, before, after, tuple(total), blank, moves, self_at or next((m.get("self_at") for m in reversed(moves) if isinstance(m, dict) and m.get("self_at") is not None), None), failure, arrival_frame=arrival_frame)
 def _crossing(exit_target): return {"stage": "crossing", "reason": "exit not crossed"} if exit_target is not None else None
-def _step(ctx, direction, before):
+def _step(ctx, direction, before, *, continuing=False):
     if ctx.odometer is not None: ctx.odometer.tile_px = ctx.tile_px
     at = getattr(ctx.odometer, "seq", None)
     ctx._last_press_at = at
     frames = []
     ctx.env.press(direction, ctx.move_frames, on_frame=frames.append)
-    end = _settled(ctx)
+    end = None
+    if continuing and ctx.odometer is not None and ctx.tile_px and frames:
+        current, through = frames[-1], getattr(ctx.odometer, "seq", None)
+        snapshot = getattr(ctx.env, "snapshot", None)
+        if callable(snapshot):
+            latest = snapshot()
+            latest_seq = getattr(latest, "frame_seq", None)
+            latest_generation = getattr(latest, "generation", None)
+            info = current.info
+            callback_seq = info.get("frame_seq")
+            if (latest_seq is None or through != latest_seq or
+                    (callback_seq is not None and latest_seq < callback_seq) or
+                    (info.get("generation") is not None and callback_seq is None) or
+                    (info.get("generation") is not None and info.get("generation") != latest_generation) or
+                    (before.info.get("generation") is not None and before.info["generation"] != latest_generation)):
+                latest = None
+            else:
+                current, through = latest.image, latest_seq
+        elif (current.info.get("frame_seq") is not None and current.info["frame_seq"] != through or
+              current.info.get("generation") is not None and current.info.get("generation") != before.info.get("generation")):
+            latest = None
+        else:
+            latest = True
+        move = ctx.odometer.pixels_since(at, through)
+        axis = 0 if direction in ("LEFT", "RIGHT") else 1
+        whole = (move is not None and move[axis] != 0 and move[axis] % ctx.tile_px == 0
+                 and move[1 - axis] == 0)
+        previous = frames[-2] if len(frames) > 1 else None
+        newest_shift = scroll(previous, current) if previous is not None and latest is not None else None
+        if whole and newest_shift == (0, 0):
+            press_frames = [before, *frames]
+            scene_cut = any(cut(a, b) for a, b in zip(press_frames, press_frames[1:]))
+            if not any(_blank(f) for f in frames) and not scene_cut:
+                end = Settle(current, True, 0, False, {"frame_seq": through})
+    if end is None:
+        end = _settled(ctx)
     if all(f.tobytes() == before.tobytes() for f in [*frames, end.frame]):
         end.no_response = True; ctx._last_residual_box, ctx._last_residual_box_coverage = None, 0
         return end, None, end.blank_seen, None
@@ -114,12 +149,13 @@ def approach(ctx: Ctx, target_at: list[float], player_at: list[float] | None, *,
     if ctx.tile_px: delta[:] = [round(v / ctx.tile_px) * ctx.tile_px for v in delta]
     total, blocked, inputs, last_dir, pushed, axis_dirs, moves = [0, 0], set(), 0, None, False, {}, []
     result = lambda *args, **kw: _result(*args, moves=moves, **kw)
-    def step(direction, old):
-        end, move, saw_blank, self_at = _step(ctx, direction, old); at = getattr(ctx, "_last_press_at", None); moves.append({"dir": direction, "shift": move, "self_at": self_at, **({"at": at} if at is not None else {}), **({"no_response": True} if getattr(end, "no_response", False) else {})}); through = (getattr(end, "frame_stamp", None) or {}).get("frame_seq"); return end, ctx.odometer.pixels_since(at, through) if ctx.odometer is not None and at is not None else move, saw_blank
+    def step(direction, old, continuing=False):
+        fast = continuing and ctx.odometer is not None and ctx.tile_px
+        end, move, saw_blank, self_at = (_step(ctx, direction, old, continuing=True) if fast else _step(ctx, direction, old)); at = getattr(ctx, "_last_press_at", None); moves.append({"dir": direction, "shift": move, "self_at": self_at, **({"at": at} if at is not None else {}), **({"no_response": True} if getattr(end, "no_response", False) else {})}); through = (getattr(end, "frame_stamp", None) or {}).get("frame_seq"); return end, ctx.odometer.pixels_since(at, through) if ctx.odometer is not None and at is not None else move, saw_blank
     if route is not None:
         dirs = route.get("dirs", [])[:max(0, ctx.max_inputs)]
-        for direction in dirs:
-            end, move, saw_blank = step(direction, before); inputs += 1
+        for index, direction in enumerate(dirs):
+            end, move, saw_blank = step(direction, before, index < len(dirs) - 1); inputs += 1
             if getattr(end, "no_response", False): return result("blocked", "no response", inputs, calls, initial, end.frame, total, blank or saw_blank, failure={"stage": "route", "reason": "no response", "direction": direction})
             if cut(before, end.frame, saw_blank): return result("done", "scene cut", inputs, calls, initial, end.frame, total, blank or saw_blank)
             if move == (0, 0): return result("blocked", "route blocked", inputs, calls, initial, end.frame, total, blank or saw_blank, failure={"stage": "route", "reason": "route blocked", "direction": direction})

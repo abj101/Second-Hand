@@ -1,11 +1,12 @@
 """Spatial state and bookkeeping for the act path."""
 import hashlib, json, re
+import unicodedata
 from collections import Counter
 from dataclasses import replace
 from itertools import pairwise
 from PIL import Image, ImageDraw
 from numpy import ndarray
-from agent.memory import ACTOR_KINDS, STATIC_GATE, TRANSIENT, _actor, _base, _distance, _is_exit as _memory_is_exit, _nameable, normalize_kind, place_aliases, place_name
+from agent.memory import ACTOR_KINDS, STATIC_GATE, TRANSIENT, _actor, _base, _distance, _is_exit as _memory_is_exit, VIEW_MATCH, _nameable, _stored, _view_score, normalize_kind, place_aliases, place_name
 from agent.observer import changed, cut
 from agent.space import DIRS, ENCOUNTER_COST, UNKNOWN_COST, _carried, _outcomes, _refuses, _route_context, exit_to, fold, frontier, mark_exit, outward, push_dirs, push_failed, route, route_refuses, tile_of
 from agent.skills import SkillResult, approach, on_player, press
@@ -15,6 +16,8 @@ TRAVEL_MAX_INPUTS, BUMPS = 120, 3
 MISS_TO_STALE, ACTOR_STALE_STEPS = 2, 20
 LANDMARKS_PER_PLACE, MAP_W, MAP_H, VIEW_TOKENS = 8, 21, 15, 500
 _DROP = object()
+
+def _spot_name(value): return re.sub(r"\W+", " ", unicodedata.normalize("NFKC", str(value or "")).casefold(), flags=re.UNICODE).strip()
 
 def _checkpoint(value):
     if isinstance(value, (Image.Image, ndarray)): return _DROP
@@ -297,7 +300,7 @@ class World:
         self.entities = [{"id": ids.get(i), "name": e.get("name"), "kind": e.get("kind"), "at": e.get("at")}
                          for i, e in enumerate(per.get("entities", []))]
         if per.get("screen") == "world": self._tiers(per, place, ids)
-        if not reused and per.get("screen") == "world" and place and self.tile_px: self.frontiers(place, step)
+        if per.get("screen") == "world" and place and self.tile_px: self.frontiers(place, step)  # also when reused: observe_after takes the perception without refreshing frontiers (~10 ms)
         return proj, tiles, ids
     def _hits(self, per):  # entity index -> id of the live pixel track under it (within a tile)
         if not self.tile_px or self.tracker.arr is None: return {}
@@ -407,6 +410,9 @@ class World:
             if r.get("s") != ident: continue
             if r.get("p") == "does_nothing" and r.get("state") == "refuted" and r.get("ev"): out.append(f"not working: walked into {r.get('con', 0)}×, steps {min(r['ev'])}–{max(r['ev'])}")
             elif r.get("p") == "says" and r.get("why"): out.append(r["why"])
+        row = self.mem.get("entities", ident) or {}; tile = row.get("tile")
+        ground = self.mem.get("tiles", f"{row.get('place')}@{tile[0]},{tile[1]}") if _is_exit(row) and tile else None
+        if ground and ground.get("floor") is True and not ground.get("exit"): out.append("walked over, no way out here yet")  # a path the model called an exit; a warp needing a push still shows, only noted
         return "".join(f"; {n}" for n in out)
     def _view_rect(self, anchor, size):
         if not anchor or not self.tile_px: return None
@@ -444,13 +450,16 @@ class World:
             mx0, my0, mx1, my1 = x0 + 1, y0 + 1, x1 - 1, y1 - 1
             if self.mem.looks is not None and frame is not None and world_screen and not modal_screen and self.tile_px:
                 # assumes the pixel grid starts at (0,0) when settled; V0 matched all 1,083 frames, but scrolling-phase games need tracker phase.
-                gray, t = frame.convert("L"), self.tile_px
+                gray, t = frame.convert("L"), self.tile_px; checked, changed = 0, []
                 for x in range(x0, x1 + 1):
                     for y in range(y0, y1 + 1):
                         if (x, y) == tuple(self.pos) or (x, y) in self.actor_tiles: continue
                         ident = f"{place}@{x},{y}"; look = hashlib.blake2b(gray.crop(((x - x0) * t, (y - y0) * t, (x - x0 + 1) * t, (y - y0 + 1) * t)).tobytes(), digest_size=8).hexdigest()
-                        old = self.mem.get("looks", ident)
+                        old = self.mem.get("looks", ident); checked += 1
+                        if old and old.get("look") != look: changed.append((old["look"], look, (x, y)))
                         if not old or old.get("look") != look: self.mem.upsert("looks", {"id": ident, "place": place, "x": x, "y": y, "look": look, "step": step})
+                if hasattr(self.mem.looks, "link") and 2 * len(changed) < checked:  # a few cells changed in place: animation; most changed: a shifted grid or the wrong place
+                    for a, b, cell in changed: self.mem.looks.link(a, b, place, cell, step)
         matched = set(ids.values()) if place in live else set()
         for row in self.mem.rows("entities"):
             if row.get("place") not in live: continue
@@ -458,7 +467,7 @@ class World:
             status = old_status
             tier = row.get("tier", "landmark")
             is_matched = row.get("place") == place and ident in matched
-            if is_matched or status == "gone": continue
+            if is_matched or status == "gone" or row.get("src") == "map" or row.get("kind") == "spot": continue  # map handles and named spots do not age from picture misses
             if status == "seen": row = {**row, "status": "remembered"}; status = "remembered"
             if self._actor(ident, row):
                 if step - row.get("last", step) >= ACTOR_STALE_STEPS and status != "stale":
@@ -472,8 +481,10 @@ class World:
                 row = {**row, "misses": misses, "status": status}
             if row.get("status") != self.mem.get("entities", ident).get("status") or row.get("misses") != self.mem.get("entities", ident).get("misses"):
                 self.mem.upsert("entities", row)
-    def odometer_begin(self): self._odo_stats = {"frames": 0, "px": [0, 0], "uncertain": 0, "cuts": 0, "gap": False, "dropped": 0, "absorbed": 0, "drained": False, "segments": []}
-    def odometer_trace(self): return {k: v for k, v in (self._odo_stats or {}).items() if k not in ("drained", "segments")} if self._odo_stats and self._odo_stats["drained"] else None
+    def odometer_begin(self):
+        with self.odometer.lock: self.odometer.cost_ms = 0.0
+        self._odo_stats = {"frames": 0, "px": [0, 0], "uncertain": 0, "cuts": 0, "gap": False, "dropped": 0, "absorbed": 0, "drained": False, "segments": []}
+    def odometer_trace(self): return {**{k: v for k, v in (self._odo_stats or {}).items() if k not in ("drained", "segments")}, "cost_ms": self.odometer.cost_ms} if self._odo_stats and self._odo_stats["drained"] else None
     def odometer_segments(self): return self._odo_stats["segments"] if self._odo_stats and self._odo_stats["drained"] else None  # per-segment log, kept off odometer_trace so golden trace rows stay unchanged
     def _odometer_drain(self, through, place, step, bumps=(), next_per=None, next_place=None):
         segments = self.odometer.take(through=through)
@@ -966,6 +977,8 @@ class World:
         key = text.casefold()
         labelled = [p for p in places if self.place_label(p["id"]).casefold() == key]
         if len(labelled) == 1: return f"place:{labelled[0]['id']}"
+        legacy = [p for p in places if key == f"place {p['id'].rsplit('_', 1)[-1]}" and p['id'].rsplit("_", 1)[-1].isdigit()]
+        if len(legacy) == 1: return f"place:{legacy[0]['id']}"
         if (match := re.search(r"\s+\[([^\[\]]+)\]$", text)) and self.canon_place(match[1]) in maps:
             return self.canon(f"place:{match[1]}")
         named = [p for p in places if key in {n.casefold() for n in [place_name(p), p.get("called"), *place_aliases(p)] if n}]
@@ -1016,7 +1029,7 @@ class World:
             exit = next((x for x in self._exits(place, live) if x["tile"] == tile or any(d["tile"] == tile for d in x["doors"])), None) if place else None
             if not exit: return {}
             row = self.mem.get("tiles", f"{place}@{tile[0]},{tile[1]}") or {}
-            return {"status": exit["status"], "uses": exit["uses"], "dest": exit["dest"], "blocked": row.get("blocked", [])}
+            return {"status": exit["status"], "uses": exit["uses"], "dest": exit["dest"], "reason": exit["reason"], "blocked": row.get("blocked", [])}
         if kind != "thing" or not (row := self.mem.get("entities", ident)): return {}
         says = [r for r in self.mem.rows("relations") if r.get("s") == ident and r.get("p") == "says"]
         latest = max(says, key=lambda r: r.get("step", 0), default=None)
@@ -1095,12 +1108,20 @@ class World:
         rows = [p for p in self.mem.rows("places") if p.get("state") != "merged"]
         row = self.mem.get("places", place)
         if not row: return place
-        name = place_name(row)
-        if not name:  # unnamed reads "place <n>", n = the id's numeric suffix (minted ids: place, place_2, ...)
-            n = place.rsplit("_", 1)[-1]
-            return row.get("called") or self._shown(row, f"place {n if n.isdigit() else 1}")
-        duplicates = sum(place_name(p).casefold() == name.casefold() for p in rows) > 1
-        return row.get("called") or self._shown(row, f"{name} [{place}]" if duplicates else name)
+        source = row.get("called_src") or {}
+        name = str(row.get("called") or "").strip()
+        if source.get("tier") == "text" and _nameable(name):
+            duplicates = sum(str((p.get("called") or "")).casefold() == name.casefold() and (p.get("called_src") or {}).get("tier") == "text" for p in rows) > 1
+            return f"{name} [{place}]" if duplicates else name
+        def fallback(p):
+            n = p["id"].rsplit("_", 1)[-1]
+            hint = p.get("looks_like")
+            hinted = self.mem.get("places", hint[0]) if hint else None
+            looks_like = str(p.get("name") or p.get("called") or (hinted or {}).get("name") or (hinted or {}).get("called") or "").strip()
+            return f"area {n if n.isdigit() else 1}" + (f" (looks like: {looks_like})" if looks_like else "")
+        label = fallback(row)
+        duplicates = any(p.get("id") != place and fallback(p).casefold() == label.casefold() for p in rows)
+        return f"{label} [{place}]" if duplicates else label
 
     def here(self, place):
         unknown = ": the scene changed under the text; where you are is not known yet" if self.unsettled else ""
@@ -1116,9 +1137,52 @@ class World:
             seen.add(ref)
             if place in self.leads_to(ref): entered.append(self.label(ref))
         hint = (self.mem.get("places", place.split(":", 1)[1]) or {}).get("looks_like")
-        line = (f"{label}, entered through {', '.join(entered)}" if entered else label) + (f", partly looks like {self.place_label(hint[0])} ({hint[1]})" if hint else "") + unknown
+        hinted = self.mem.get("places", hint[0]) if hint else None
+        hint_label = (hinted or {}).get("name") or (hinted or {}).get("called") or (self.place_label(hint[0]) if hint else "")
+        line = (f"{label}, entered through {', '.join(entered)}" if entered else label) + (f", partly looks like {hint_label} ({hint[1]})" if hint else "") + unknown
+        line += self._spot_text(place.partition(":")[2] if place.startswith("place:") else place)
         offset = self._way_in_offset(place)
         return line + (f", now {offset} of where you came in" if offset else "")
+
+    def _near_spot(self, place):
+        spots = [e for e in self.mem.rows("entities") if e.get("kind") == "spot" and e.get("place") == place and e.get("tile")]
+        if not spots: return None
+        def distance(spot):
+            x, y = spot["tile"]
+            return abs(x - self.pos[0]) + abs(y - self.pos[1])
+        spot = min(spots, key=lambda e: (distance(e), str(e.get("name", "")).casefold()))
+        steps = distance(spot)
+        if steps > 12: return None
+        dx, dy = spot["tile"][0] - self.pos[0], spot["tile"][1] - self.pos[1]
+        direction = "here" if not steps else ", ".join(f"{abs(n)} tiles {word}" for n, word in ((dx, "east" if dx > 0 else "west"), (dy, "south" if dy > 0 else "north")) if n)
+        return spot["name"], spot.get("status", "maybe"), direction
+
+    def _spot_text(self, place):
+        spot = self._near_spot(place)
+        if not spot: return ""
+        name, status, distance = spot
+        return f', near "{name}" ({"maybe, " if status == "maybe" else ""}{distance})'
+
+    def name_here(self, name, keys, step):
+        name = str(name or "").strip()
+        place = self.mem.get("places", self.current_place) if self.current_place else None
+        if not place or place.get("screen") != "world" or self.unsettled or self.mem.unplaced == self.current_place or not name or len(name) > 40 or not _nameable(name): return None
+        normalized = _spot_name(name) or name.casefold()
+        spots = [e for e in self.mem.rows("entities") if e.get("kind") == "spot" and e.get("place") == self.current_place and (_spot_name(e.get("name")) or str(e.get("name", "")).casefold()) == normalized]
+        ident = re.sub(r"\s+", "_", normalized)
+        spot = spots[0] if spots else {"id": f"spot:{self.current_place}:{ident}", "place": self.current_place, "tile": list(self.pos), "name": name, "kind": "spot", "src": "map", "status": "maybe", "named": step, "last_named": step, "why": []}
+        why = list(spot.get("why", []))
+        for key in keys if isinstance(keys, list) else [keys]:
+            if key not in why: why.append(key)
+        return self.mem.upsert("entities", {**spot, "src": "map", "why": why, "last_named": step})
+
+    def confirm_spots(self, text, step):
+        words = _spot_name(text).split()
+        for spot in self.mem.rows("entities"):
+            if spot.get("kind") != "spot" or spot.get("status") != "maybe" or step - spot.get("named", step) < 20: continue
+            name = _spot_name(spot.get("name")).split()
+            if name and any(words[i:i + len(name)] == name for i in range(len(words) - len(name) + 1)):
+                self.mem.upsert("entities", {**spot, "status": "confirmed", "confirmed": step})
 
     def _way_in_offset(self, place):
         way_in = self._way_in(place)
@@ -1217,9 +1281,15 @@ class World:
                         "status": status, "option_status": option_status, "crossed": crossed, "reason": reason, "placement": best["row"].get("placement")})
         return sorted(out, key=lambda x: _yx(x["tile"], x["name"] or x["dir"]))
 
+    def _retired_frontier_cells(self, place):
+        return {tuple(cell) for row in self.mem.rows("entities")
+                if row.get("place") == place and row.get("kind") == "frontier" and row.get("src") == "map" and row.get("retired")
+                for cell in row.get("cells", [])}
+    def _frontier_cells(self, place):
+        return (frontier_cells(self.mem, place) if self.tile_px else set()) - self._retired_frontier_cells(place)
     def frontiers(self, place, step=0, focus=None):
         """Refresh and return stable map handles for unexplored regions in one place."""
-        cells = frontier_cells(self.mem, place) if self.tile_px else set()
+        cells = self._frontier_cells(place)
         old = [r for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier" and r.get("src") == "map" and r.get("status") == "open"]
         focus_id = str(focus or "").partition(":")[2]
         focused = {tuple(c) for c in (self.mem.get("entities", focus_id) or {}).get("cells", [])}
@@ -1377,11 +1447,13 @@ class World:
         if rows: return rows
         result = []
         walked = [(r["x"], r["y"]) for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True] or [self.pos]
-        regions = _side_regions(frontier_cells(self.mem, place) if self.tile_px else set(), walked)
+        regions = _side_regions(self._frontier_cells(place), walked)
         legacy = {}
         if not regions:
             for item in self.explore_dirs(place).values():
-                anchor = tuple(item["to"]); legacy[anchor] = item; regions.append({anchor})
+                anchor = tuple(item["to"])
+                if anchor in self._retired_frontier_cells(place): continue
+                legacy[anchor] = item; regions.append({anchor})
         for region in regions:
             cx = sum(x for x, _ in region) / len(region); cy = sum(y for _, y in region) / len(region)
             tile = min(region, key=lambda p: ((p[0]-cx)**2 + (p[1]-cy)**2, p))
@@ -1391,7 +1463,39 @@ class World:
             row["name"] = _frontier_name(row); result.append(row)
         return result
 
-    def view(self, goal_text, place):
+    def _explored_line(self, place, used_exit_box=None, span=None):
+        tiles = [r for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True]
+        if used_exit_box is None:
+            used = [(r["x"], r["y"]) for r in self.mem.rows("tiles") if r.get("place") == place and (exit := r.get("exit")) and exit.get("to") and exit["to"] != place]
+            used_exit_box = (min(x for x, _ in used), max(x for x, _ in used), min(y for _, y in used), max(y for _, y in used)) if used else ()
+        if span is None: span = max(self.size[i] // self.tile_px for i in (0, 1)) if self.size and self.tile_px else 10
+        fronts = self._listed_frontiers(place)
+        resolved = [r for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier" and r.get("src") == "map" and r.get("status") == "resolved"]
+        blocked = {(r["x"] + DIRS[d][0], r["y"] + DIRS[d][1]) for r in self.mem.rows("tiles") if r.get("place") == place for d in r.get("blocked", []) if d in DIRS}
+        parts = []
+        for side, outward, axis, nearest in (("north", lambda t: t[1] < self.pos[1], 1, min), ("east", lambda t: t[0] > self.pos[0], 0, max), ("south", lambda t: t[1] > self.pos[1], 1, max), ("west", lambda t: t[0] < self.pos[0], 0, min)):
+            walked = [r for r in tiles if outward((r["x"], r["y"]))]
+            extent = nearest(r["x"] if axis == 0 else r["y"] for r in walked) if walked else None
+            text = f"{side} walked to {'xy'[axis]}={extent}" if walked else f"{side} never walked"
+            if used_exit_box and extent is not None:
+                past = {"north": used_exit_box[2] - extent, "east": extent - used_exit_box[1], "south": extent - used_exit_box[3], "west": used_exit_box[0] - extent}[side]
+                if past >= span: text += f" ({past} past the used exits)"
+            side_fronts = [f for f in fronts if str(f.get("side", "")).startswith(side)]
+            cells = {tuple(c) for f in side_fronts for c in f.get("cells", [f.get("tile")]) if c}
+            wall_cells = cells | {tuple(c) for f in resolved if str(f.get("side", "")).startswith(side) for c in f.get("cells", [f.get("tile")]) if c}
+            if side_fronts:
+                unseen = sum(f.get("size", len(f.get("cells", []))) for f in side_fronts)
+                text += f", {len(side_fronts)} frontier{'s' if len(side_fronts) != 1 else ''} ({unseen} unseen)"
+            if wall_cells and wall_cells <= blocked: text += ", walled"
+            parts.append(text)
+        line = "Explored: " + "; ".join(parts)
+        if len(line) <= 200: return line
+        compact = [re.sub(r", (\d+) frontiers? \((\d+) unseen\)", r", \1F/\2 unseen", part).replace(", walled", ", wall") for part in parts]
+        return "Explored: " + "; ".join(compact)
+
+    def view(self, goal_text, place, fails=None):
+        # one screen width is the cap; wider built-up areas need per-place scale.
+        span = max(self.size[i] // self.tile_px for i in (0, 1)) if self.size and self.tile_px else 10
         live ={p["id"] for p in self.mem.rows("places") if p.get("state") != "merged" and p.get("screen") == "world"}  # navigable places only: the run-start place never lists
         populated = {r.get("place") for r in self.mem.rows("tiles")} | {e.get("place") for e in self.mem.rows("entities")}
         places = [p for p in self.mem.rows("places") if p.get("id") in live and (p.get("visits") or p["id"] in populated)]
@@ -1410,18 +1514,24 @@ class World:
         promoted = [e["id"] for e in self.mem.rows("entities") if e.get("place") in live and e.get("name")
                     and _base(e["name"]) in goal]
         self._promote(promoted)
-
-        label = self.place_label(place)
+        label = self.place_label(place) + self._spot_text(place.partition(":")[2] if place.startswith("place:") else place)
         tier = lambda e: e.get("tier", "interest" if normalize_kind(e.get("kind")) in ACTOR_KINDS else "transient" if normalize_kind(e.get("kind")) in TRANSIENT else "landmark")
         tiles = [r for r in self.mem.rows("tiles") if r.get("place") == place]
+        used = [(r["x"], r["y"]) for r in tiles if (exit := r.get("exit")) and exit.get("to") and exit["to"] != place]
+        used_exit_box = (min(x for x, _ in used), max(x for x, _ in used), min(y for _, y in used), max(y for _, y in used)) if used else ()
         seen = self.mem.get("seen", place) or {"cells": []}
         seen_cells = set(seen.get("cells", []))
         edges = frontier(self.mem, place)
         unseen_cells = unexplored(self.mem, place)
         walked = sum(r.get("floor") is True for r in tiles)
-        lines = [f"Here: {label} ({self.pos[0]},{self.pos[1]})  map: {walked} walked, {len(seen_cells)} seen, {len(edges)} untried edges ({len(unseen_cells)} unseen cells)" + (f", {past} unseen cells past open screen edges" if (past := len(open_cells(self.mem, place))) else "")]
-        by_direction = Counter(d for target in unseen_cells if (d := _direction(self.pos, target)))
-        if directions := ", ".join(f"{d} {by_direction[d]}" for d in ("UP", "DOWN", "LEFT", "RIGHT") if by_direction[d]): lines[0] += f"; unseen by direction: {directions}"
+        here = f"Here: {label} ({self.pos[0]},{self.pos[1]})  map: {walked} walked, {len(seen_cells)} seen, {len(edges)} untried edges ({len(unseen_cells)} unseen cells)" + (f", {past} unseen cells past open screen edges" if (past := len(open_cells(self.mem, place))) else "")
+        if used_exit_box:
+            x, y = self.pos
+            outside = {"north": used_exit_box[2] - y, "east": x - used_exit_box[1], "south": y - used_exit_box[3], "west": used_exit_box[0] - x}
+            side = max(outside, key=outside.get)
+            if outside[side] >= span: here += f", {outside[side]} tiles {side} of the used exits"
+        lines = [here]
+        lines.append(self._explored_line(place, used_exit_box, span))
 
         x0, y0 = self.pos[0] - MAP_W // 2, self.pos[1] - MAP_H // 2
         x1, y1 = x0 + MAP_W - 1, y0 + MAP_H - 1
@@ -1477,6 +1587,7 @@ class World:
             legend_refs[symbol] = f"thing:{(rec or {}).get('ident') or e['id']}"
             legend_lines[symbol] = legend_line
         has_look_wall = False
+        grid_start = len(lines)
         for y in range(y0, y1 + 1):
             row = []
             for x in range(x0, x1 + 1):
@@ -1561,7 +1672,7 @@ class World:
         grid_indexes = {}
         for i, line in enumerate(lines):
             if len("\n".join((*output, line))) <= VIEW_TOKENS * 4:
-                if 1 <= i <= MAP_H: grid_indexes[i - 1] = len(output)
+                if grid_start <= i < grid_start + MAP_H: grid_indexes[i - grid_start] = len(output)
                 output.append(line)
         fronts = self._listed_frontiers(place)
         frontier_cells = {tuple(cell) for row in fronts for cell in row.get("cells", [])}
@@ -1587,9 +1698,24 @@ class World:
         for _, _, row, _ in ranked:
             if len(listed) == 4: break
             if row["id"] not in chosen: listed.append(row); chosen.add(row["id"])
+        focus_id = target["id"] if target else None
+        remaining = [row for row in listed if row["id"] != focus_id]
+        remaining.sort(key=lambda row: bool((fails or {}).get(fail_key(place, "approach", "unexplored", (), f"explore:{place}:{row['id']}"))))
+        listed = ([target] if focus_id and target in listed else []) + remaining
         walked_rows = {(r["x"], r["y"]): r for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True}
         texts = getattr(self, "view_texts", [])
+        place_row = self.mem.get("places", place) or {}
+        place_labels = {self.place_label(place), str(place_row.get("name") or ""), str(place_row.get("called") or "")}
         menu_steps = {t.get("step") for t in texts if "(you chose" in str(t.get("text", ""))}  # the loop's own mark of a menu exchange (battles, shops): not directions
+        heard = {row["id"]: [] for row in listed}
+        for text in reversed(texts):  # latest first
+            at = text.get("at"); value = str(text.get("text", ""))
+            if text.get("where") not in place_labels or text.get("step") in menu_steps or not isinstance(at, (list, tuple)) or len(at) != 2 or not value: continue
+            distances = [(min(max(abs(at[i]-cell[i]) for i in (0, 1)) for cell in row.get("cells", [])), row["letter"], row["id"]) for row in listed if row.get("cells")]
+            if distances:
+                distance, _, owner = min(distances)
+                key = text.get("key") or value[:40]
+                if distance <= span and key not in heard[owner]: heard[owner].append(key)
         for row in listed:
             cells = [tuple(cell) for cell in row.get("cells", [])]
             checked = []
@@ -1600,20 +1726,16 @@ class World:
                 distance = min(max(abs(entity["tile"][i]-cell[i]) for i in (0, 1)) for cell in cells) if cells else 10**6
                 if distance <= 3: checked.append((distance, entity["name"]))
             checked_names = list(dict.fromkeys(name for _, name in sorted(checked)))[:1]
-            span = max(self.size[i] // self.tile_px for i in (0, 1)) if self.size and self.tile_px else 10
-            heard = []
-            for text in reversed(texts):  # latest first
-                at = text.get("at"); value = str(text.get("text", ""))
-                if text.get("where") != self.place_label(place) or text.get("step") in menu_steps or not isinstance(at, (list, tuple)) or len(at) != 2 or not value: continue
-                if cells and min(max(abs(at[i]-cell[i]) for i in (0, 1)) for cell in cells) <= span: heard.append(value[:40])
-            heard = list(dict.fromkeys(heard))[:1]
             found = next((item for item in ranked if item[2]["id"] == row["id"]), None)
             steps, cell = (found[0], found[3]) if found else ("?", tuple(row["tile"]))
             line = f"Frontier {row['letter']} {row['side']} ({row['size']} unseen) at {cell}, {steps} steps"
+            hit = (fails or {}).get(fail_key(place, "approach", "unexplored", (), f"explore:{place}:{row['id']}"))
+            if hit: line += f"; tried {hit.get('n', 0)}× ({hit.get('why', '')})"
+            else: line += "; no failed tries"
             walled, tried = _approaches(walked_rows, cells, row.get("side"), span // 2 + 1)
             if tried: line += f"; {walled} of {tried} approaches walled"
             if checked_names: line += f"; checked: {checked_names[0]}"
-            if heard: line += f'; heard: "{heard[0]}"'
+            if heard[row["id"]]: line += f"; heard: {', '.join(heard[row['id']][:3])}"
             line = line[:140]
             if len("\n".join((*output, line))) <= VIEW_TOKENS * 4: output.append(line)
         def add_detail_bundle(label, detail):
@@ -1708,8 +1830,9 @@ class World:
                     if len(walked_cells) >= 4 and k * 2 >= len(walked_cells): notes.append(f"{k} of {len(walked_cells)} steps over walked ground")
                     here_distance, end_distance = quest_distances.get(tuple(self.pos)), quest_distances.get(tuple(end_tile))
                     if here_distance is not None and end_distance is not None and here_distance != end_distance:
-                        notes.append(f"{'toward' if end_distance < here_distance else 'away from'} {self.label(focus_target)} ({here_distance} → {end_distance})")
-            state = "failed" if hit or history.get("status") == "refuted" else "worked" if history.get("talked") or history.get("checked") is not None or history.get("uses", 0) else "new"
+                        notes.append(f"{'toward' if end_distance < here_distance else 'away from'} {self.label(focus_target)} ({round(here_distance)} → {round(end_distance)})")
+            continuing_ground = history.get("reason") == "ground continues beyond it"
+            state = "failed" if hit or history.get("status") == "refuted" and not continuing_ground else "worked" if history.get("talked") or history.get("checked") is not None or history.get("uses", 0) else "new"
             return {"tool": tool, "label": label, "action": action, "notes": notes, "intent_key": key,
                     "exit": door, "ref": ref, "state": state}
         def free(label):
@@ -1760,7 +1883,8 @@ class World:
                 ref = exit_ref(x)
                 history = self.history(ref, place)
                 suffix = _beyond_suffix(beyond["exits"].get(x["tile"]))
-                if x["status"] == "refuted": note = x["reason"]
+                if x["reason"] == "ground continues beyond it": note = "open ground continues beyond it (not a door)"
+                elif x["status"] == "refuted": note = x["reason"]
                 elif x["option_status"] == "verified": note = f"crossed {history['uses']}× → {self.place_label(history['dest'])}{suffix}"
                 else: note = "exit, never crossed"
                 if not x["dir"] and x["option_status"] != "refuted":
@@ -1775,7 +1899,7 @@ class World:
                         row = option("approach", f"walk onto {self.label(ref, place)}{f' ({wall})' if wall else ''}{self._where(x['tile'])}", action, "approach", target, ref, x["ident"], note=note)
                         row["notes"].extend(f"pressed {d}: {'blocked' if d in here.get('blocked', []) else 'someone stood there' if d in here.get('held', []) else 'moved, no exit'}" for d in tried)
                         reach = self.mem.get("reach", f"{place}@{x['tile'][0]},{x['tile'][1]}")
-                        row["state"] = "worked" if x["crossed"] else "failed" if x["status"] == "refuted" or row["intent_key"] in fails or reach and reach.get("n", 0) > 0 or tried else "new"  # a tile whose pushes already failed is no untried door
+                        row["state"] = "worked" if x["crossed"] else "failed" if (x["status"] == "refuted" and x["reason"] != "ground continues beyond it") or row["intent_key"] in fails or (not (x["reason"] == "ground continues beyond it") and (reach and reach.get("n", 0) > 0 or tried)) else "new"  # a tile whose pushes already failed is no untried door
                         exits.append((key, row)); continue
                     for direction in [*untried, *tried] if untried else [None]:
                         fact = "all four pushes tried" if direction is None else f"pressed {direction}: blocked" if direction in here.get("blocked", []) else f"pressed {direction}: someone stood there" if direction in here.get("held", []) else f"pressed {direction}: moved, no exit" if direction in here.get("pushed", []) else "untried"
@@ -1788,7 +1912,8 @@ class World:
                         if x["tile"] and on_tile: text = f"press {direction} here: {', '.join(facts)}" if direction else "all four pushes tried here"
                         row = option(tool, text, {**action, "push": direction} if direction else action, "approach", target, ref, x["ident"], note=note, push=direction)
                         if direction in tried: row["notes"].insert(1, fact)
-                        row["state"] = "worked" if x["crossed"] else "failed" if x["status"] == "refuted" or direction is None or direction in tried or row["intent_key"] in fails else "new"
+                        continuing_ground = x["reason"] == "ground continues beyond it"
+                        row["state"] = "worked" if x["crossed"] else "failed" if (x["status"] == "refuted" and not continuing_ground) or (direction is None or direction in tried) and not continuing_ground or row["intent_key"] in fails else "new"
                         exits.append((key, row))
                     continue
                 label = f"{'go through' if history.get('uses') else 'go to'} {self.label(ref, place)}{self._where(x['tile'])}"
@@ -1796,7 +1921,7 @@ class World:
                 resolved = self.resolve(action["go_to"], per, place) if action.get("go_to") else None
                 row = option(tool, label, action, "approach", target, ref, x["ident"], door, note)
                 if x["crossed"]: row["state"] = "worked"
-                elif x["status"] == "refuted": row["state"] = "failed"
+                elif x["status"] == "refuted" and x["reason"] != "ground continues beyond it": row["state"] = "failed"
                 if action.get("go_to") and self.plan(resolved, exit=door) is None: row["notes"].append("no known route from here (remembered walls block every path)")
                 if beyond["dead_end"] and x["tile"] == beyond["through"]: row["notes"].insert(0, "everything unexplored from here is through this exit")
                 exits.append((_yx(x["tile"], label), row))
@@ -1844,8 +1969,9 @@ class World:
                 label = f"check {shown}{where}"
                 row = option("interact", label, {"thing": i if i >= 0 else ref, "verb": "interact"}, "interact", e["name"], ref, ident)
                 members = group_history(name, "interact")
-                failed = any(hit for _, _, hit in members)
-                worked = any(h.get("talked") or h.get("checked") is not None for _, h, _ in members)
+                own = next(((h, hit) for member, h, hit in members if member == ref), ({}, None))
+                failed = bool(own[1])
+                worked = bool(own[0].get("talked") or own[0].get("checked") is not None)
                 row["state"] = "failed" if failed else "worked" if worked else row["state"]
                 others = [m for m in members if m[0] != ref]
                 if others:
@@ -1875,8 +2001,9 @@ class World:
                 row = option("go_to", label, {"go_to": ref}, "approach", ref, ref, r["id"])
                 if not group_key.startswith("thing:"):
                     members = group_history(self.label(ref).casefold(), "approach")
-                    failed = any(hit for _, _, hit in members)
-                    worked = any(h.get("talked") or h.get("checked") is not None for _, h, _ in members)
+                    own = next(((h, hit) for member, h, hit in members if member == ref), ({}, None))
+                    failed = bool(own[1])
+                    worked = bool(own[0].get("talked") or own[0].get("checked") is not None)
                     row["state"] = "failed" if failed else "worked" if worked else row["state"]
                     others = [m for m in members if m[0] != ref]
                     if others:
@@ -1997,6 +2124,7 @@ class World:
                 if dirs is not None: break
             else: return None
             legs.append({"place": p, "dirs": dirs, "push": door["dir"], "expect": door["to"], "exit_tile": tile, "arrive": tuple(door["arrive"])}); pos, p = tuple(door["arrive"]), door["to"]
+        if target["kind"] == "place" and legs: return legs  # being there is the goal: a walk on to the place's anchor tile can step onto stairs (LV27b 263)
         tile = tuple(target["tile"]); facing = None
         if target["kind"] == "memory":
             found = self.beside(p, pos, tile)
@@ -2068,6 +2196,9 @@ class World:
                     key = _cross_key(place, tuple(leg["exit_tile"]), leg["expect"]); row = self.mem.get("crossings", key) or {"id": key, "n": 0}
                     self.mem.upsert("crossings", {**row, "miss": row.get("miss", 0) + 1}); push_failed(self.mem, place, tuple(leg["exit_tile"]), self._travel_push, step)
                     return self._travel_result(results, "blocked", f"leg {n} exit mismatch", ctx)
+                hit = None
+                if not arrival and edge and edge.get("src") == "inferred" and self.tile_px and (hit := self.mem.seen_view(result.after, "world", place, self.tile_px)) and hit[0] != leg["expect"]:
+                    arrival = (hit[0], tuple(hit[1]), "view")  # a guessed exit does not outrank the pixels of where you stand (LV27b 265: stairs "to outside" landed in a room)
                 if arrival and (arrival[2] in ("dialogue", "menu", "battle") or (self.mem.get("places", arrival[0]) or {}).get("screen") in ("dialogue", "menu", "battle")): return self._travel_result(results, "blocked", f"leg {n} modal opened", ctx)
                 wrong = arrival and arrival[0] != leg["expect"]
                 mismatch = wrong or not edge or edge.get("to") != leg["expect"] or arrival and tuple(edge["arrive"]) != arrival[1]
@@ -2078,6 +2209,7 @@ class World:
                     land_segments(edge, arrival is not None)
                     self._travel_segments = []
                     return self._travel_result(results, "blocked", f"leg {n} {'arrival' if wrong or edge and edge.get('to') == leg['expect'] else 'exit'} mismatch", ctx)
+                unconfirmed = not arrival and not hit and edge.get("src") == "inferred"  # a guessed exit and no pixels that agree with it
                 if not arrival and edge.get("src") == "inferred":
                     self.mem.match_place({"screen": "world"}, step, prev=place, cut=True, exit=(*leg["exit_tile"], edge.get("dir")))
                     arrive = self._locate(leg["expect"], result.after); edge = exit_to(self.mem, place, tuple(leg["exit_tile"]), cut_dir) or edge
@@ -2087,6 +2219,7 @@ class World:
                 self._land(place)
                 land_segments(edge, arrival is not None)
                 self._travel_segments = []
+                if unconfirmed: self.current_place, self._travel_open = leg["place"], True; return self._travel_result(results, "done", "", ctx)  # the loop re-identifies the landing from the settled frame, leaving from the place it left
             elif result.status != "done" and not (result.reason == "route blocked" and (self._facing_target(current, result) or screen_facing)):
                 return self._travel_result(results, result.status, f"leg {n} {result.reason or result.status}", ctx)
             if is_cut and not leg.get("expect"): self._travel_open = True; return self._travel_result(results, "done", f"leg {n} scene cut", ctx)  # a real cut, not a failure; the loop re-identifies the place
@@ -2118,9 +2251,19 @@ class World:
         row, name = self.mem.get("places", place), str(name or "").strip()
         if row and row.get("screen") == "world" and _nameable(name): self.mem.name_place(place, name, step)
 
+    def _views_agree(self, src, dst, dx, dy):  # one tile of one place looks the same whichever way it was reached: a stored view of src and of dst on the same tile that differ are two places
+        at = {}
+        for v in self.mem.rows("views"):
+            home, (ox, oy), _ = self.mem._home(v["place"]); at.setdefault(home, {})[(v["pos"][0] + ox, v["pos"][1] + oy)] = v
+        return all(w["shape"] != v["shape"] or _view_score(_stored(v), _stored(w), 0, 0) >= VIEW_MATCH for (x, y), v in at.get(src, {}).items() if (w := at.get(dst, {}).get((x + dx, y + dy))))
+
     def merge(self, src, dst, step, offset):
         if src == dst: return True
         dx, dy = offset
+        if not self._views_agree(src, dst, dx, dy):
+            row = self.mem.get("places", src) or {}
+            if row.get("merge_refused", [None])[0] != dst: self.mem.upsert("places", {**row, "merge_refused": [dst, step, "views disagree"]})
+            return False
         for row in self.mem.rows("crossings"):
             origin, other = row["id"].split(">", 1); place, tile = origin.split("@", 1)
             if place != src and other != src: continue

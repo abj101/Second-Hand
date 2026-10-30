@@ -1,7 +1,9 @@
 """Object tracks: pixels keep one id per thing between perceptions (0 requests). The vision model names things; this follows them.
 Every emulated frame goes through Tracker.update (wrap() hooks an env). A static track moves with the camera only; an actor track also
 centres on the pixels that changed beyond the camera shift near it (its own motion); lost = still and its patch is gone."""
+from bisect import bisect_left
 from threading import RLock
+from time import perf_counter
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,6 +15,7 @@ class Odometer:
     def __init__(self, tile_px=None):
         self.tile_px, self.lock, self.seq, self.held = tile_px, RLock(), None, None
         self._previous = None
+        self.cost_ms = 0.0
         self._segments, self._open, self._blank_wait = [], self._new(), False
     @staticmethod
     def _new(): return {"moves": [], "cut": None, "gap": False, "arrival": None, "frames": 0, "uncertain": 0, "_seqs": [], "_uncertain": [], "_end": None}
@@ -21,6 +24,25 @@ class Odometer:
         self._segments.append(self._open); self._open = self._new()
         self._previous = None
     def __call__(self, frame, seq):
+        start = perf_counter()
+        try: self._process(frame, seq)
+        finally:
+            with self.lock: self.cost_ms += (perf_counter() - start) * 1000
+    def _segment_for(self, seq):
+        for segment in self._segments + [self._open]:
+            seqs = segment["_seqs"]; index = bisect_left(seqs, seq)
+            if index < len(seqs) and seqs[index] == seq: return segment, index
+        return None, None
+    def verdict(self, seq):
+        if seq is None: return None
+        with self.lock:
+            segment, index = self._segment_for(seq)
+            if segment is None or segment["cut"] == "blank" and seq == segment["_end"]: return None
+            if index == 0 and segment["arrival"] is not None: return None
+            moves = segment["moves"]; i = bisect_left(moves, seq, key=lambda move: move[0])
+            move = moves[i] if i < len(moves) and moves[i][0] == seq else None
+            return (move[1], move[2]) if move else (0, 0)
+    def _process(self, frame, seq):
         with self.lock: previous, blank_wait = self._previous, self._blank_wait
         if frame is not None:
             arr = np.asarray(frame).astype(np.int16)
@@ -77,6 +99,7 @@ class Tracker:
         self.tile_px, self.tracks, self.frame, self.arr, self.ignore = tile_px, {}, None, None, []  # ignore: boxes (x0, y0, x1, y1) of screen-fixed motion, set by World
         self.phase = None  # (px, py): pixel phase of sprite centres, set by World from the player's motion-locked spot; None = unknown
         self.live_generation = self.live_seq = self.live_cursor = None
+        self._live_update_seq = None
         self.odometer = Odometer(tile_px)
     def clear(self): self.tracks = {}; self.frame = self.arr = None
     def _snap(self, x, y):
@@ -106,14 +129,17 @@ class Tracker:
     def moved(self):  # ids whose own motion (camera removed) since the last seed passes a quarter tile
         return {i for i, t in self.tracks.items() if max(map(abs, t["own"])) > self.tile_px / 4}
     def gone(self): return {i for i, t in self.tracks.items() if t["lost"] >= GONE_FRAMES}
-    def update(self, frame):
+    def update(self, frame, seq=None):
+        if seq is None: seq = self._live_update_seq
         arr = np.asarray(frame).astype(np.int16)
         if self.arr is None or not self.tracks:
             self.frame, self.arr = frame, arr; return
         if np.array_equal(arr, self.arr):  # still screen: nothing moves, but a thing already lost stays lost one more frame
             for t in self.tracks.values(): t["lost"] += t["lost"] > 0
             return
-        shift = scroll(self.frame, frame, 2)
+        verdict = self.odometer.verdict(seq) if seq is not None else None
+        if verdict == (0, 0): shift = (0, 0)
+        else: shift = scroll(self.frame, frame, 2)
         if shift is None and changed(self.frame, frame) > .5: self.clear(); self.frame, self.arr = frame, arr; return
         dx, dy = shift or (0, 0)  # ambiguous scroll = still camera; a flat screen mid-scroll would drift
         old, self.frame, self.arr = self.arr, frame, arr
@@ -143,7 +169,9 @@ class Tracker:
             self.clear(); self.live_generation, self.live_seq = generation, None
         if self.live_seq is not None and seq <= self.live_seq: return
         if self.live_seq is not None and seq != self.live_seq + 1: self.clear()
-        self.update(frame)
+        self._live_update_seq = seq
+        try: self.update(frame)
+        finally: self._live_update_seq = None
         self.live_seq = seq
         self.live_cursor = SimpleNamespace(generation=generation, frame_seq=seq,
             captured_monotonic=info.get("captured_monotonic"), image=frame)

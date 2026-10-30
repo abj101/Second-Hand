@@ -16,14 +16,16 @@ def test_uncrossed_exit_rows_offer_each_push_and_keep_tried_facts(tmp_path):
     world, per = setup(mem, [{"name": "exit: doorway", "kind": "exit", "at": at(2, 0), "placement": "bottom wall"}])
     rows = [o for o in world.options(per, "room", {}, 2, inputs=INPUTS) if o["ref"] == "exit:2,0"]
     assert len(rows) == 1 and rows[0]["label"] == "walk onto doorway (bottom wall), 2 right"
-    assert rows[0]["action"] == {"thing": 1, "verb": "approach", "onto": True} and rows[0]["notes"] == ["ground continues beyond it"]
+    assert rows[0]["action"] == {"thing": 1, "verb": "approach", "onto": True} and rows[0]["state"] == "new" and rows[0]["notes"] == ["open ground continues beyond it (not a door)"]
     push_failed(mem, "room", (2, 0), "LEFT", 3)
     row = mem.get("tiles", "room@2,0"); mem.upsert("tiles", {**row, "blocked": ["RIGHT"]})
     rows = [o for o in world.options(per, "room", {}, 4, inputs=INPUTS) if o["ref"] == "exit:2,0"]
-    assert len(rows) == 1 and rows[0]["state"] == "failed" and rows[0]["action"] == {"thing": 1, "verb": "approach", "onto": True}
+    assert len(rows) == 1 and rows[0]["state"] == "new" and rows[0]["action"] == {"thing": 1, "verb": "approach", "onto": True}
     refuted = next(x for x in world._exits("room", {p["id"] for p in mem.rows("places")}) if x["tile"] == (2, 0))
-    assert rows[0]["notes"][0] == refuted["reason"]
+    assert rows[0]["notes"][0] == "open ground continues beyond it (not a door)"
     assert rows[0]["notes"][1:] == ["pressed LEFT: moved, no exit", "pressed RIGHT: blocked"]
+    failed = world.options(per, "room", {rows[0]["intent_key"]: {"n": 1, "why": "blocked", "step": 4}}, 4, inputs=INPUTS)
+    assert next(o for o in failed if o["ref"] == "exit:2,0")["state"] == "failed"
     failed = world.options(per, "room", {rows[0]["intent_key"]: {"n": 1, "why": "route blocked", "step": 4}}, 5, inputs=INPUTS)
     walk = [o for o in failed if o["ref"] == "exit:2,0"]
     assert len(walk) == 1 and walk[0]["state"] == "failed" and mem.get("tiles", "room@2,0")["pushed"] == ["LEFT"]
@@ -31,12 +33,12 @@ def test_uncrossed_exit_rows_offer_each_push_and_keep_tried_facts(tmp_path):
     rows = [o for o in world.options(per, "room", {}, 5, inputs=INPUTS) if o["ref"] == "exit:2,0"]
     assert [o["action"].get("push") for o in rows] == [*push_dirs(mem, "room", (2, 0), "bottom wall"), "LEFT", "RIGHT"]
     assert all(o["label"].startswith(f"press {o['action']['push']} here:") and o["intent_key"].endswith(f">{o['action']['push']}") for o in rows)
-    assert rows[0]["notes"][0] == "ground continues beyond it"
+    assert rows[0]["notes"][0] == "open ground continues beyond it (not a door)"
     world.pos = (0, 0)
     for direction in DIRS: push_failed(mem, "room", (2, 0), direction, 5)
     rows = [o for o in world.options(per, "room", {}, 6, inputs=INPUTS) if o["ref"] == "exit:2,0"]
     refuted = next(x for x in world._exits("room", {p["id"] for p in mem.rows("places")}) if x["tile"] == (2, 0))
-    assert len(rows) == 1 and rows[0]["state"] == "failed" and rows[0]["label"] == "go to doorway, 2 right" and rows[0]["notes"][0] == "ground continues beyond it"
+    assert len(rows) == 1 and rows[0]["state"] == "new" and rows[0]["label"] == "go to doorway, 2 right" and rows[0]["notes"][0] == "open ground continues beyond it (not a door)"
 
 
 def test_uncrossed_exit_direction_facts_come_from_tile_memory(tmp_path):
@@ -47,7 +49,7 @@ def test_uncrossed_exit_direction_facts_come_from_tile_memory(tmp_path):
     rows = {o["action"]["push"]: o for o in world.options(per, "room", {}, 2, inputs=INPUTS) if o["ref"] == "exit:2,2"}
     assert rows["DOWN"]["label"].endswith(": toward the bottom wall, onto ground not yet seen")
     assert rows["UP"]["label"].endswith(": back onto floor you walked")
-    assert rows["RIGHT"]["label"].endswith(": onto a known exit to Hall")
+    assert rows["RIGHT"]["label"].endswith(": onto a known exit to area 1 (looks like: Hall)")
     assert all(o["notes"] == ["exit, never crossed"] for o in rows.values())
 
 
@@ -160,8 +162,8 @@ def test_leads_to_history_note_on_thing_option_from_source_and_destination(tmp_p
     def building_row(place):
         return next(row for row in world.options(per, place, {}, 31, inputs=INPUTS) if row["ref"] == f"thing:{ident}")
 
-    assert "leads to Hall 3×" in building_row("room")["notes"]
-    assert "leads to Hall 3×" in building_row("hall")["notes"]
+    assert "leads to area 1 (looks like: Hall) 3×" in building_row("room")["notes"]
+    assert "leads to area 1 (looks like: Hall) 3×" in building_row("hall")["notes"]
 
 
 def test_dialogue_offers_select_only_for_flagged_yes_and_no(tmp_path):
@@ -189,7 +191,7 @@ def test_room_lists_exits_things_explore_and_free_input_in_rule_order_with_notes
     assert tools[:1] == ["go_to"] and tools[1:1 + len(explores)] == ["explore"] * len(explores)
     assert tools[1 + len(explores):] == ["go_to", "go_to", "approach", "interact", "approach", "buttons"]
     assert [o["state"] for o in opts] == ["new"] * (3 + len(explores)) + ["worked"] * 2 + ["failed", "new"]
-    assert opts[0]["label"].startswith("go to Cave,")
+    assert opts[0]["label"].startswith("go to area 1 (looks like: Cave),")
     assert next(o for o in opts if o["label"].startswith("go through door,"))["action"] == {"thing": 1, "verb": "approach"}
     fake = next(o for o in opts if o["label"].startswith("go to fake,"))
     npc = next(o for o in opts if o["label"].startswith("talk to npc,"))
@@ -248,7 +250,7 @@ def test_known_places_each_have_a_concrete_route_row(tmp_path):
     world.beyond = lambda pid, screen=(): {"exits": {(0, 0): {"unused_exits": 1, "unexplored": 2}}, "dead_end": False, "through": None} if pid == "hall" else beyond(pid, screen)
     mem.mark_unreached("hall", (0, 0), (1, 0), 2)
     rows = [o for o in world.options(per, "room", {}, 3, inputs=INPUTS) if o["ref"] == "place:hall"]
-    assert len(rows) == 1 and rows[0]["label"].startswith("go to Hall, via ") and rows[0]["action"] == {"go_to": "place:hall"}
+    assert len(rows) == 1 and rows[0]["label"].startswith("go to area 1 (looks like: Hall), via ") and rows[0]["action"] == {"go_to": "place:hall"}
     assert rows[0]["state"] == "worked" and rows[0]["notes"] == ["visited 3×, last step 12 (1 unexplored exit, 2 unexplored spots beyond)", "not reached: stopped at (1,0) 1× (last step 2)"]
     explores = [row for row in world.options(per, "room", {}, 3, inputs=INPUTS) if row["tool"] == "explore"]
     assert explores and all(row["state"] == "new" for row in explores)
@@ -301,8 +303,8 @@ def test_two_room_exit_counts_only_departure_crossings(tmp_path):
     walk(world, "room", "hall", "RIGHT", 1); walk(world, "hall", "room", "LEFT", 2); walk(world, "room", "hall", "RIGHT", 3)
     room_labels = [o["label"] for o in world.options(per, "room", {}, 3, inputs=INPUTS) if o["tool"] != "buttons"]
     hall_labels = [o["label"] for o in world.options(per, "hall", {}, 3, inputs=INPUTS) if o["tool"] != "buttons"]
-    assert any(label.startswith("go through Hall,") for label in room_labels) and any(label.startswith("go through Room,") for label in hall_labels)
-    assert any("crossed 3× → Hall" in note for o in world.options(per, "room", {}, 3, inputs=INPUTS) for note in o["notes"])
+    assert any(label.startswith("go through area 1 (looks like: Hall),") for label in room_labels) and any(label.startswith("go through area 1 (looks like: Room),") for label in hall_labels)
+    assert any("crossed 3× → area 1 (looks like: Hall)" in note for o in world.options(per, "room", {}, 3, inputs=INPUTS) for note in o["notes"])
 
 
 def test_perceived_exit_never_crossed_is_unverified_then_refuted_after_two_failed_tries(tmp_path):
@@ -344,9 +346,9 @@ def test_inferred_exit_next_to_a_verified_one_is_listed_once(tmp_path):
 def test_beyond_counts_what_lies_through_each_exit_and_finds_the_dead_end(tmp_path):
     mem = Memory(tmp_path); chain(mem)
     world = World(mem, 16)
-    assert world.beyond("a") == {"exits": {(0, 0): {"unused_exits": 1, "unexplored": 0, "places": ["Room B", "Room C"]}}, "dead_end": True, "through": (0, 0)}
+    assert world.beyond("a") == {"exits": {(0, 0): {"unused_exits": 1, "unexplored": 0, "places": ["area 1 (looks like: Room B)", "area 1 (looks like: Room C)"]}}, "dead_end": True, "through": (0, 0)}
     b = world.beyond("b")  # both directions: back to A is fully explored, forward to C holds the unused exit
-    assert b["exits"] == {(0, 0): {"unused_exits": 0, "unexplored": 0, "places": ["Room A"]}, (1, 0): {"unused_exits": 1, "unexplored": 0, "places": ["Room C"]}}
+    assert b["exits"] == {(0, 0): {"unused_exits": 0, "unexplored": 0, "places": ["area 1 (looks like: Room A)"]}, (1, 0): {"unused_exits": 1, "unexplored": 0, "places": ["area 1 (looks like: Room C)"]}}
     assert b["dead_end"] and b["through"] == (1, 0)
     assert world.beyond("c")["dead_end"] is False  # its own unused exit is unexplored ground here
 
@@ -357,19 +359,19 @@ def test_exit_labels_say_what_lies_beyond_and_the_dead_end_note_comes_first(tmp_
     world.current_place = "a"; a = world.options(per, "a", {}, 3, inputs=INPUTS)
     right_a = next(o for o in a if (o.get("exit") or {}).get("tile") == [0, 0])
     assert right_a["notes"][0] == "everything unexplored from here is through this exit"
-    assert any("crossed 1× → Room B" in note and "1 unexplored exit beyond" in note for note in right_a["notes"])
+    assert any("crossed 1× → area 1 (looks like: Room B)" in note and "1 unexplored exit beyond" in note for note in right_a["notes"])
     assert right_a["action"] == {"go_to": "place:b"}
     world.current_place = "b"; b = world.options(per, "b", {}, 3, inputs=INPUTS)
     left_b = next(o for o in b if (o.get("exit") or {}).get("tile") == [0, 0])
     right_b = next(o for o in b if (o.get("exit") or {}).get("tile") == [1, 0])
-    assert left_b["notes"][0].startswith("crossed 1× → Room A")
+    assert left_b["notes"][0].startswith("crossed 1× → area 1 (looks like: Room A)")
     assert right_b["notes"][0] == "everything unexplored from here is through this exit"
 
 
 def test_view_says_when_everything_unexplored_is_through_one_exit(tmp_path):
     mem = Memory(tmp_path); chain(mem)
     world = World(mem, 16); world.current_place = "a"
-    assert "Everything unexplored from here is through: Room B" in world.view("", "a")
+    assert "Everything unexplored from here is through: area 1 (looks like: Room B)" in world.view("", "a")
     world.current_place = "c"
     assert "Everything unexplored from here is through:" not in world.view("", "c")
 
@@ -394,7 +396,7 @@ def test_untried_edge_into_a_seen_cell_is_not_unexplored_so_the_dead_end_fires(t
     exit_row = next(o for o in opts if (o.get("exit") or {}).get("tile") == [0, 0])
     assert exit_row["notes"][0] == "everything unexplored from here is through this exit"
     assert not any(o["tool"] == "explore" for o in opts)  # all unseen routes are blocked, so only the exit remains
-    assert "Everything unexplored from here is through: Room B" in world.view("", "a")
+    assert "Everything unexplored from here is through: area 1 (looks like: Room B)" in world.view("", "a")
 
 
 def test_each_explore_direction_has_a_ref_and_concrete_action(tmp_path, monkeypatch):
@@ -444,7 +446,7 @@ def test_same_name_group_carries_member_failure_and_note(tmp_path):
     rows = world.options(per, "room", fails, 3, inputs=INPUTS)
     group = next(o for o in rows if o["tool"] == "interact" and o.get("ref") != failed_ref)
     member = next(o for o in rows if o.get("ref") == failed_ref)
-    assert "nearest of 2" in group["label"] and group["state"] == "failed" and "2 others named bush here: nothing changed" in group["notes"][-1]
+    assert "nearest of 2" in group["label"] and group["state"] == "new" and "2 others named bush here: nothing changed" in group["notes"][-1]
     assert member["state"] == "failed"
 
 
@@ -455,8 +457,11 @@ def test_same_name_group_without_history_is_new_and_checked_member_makes_it_work
     assert row["state"] == "new"
     ident = world.entity_ids[2]
     mem.upsert("relations", {"id": "check-bush", "s": ident, "p": "says", "text": "nothing", "step": 2, "ev": [2]})
-    row = next(o for o in world.options(per, "room", {}, 4, inputs=INPUTS) if o["tool"] == "interact")
-    assert row["state"] == "worked" and "1 other named bush here: nothing" in row["notes"][-1]
+    rows = world.options(per, "room", {}, 4, inputs=INPUTS)
+    row = next(o for o in rows if o["tool"] == "interact" and o.get("ref") != f"thing:{ident}")
+    checked = next(o for o in rows if o.get("ref") == f"thing:{ident}")
+    assert row["state"] == "new" and "1 other named bush here: nothing" in row["notes"][-1]
+    assert checked["state"] == "worked"
 
 
 def test_same_name_group_includes_history_outside_viewport(tmp_path):
@@ -466,7 +471,7 @@ def test_same_name_group_includes_history_outside_viewport(tmp_path):
     assert world.label("thing:far-bush") == "bush (or: tree)"
     fails = {fail_key("room", "interact", "bush", INPUTS, "thing:far-bush"): {"why": "nothing changed", "n": 1, "step": 2}}
     group = next(o for o in world.options(per, "room", fails, 3, inputs=INPUTS) if o["tool"] == "interact")
-    assert group["state"] == "failed" and group["notes"][-1] == "1 other named bush here: nothing changed"
+    assert group["state"] == "new" and group["notes"][-1] == "1 other named bush here: nothing changed"
 
 
 def test_same_name_group_note_prefers_failure_over_earlier_checked_member(tmp_path):
@@ -476,7 +481,7 @@ def test_same_name_group_note_prefers_failure_over_earlier_checked_member(tmp_pa
     mem.upsert("relations", {"id": "checked-first", "s": world.entity_ids[1], "p": "says", "text": "a previous result", "step": 1, "ev": [1]})
     fails = {fail_key("room", "interact", "bush", INPUTS, failed_ref): {"why": "route blocked", "n": 1, "step": 2}}
     row = next(o for o in world.options(per, "room", fails, 3, inputs=INPUTS) if o["tool"] == "interact" and o.get("ref") not in {checked_ref, failed_ref})
-    assert row["state"] == "failed" and row["notes"][-1] == "2 others named bush here: route blocked"
+    assert row["state"] == "new" and row["notes"][-1] == "2 others named bush here: route blocked"
 
 
 def test_remembered_things_have_individual_rows_and_gone_things_are_hidden(tmp_path):

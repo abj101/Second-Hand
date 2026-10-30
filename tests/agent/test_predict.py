@@ -34,6 +34,10 @@ def test_result_prioritizes_novelty_then_failure_then_no_change():
     assert classify("done", ["screen_changes"], False) == "changed"
 
 
+def test_blocked_tile_movement_is_changed_without_novelty():
+    assert classify("blocked", ["no_change"], False, moved=True) == "changed"
+
+
 def test_m1_surprises_score_novelty_without_entity_churn():
     path = Path(__file__).parent / "data" / "r4_m1_rows.jsonl"
     rows = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]

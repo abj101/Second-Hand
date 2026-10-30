@@ -54,11 +54,10 @@ def fold(mem, place, pos, moves, tile_px, step, actors: frozenset[tuple[int, int
         for i in range(count):
             here = (here[0] + sx, here[1] + sy); floor = _get(mem, place, here) or _new(place, here, step)
             old = dict(floor, blocked=list(floor["blocked"]), pushed=list(floor["pushed"]))
-            if not carried or i == count - 1:
-                if floor["floor"] is not True: floor["floor"] = True; floor["step"] = step
-                mem.learn_look(place, here, "floor", step)
-                floor["walks"] = floor.get("walks", int(old.get("floor") is True)) + 1; floor["walked"] = step
-                _save(mem, floor, old)
+            if floor["floor"] is not True: floor["floor"] = True; floor["step"] = step
+            mem.learn_look(place, here, "floor", step)
+            floor["walks"] = floor.get("walks", int(old.get("floor") is True)) + 1; floor["walked"] = step
+            _save(mem, floor, old)
         _save(mem, row, before)
     return here
 def mark_exit(mem, place, tile, direction, to, arrive, step):

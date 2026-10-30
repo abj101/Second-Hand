@@ -40,7 +40,7 @@ def test_tile_of(tmp_path):
 def test_fold_walk_blocked_and_none(tmp_path):
     mem = Memory(tmp_path)
     assert fold(mem, "hall", (0, 0), [("RIGHT", (-48, 0)), ("RIGHT", (0, 0)), None], 16, 4) == (3, 0)
-    assert [mem.get("tiles", f"hall@{x},0") and mem.get("tiles", f"hall@{x},0")["floor"] for x in range(4)] == [None, None, None, True]
+    assert [mem.get("tiles", f"hall@{x},0") and mem.get("tiles", f"hall@{x},0")["floor"] for x in range(4)] == [None, True, True, True]
     assert mem.get("tiles", "hall@3,0")["blocked"] == ["RIGHT"]
     blank = Memory(tmp_path / "blank")
     fold(blank, "hall", (0, 0), [None], 16, 1)
@@ -58,17 +58,17 @@ def test_fold_records_each_normal_resolved_landing(tmp_path):
     assert mem.get("tiles", "hall@1,0")["walks"] == 1
     assert (mem.get("tiles", "hall@2,0")["walks"], mem.get("tiles", "hall@2,0")["walked"]) == (1, 3)
 
-def test_fold_carry_only_confirms_landing_cell(tmp_path):
+def test_fold_carry_marks_every_crossed_cell_walked(tmp_path):
     mem = Memory(tmp_path)
     assert fold(mem, "hall", (0, 0), [("RIGHT", (-32, 0))], 16, 1) == (2, 0)
     assert mem.get("tiles", "hall@0,0") is None
-    assert mem.get("tiles", "hall@1,0") is None
-    assert mem.get("tiles", "hall@2,0")["floor"] is True
+    assert (mem.get("tiles", "hall@1,0")["floor"], mem.get("tiles", "hall@1,0")["walks"], mem.get("tiles", "hall@1,0")["walked"]) == (True, 1, 1)
+    assert (mem.get("tiles", "hall@2,0")["floor"], mem.get("tiles", "hall@2,0")["walks"], mem.get("tiles", "hall@2,0")["walked"]) == (True, 1, 1)
 
 def test_fold_records_walk_counts_on_landings_and_keeps_old_floor_as_walked(tmp_path):
     mem = Memory(tmp_path)
     fold(mem, "hall", (0, 0), [{"dir": "RIGHT", "shift": (-32, 0)}], 16, 3)
-    assert mem.get("tiles", "hall@1,0") is None
+    assert (mem.get("tiles", "hall@1,0")["floor"], mem.get("tiles", "hall@1,0")["walks"], mem.get("tiles", "hall@1,0")["walked"]) == (True, 1, 3)
     assert (mem.get("tiles", "hall@2,0")["walks"], mem.get("tiles", "hall@2,0")["walked"]) == (1, 3)
     mem.upsert("tiles", {"id": "hall@3,0", "place": "hall", "x": 3, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": None})
     fold(mem, "hall", (2, 0), [{"dir": "RIGHT", "shift": (-16, 0)}], 16, 4)
@@ -498,3 +498,13 @@ def test_route_over_a_large_look_store_and_grid_is_fast(tmp_path):
     started = time.perf_counter()
     assert route(mem, "room", (0, 0), (29, 29)) is not None
     assert time.perf_counter() - started < 1.0
+
+
+def test_route_refuses_an_edge_blocked_under_a_linked_look(tmp_path):
+    mem = Memory(tmp_path / "memory"); tile(mem, "room", (0, 0)); tile(mem, "room", (1, 0))
+    mem.upsert("looks", {"id": "room@1,0", "place": "room", "x": 1, "y": 0, "look": "B", "step": 1})
+    mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    for step in (1, 2): mem.looks.add("A", "RIGHT:blocked", "room", (5, 5), step)
+    assert not route_refuses(mem, "room", (0, 0), "RIGHT")
+    mem.looks.link("A", "B", "room", (1, 0), 3)
+    assert route_refuses(mem, "room", (0, 0), "RIGHT")

@@ -1219,13 +1219,125 @@ def evaluate(run, *, from_step=None):
                   if (actual := truth.get(row.get("step"), {})).get("map") is not None}
     result["health"] = _health(result, world_maps)
     result["from_step"] = from_step
+    result["ladder"] = ladder(run)
     return result
+
+
+# Milestone ladder on RAM truth (evaluation only): the first truth row each rung holds. seen = rungs reached earlier.
+# Maps: 37 Red 1F, 0 Pallet (map_h 0 = title screen), 40 Oak's lab, 12 Route 1 (y 35 south .. 0 north), 1 Viridian, 42 Viridian Mart.
+LADDER = (
+    ("m0_left_bedroom", lambda t, prev, seen: t.get("map") == 37),
+    ("m0_left_house", lambda t, prev, seen: t.get("map") == 0 and (t.get("map_h") or 0) > 0),
+    ("m0_reached_lab", lambda t, prev, seen: t.get("map") == 40),
+    ("m1_starter", lambda t, prev, seen: (t.get("party") or 0) > 0),
+    ("first_battle_ended", lambda t, prev, seen: bool(prev.get("battle")) and not t.get("battle")),
+    ("reached_route1", lambda t, prev, seen: t.get("map") == 12),
+    ("m2_route1_north", lambda t, prev, seen: t.get("map") == 12 and isinstance(t.get("y"), int) and t["y"] <= 12 or t.get("map") == 1),
+    ("m3_mart_parcel", lambda t, prev, seen: t.get("map") == 42),  # the parcel is handed over on entering the Mart
+    ("m3_parcel_to_oak", lambda t, prev, seen: t.get("map") == 40 and "m3_mart_parcel" in seen),
+)
+
+
+def _step_types(trace, truth):
+    """Each trace step by its RAM before/after rows: battle, dialogue (text box), else failed execution, moved or no_move."""
+    kinds = Counter()
+    for row in trace:
+        before, after = truth.get(row.get("step")), truth.get(row.get("step", -1) + 1)
+        status = row.get("execution") if "execution" in row else (row.get("skill") or {}).get("status") if isinstance(row.get("skill"), dict) else None
+        if before is None: kinds["unknown"] += 1
+        elif before.get("battle"): kinds["battle"] += 1
+        elif before.get("text_box"): kinds["dialogue"] += 1
+        elif status in ("failed", "blocked"): kinds["failed"] += 1
+        elif after is None: kinds["unknown"] += 1
+        else: kinds["moved" if [before.get(k) for k in ("map", "y", "x")] != [after.get(k) for k in ("map", "y", "x")] else "no_move"] += 1
+    return dict(kinds)
+
+
+def _parent(run, manifest):
+    """The sibling run whose whole manifest is the longest proper prefix of this one: the run dir this lineage was copied from."""
+    best, size = [], 0
+    for other in run.parent.glob("*/manifest.jsonl"):
+        rows = [r.get("t") for r in read(other)]
+        if other.parent != run and size <= len(rows) < len(manifest) and rows == [r.get("t") for r in manifest[:len(rows)]]:
+            best, size = ([] if len(rows) > size else best) + [other.parent.name], len(rows)
+    return "|".join(sorted(best)) or None
+
+
+def _span(trace, truth, calls, lo):
+    """Milestone steps, best Route 1 y, step types and cost over steps > lo."""
+    steps = [r.get("step") for r in trace if isinstance(r.get("step"), int) and r["step"] > lo]
+    rows = [truth[s] for s in sorted(truth) if isinstance(s, int) and s > lo]
+    calls = [c for c in calls if isinstance(c.get("step"), int) and c["step"] > lo]
+    route1 = [t.get("y") for t in rows if t.get("map") == 12 and isinstance(t.get("y"), int)]
+    return {"steps": [min(steps), max(steps)] if steps else None,
+            "best_route1_y": min(route1) if route1 else None,
+            "step_types": _step_types([r for r in trace if isinstance(r.get("step"), int) and r["step"] > lo], truth),
+            "calls": len(calls), "requests": sum(c["requests"] if type(c.get("requests")) is int else 0 if c.get("cached") else 1 for c in calls),
+            "tokens": sum(int(c.get("prompt_tokens") or 0) + int(c.get("output_tokens") or 0) for c in calls if not c.get("cached"))}
+
+
+def ladder(run):
+    """The honest verdict of a run dir: milestone ladder over the whole lineage, and this invocation's tail apart from the inherited prefix."""
+    run = Path(run)
+    trace, calls, manifest = read(run / "trace.jsonl"), read(run / "calls.jsonl"), read(run / "manifest.jsonl")
+    truth = {r.get("step"): r for r in read(run / "truth.jsonl")}
+    seen, prev = {}, {}
+    for step in sorted(s for s in truth if isinstance(s, int)):
+        for name, holds in LADDER:
+            if name not in seen and holds(truth[step], prev, seen): seen[name] = step
+        prev = truth[step]
+    last = manifest[-1] if manifest else {}
+    inherited = int(last.get("start_checkpoint") or 0)  # a boot (or --from-step 0) inherits nothing
+    tail = _span(trace, truth, calls, inherited)
+    reached = [name for name, _ in LADDER if name in seen]
+    return {"milestones": {name: seen.get(name) for name, _ in LADDER},
+            "highest": reached[-1] if reached else None,
+            "lineage": _span(trace, truth, calls, 0),
+            "invocation": {"invocation": last.get("invocation"), "resumed_from_run": _parent(run, manifest) if last.get("resume") else None,
+                           "resumed_from_checkpoint": last.get("start_checkpoint"), "inherited_steps": inherited,
+                           "new_milestones": [name for name in reached if seen[name] > inherited], **tail}}
+
+
+def write_summary(run):
+    """Recompute summary.json from the run files; the runner calls this at the end of every invocation."""
+    result = evaluate(run)
+    try:
+        notebook = json.loads((Path(run) / "memory" / "notebook.json").read_text(encoding="utf-8"))
+        verdicts = [q.get("verdict") for q in notebook.get("quests", []) if q.get("expect") and q.get("verdict") in ("right", "wrong", "open")]
+        result["guesses"] = {name: verdicts.count(name) for name in ("right", "wrong", "open")}
+    except (OSError, json.JSONDecodeError):
+        result["guesses"] = {name: 0 for name in ("right", "wrong", "open")}
+    (Path(run) / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def ladder_table(runs):
+    """One markdown row per run: milestone steps, best Route 1 y, then this invocation's tail apart from the inherited prefix."""
+    short = ["bedroom", "house", "lab", "M1", "battle", "rt1", "M2", "mart", "M3"]  # LADDER order
+    lines = ["| run | " + " | ".join(short) + " | best y | from | tail | new | tail y | tail types | tail req | tail tok | all req |",
+             "|---|" + "---:|" * len(short) + "---:|---|---|---|---:|---|---:|---:|---:|"]
+    for run in runs:
+        lad = ladder(run); inv = lad["invocation"]; tail = inv["steps"]
+        fmt = lambda v: "-" if v is None else str(v)
+        origin = f"{inv['resumed_from_run'] or '?'}@{inv['inherited_steps']}" if inv["inherited_steps"] else "boot"
+        types = " ".join(f"{k}{v}" for k, v in sorted(inv["step_types"].items()))
+        lines.append(f"| {Path(run).name} | " + " | ".join(fmt(step) for step in lad["milestones"].values()) +
+                     f" | {fmt(lad['lineage']['best_route1_y'])} | {origin} | {fmt(tail and '-'.join(map(str, tail)))} | "
+                     f"{','.join(inv['new_milestones']) or 'none'} | {fmt(inv['best_route1_y'])} | {types} | {inv['requests']} | "
+                     f"{inv['tokens']} | {lad['lineage']['requests']} |")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "--lifecycle":
         print(json.dumps(_lifecycle(args[1]), indent=2, ensure_ascii=False))
+        raise SystemExit(0)
+    if args[:1] == ["--ladder"]:  # read-only; globs expanded here too, since PowerShell passes them through
+        import glob
+        runs = sorted({p for arg in args[1:] for p in (glob.glob(arg) if glob.has_magic(arg) else [arg]) if Path(p, "trace.jsonl").exists()})
+        if not runs: raise SystemExit("usage: eval_run.py --ladder runs/<id> [runs/<glob> ...]")
+        print(ladder_table(runs))
         raise SystemExit(0)
     flags, paths, from_step = set(), [], None
     i = 0

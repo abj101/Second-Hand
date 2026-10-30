@@ -4,6 +4,7 @@ import pytest
 from types import SimpleNamespace
 
 from agent.memory import Looks, Memory
+from agent.notebook import Notebook
 from agent.space import fold
 from agent.world import World
 from tests.agent.fakes import GridEnv
@@ -70,10 +71,10 @@ def test_frontier_resolves_from_every_printed_form_and_reports_walled_approaches
     letter = front["letter"]
     for form in (letter, f"Frontier {letter}", f"east edge {letter}", f"frontier {letter} east edge", front["name"]):
         assert world.ref(form) == f"thing:{front['id']}", form
-    world.view_texts = [{"where": "Room", "at": [1, 1], "step": 5, "text": "Wild FOE appeared! (you chose FIGHT)"},
-                        {"where": "Room", "at": [1, 2], "step": 4, "text": "The road east is closed"}]
+    world.view_texts = [{"key": "t2", "where": "Room", "at": [1, 1], "step": 5, "text": "Wild FOE appeared! (you chose FIGHT)"},
+                        {"key": "t1", "where": "Room", "at": [1, 2], "step": 4, "text": "The road east is closed"}]
     line = next(l for l in world.view("", "room").splitlines() if l.startswith("Frontier "))
-    assert "3 of 4 approaches walled" in line and 'heard: "The road east is closed"' in line  # a menu exchange is not directions
+    assert "3 of 4 approaches walled" in line and line.endswith("heard: t1")  # a menu exchange is not directions; keys, so the planner reads the whole text
 
 def test_unchanged_small_frontier_keeps_id_beside_larger_region(tmp_path, monkeypatch):
     import agent.world as spatial
@@ -139,14 +140,14 @@ def test_frontier_view_is_pure_and_bounds_neighbor_details(tmp_path, monkeypatch
     front = world.frontiers("room", 1)[0]
     mem.upsert("entities", {"id": "sign", "place": "room", "tile": [0, -1], "name": "sign", "kind": "furniture", "status": "remembered", "src": "perception"})
     mem.upsert("relations", {"id": "checked", "s": "sign", "p": "says", "text": "checked", "step": 2, "ev": [2]})
-    world.view_texts = [{"where": "Room", "at": [1, -1], "text": "north leads onward beyond the old path" * 3}]
+    world.view_texts = [{"key": "t9", "where": "Room", "at": [1, -1], "text": "north leads onward beyond the old path" * 3}]
     stores = ("entities", "tiles", "relations", "seen", "views")
     before = json.dumps([mem.rows(store) for store in stores], sort_keys=True)
     view = world.view("", "room")
     assert json.dumps([mem.rows(store) for store in stores], sort_keys=True) == before
     lines = [line for line in view.splitlines() if line.startswith("Frontier ")]
     assert len(lines) == 1 and len(lines[0]) <= 140
-    assert "checked: sign" in lines[0] and 'heard: "' in lines[0] and len(lines[0].split('heard: "', 1)[1].split('"', 1)[0]) <= 40
+    assert "checked: sign" in lines[0] and "heard: t9" in lines[0]
 
 def test_frontier_view_keeps_unreachable_focused_target_without_route(tmp_path):
     mem = Memory(tmp_path); place(mem, "room", "Room")
@@ -217,6 +218,7 @@ def test_frontier_options_view_and_large_frontier_timing(tmp_path, monkeypatch):
     assert f"Frontier {front['letter']} {front['side']} ({front['size']} unseen)" in view
 
 def test_quest_distance_field_follows_one_way_carry_and_explore_notes_are_relative(tmp_path):
+    import re
     from agent.space import DIRS, ENCOUNTER_COST, _carried, _outcomes, route, UNKNOWN_COST
     mem = Memory(tmp_path); place(mem, "room", "Room")
     mem.looks = Looks(tmp_path / "looks.jsonl", "run")
@@ -256,6 +258,8 @@ def test_quest_distance_field_follows_one_way_carry_and_explore_notes_are_relati
     toward_row = next(r for r in rows if r.get("action", {}).get("frontier") == "frontier-1")
     assert any(n.startswith("away from north edge A") for n in away_row["notes"])
     assert any(n.startswith("toward north edge A") for n in toward_row["notes"])
+    distance_notes = [n for n in (*away_row["notes"], *toward_row["notes"]) if "north edge A" in n and "→" in n]
+    assert distance_notes and all(re.fullmatch(r".*\(\d+ → \d+\)", n) for n in distance_notes)
     assert any("steps over walked ground" in n for n in away_row["notes"])
 
 def test_quest_distance_field_does_not_expand_through_goal_obstacle(tmp_path):
@@ -340,7 +344,7 @@ def test_odometer_carry_needs_one_press_and_records_resolved_presses(tmp_path):
     hop = {"dir": "RIGHT", "shift": (-32, 0), "at": 1}
     hop_world = fold_presses([hop], [(2, -32, 0, False)])
     assert hop_world.pos == (2, 0)
-    assert mem.get("tiles", "room@1,0") is None and mem.get("tiles", "room@2,0")["floor"] is True
+    assert mem.get("tiles", "room@1,0")["floor"] is True and mem.get("tiles", "room@1,0")["walks"] == 1 and mem.get("tiles", "room@2,0")["floor"] is True
     assert dict(mem.looks.outcomes("look-1", "RIGHT")) == {"carried:2": 1}
     two = [{"dir": "RIGHT", "shift": (-16, 0), "at": 1}, {"dir": "RIGHT", "shift": (-16, 0), "at": 3}]
     two_world = fold_presses(two, [(2, -16, 0, False), (4, -16, 0, False)])
@@ -403,6 +407,65 @@ def test_only_navigable_places_resolve_as_targets(tmp_path):
 
 def entity(mem, id, name, place, tile, seen=2):
     mem.upsert("entities", {"id": id, "name": name, "kind": "object", "place": place, "tile": tile, "seen": seen})
+
+
+def test_same_name_option_state_uses_the_shown_member_history(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    for x in range(3):
+        mem.upsert("tiles", {"id": f"room@{x},0", "place": "room", "x": x, "y": 0, "floor": True})
+    entity(mem, "sign-a", "sign", "room", [1, 0])
+    entity(mem, "sign-b", "sign", "room", [2, 0])
+    mem.upsert("relations", {"id": "says-sign-a", "s": "sign-a", "p": "says", "text": "A", "step": 2, "ev": [2]})
+    world = World(mem, 16); world.current_place, world.pos = "room", (0, 0)
+
+    rows = world.options({"screen": "world", "entities": []}, "room", {}, 3, targets=("thing:sign-b",))
+    untouched = next(row for row in rows if row.get("ref") == "thing:sign-b")
+    checked = next(row for row in rows if row.get("ref") == "thing:sign-a")
+    assert untouched["state"] != "worked"
+    assert "1 other named sign here: A" in untouched["notes"]
+    assert checked["state"] == "worked"
+
+
+def test_frontier_text_and_failure_notes_follow_the_nearest_frontier(tmp_path):
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,0", "place": "room", "x": 0, "y": 0, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    fronts = [
+        {"id": "frontier-a", "place": "room", "tile": [1, 0], "cells": [[1, 0]], "size": 1, "side": "north edge", "letter": "A"},
+        {"id": "frontier-b", "place": "room", "tile": [8, 0], "cells": [[8, 0]], "size": 1, "side": "east edge", "letter": "B"},
+    ]
+    world._listed_frontiers = lambda place: fronts
+    world._routes_to = lambda place, goals: {(1, 0): ["RIGHT"], (8, 0): ["RIGHT"] * 8}
+    world.view_texts = [{"key": "t1", "where": "Room", "at": [2, 0], "step": 4, "text": "The road east is closed"}]
+    fails = {spatial.fail_key("room", "approach", "unexplored", (), "explore:room:frontier-a"): {"n": 1, "why": "blocked"}}
+
+    lines = [line for line in world.view("", "room", fails).splitlines() if line.startswith("Frontier ")]
+    assert lines[0].startswith("Frontier B ")
+    assert "no failed tries" in lines[0] and "heard: t1" not in lines[0]
+    assert lines[1].startswith("Frontier A ")
+    assert "tried 1× (blocked)" in lines[1] and "no failed tries" not in lines[1]
+    assert "heard: t1" in lines[1]
+
+
+def test_used_exit_distance_appears_in_here_and_explored_lines(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room"); place(mem, "other", "Other")
+    mem.upsert("tiles", {"id": "room@8,-1", "place": "room", "x": 8, "y": -1, "floor": True, "exit": {"to": "other"}})
+    mem.upsert("tiles", {"id": "room@0,-22", "place": "room", "x": 0, "y": -22, "floor": True})
+    world = World(mem, 16); world.current_place, world.size = "room", (160, 144)
+
+    world.pos = (0, -17)
+    assert world.view("", "room").splitlines()[0].endswith(", 16 tiles north of the used exits")
+    explored = next(line for line in world.view("", "room").splitlines() if line.startswith("Explored: "))
+    assert "north walked to y=-22 (21 past the used exits)" in explored
+    world.pos = (2, -4)
+    assert "used exits" not in world.view("", "room").splitlines()[0]
+
+    empty = Memory(tmp_path / "empty"); place(empty, "empty", "Empty")
+    empty.upsert("tiles", {"id": "empty@0,0", "place": "empty", "x": 0, "y": 0, "floor": True})
+    no_exits = World(empty, 16); no_exits.current_place, no_exits.pos, no_exits.size = "empty", (0, -20), (160, 144)
+    view = no_exits.view("", "empty")
+    assert "used exits" not in view
 
 
 def test_held_push_refutes_exit_after_every_direction_was_tried(tmp_path):
@@ -580,7 +643,7 @@ def test_here_names_the_thing_that_leads_into_the_place(tmp_path):
     mem.upsert("relations", {"id": "entry", "s": "door", "p": "leads_to", "o": "inside", "src": "observed", "state": "live", "sup": 1, "con": 0})
     world = World(mem, 16)
 
-    assert world.here("inside") == "Room with counters, entered through large house door"
+    assert world.here("inside") == "area 1 (looks like: Room with counters), entered through large house door"
 
 
 def test_here_reports_offset_from_latest_known_way_in_and_restores(tmp_path):
@@ -589,17 +652,17 @@ def test_here_reports_offset_from_latest_known_way_in_and_restores(tmp_path):
     mem.upsert("crossings", {"id": "source@0,0>room", "n": 1, "last": 5})
     world = World(mem, 16); world.current_place, world.pos = "room", (0, 0)
 
-    assert world.here("room") == "Room, now 3 right of where you came in"
+    assert world.here("room") == "area 1 (looks like: Room), now 3 right of where you came in"
     restored = World(Memory(tmp_path), 16); restored.restore(world.state())
     assert restored.here("room") == world.here("room")
     world.pos = (-1, 0)
-    assert world.here("room") == "Room"
+    assert world.here("room") == "area 1 (looks like: Room)"
     world.pos = (0, 0)
     mem.upsert("crossings", {"id": "other@1,1>room", "n": 1, "last": 6})
     mem.upsert("tiles", {"id": "other@1,1", "place": "other", "x": 1, "y": 1, "exit": None})
-    assert world.here("room") == "Room"
+    assert world.here("room") == "area 1 (looks like: Room)"
     mem.unplaced = "room"
-    assert world.here("room") == "Room"
+    assert world.here("room") == "area 1 (looks like: Room)"
 
 
 def test_explore_options_note_direction_from_known_way_in_without_changing_labels(tmp_path, monkeypatch):
@@ -630,9 +693,9 @@ def test_explore_options_note_direction_from_known_way_in_without_changing_label
 
 def test_here_says_when_the_place_is_unsettled(tmp_path):
     mem = Memory(tmp_path); place(mem, "room", "Room"); world = World(mem, 16)
-    assert world.here("room") == "Room"
+    assert world.here("room") == "area 1 (looks like: Room)"
     world.unsettled = True
-    assert world.here("room") == "Room: the scene changed under the text; where you are is not known yet"
+    assert world.here("room") == "area 1 (looks like: Room): the scene changed under the text; where you are is not known yet"
 
 
 def test_world_before_does_not_store_a_dialogue_place_name(tmp_path):
@@ -813,7 +876,7 @@ def test_history_reads_actor_dialogue_object_checks_and_exit_truth(tmp_path):
                                            "walked_into": 0, "status": "seen", "last": 9}
     assert world.history("thing:sign")["checked"] == "The sign is old"
     assert world.history("thing:sign")["walked_into"] == 2
-    assert world.history("exit:2,0") == {"status": "verified", "uses": 1, "dest": "hall", "blocked": ["UP"]}
+    assert world.history("exit:2,0") == {"status": "verified", "uses": 1, "dest": "hall", "reason": "", "blocked": ["UP"]}
 
 
 def test_inferred_exit_keeps_destination_and_is_routable_without_a_departure(tmp_path):
@@ -826,9 +889,9 @@ def test_inferred_exit_keeps_destination_and_is_routable_without_a_departure(tmp
     exit = next(row for row in world._exits("room", live) if row["tile"] == (8, 0))
 
     assert exit["dest"] == "bedroom" and exit["status"] == "unverified" and exit["uses"] == 0
-    assert "label" not in exit and exit["head"] == "Bedroom"
+    assert "label" not in exit and exit["head"] == "area 1 (looks like: Bedroom)"
     assert "bedroom" in world._paths("room")
-    assert "Bedroom → Bedroom: possible exit, unverified (never crossed)" in world.view("", "room")
+    assert "area 1 (looks like: Bedroom) → area 1 (looks like: Bedroom): possible exit, unverified (never crossed)" in world.view("", "room")
 
 
 def test_loop_closure_needs_two_consistent_view_hits(tmp_path, monkeypatch):
@@ -1040,6 +1103,66 @@ def test_loop_travel_fetch_leg_traverses_three_rooms_and_faces_remembered_target
     assert row["act"]["action"]["go_to"] == "Fern" and row["skill"]["reason"] == ""
 
 
+def test_loop_cut_on_a_later_travel_leg_leaves_from_that_legs_place(tmp_path, monkeypatch):
+    # LV27b 263: leg 1 entered a room, leg 2 stepped onto its stairs; the cut was filed under the first place and minted a false exit back to it
+    from types import SimpleNamespace
+    from agent.loop import Loop
+    from agent import loop as loop_module
+    from tests.agent.fakes import GridEnv, StubModel
+
+    class TwoDoors(GridEnv):
+        def __init__(self): super().__init__(); self.room = 0
+        def _frame(self):
+            if self._transition:
+                self._transition += 1
+                if self._transition > 2: self.room += 1; self.scene = self.room; self.player = (8, 8); self._transition = 0
+            elif self._moving:
+                self._travel += 2
+                if self._travel >= self.tile_px:
+                    x, y = self.player; dx, dy = self._steps[self._direction]; self.player, self._travel, self._moving = (x+dx, y+dy), 0, False
+                    if self.player == self.door and self.room < 2: self._transition = 1
+
+    mem = Memory(tmp_path / "memory"); [mem.upsert("places", {"id": p, "name": p, "screen": "world", "state": "place", "edges": []}) for p in ("a", "b")]
+    mem.upsert("tiles", {"id": "a@1,0", "place": "a", "x": 1, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": {"dir": "RIGHT", "to": "b", "arrive": [0, 0]}})
+    for x in (0, 1, 2): mem.upsert("tiles", {"id": f"b@{x},0", "place": "b", "x": x, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": None})
+    entity(mem, "fern", "Fern", "b", [3, 0]); mem.upsert("entities", {**mem.get("entities", "fern"), "status": "remembered"})
+    env = TwoDoors(); player = {"name": "Player", "kind": "player", "at": [.5, .5]}
+    seen = {"screen": "world", "text": [], "entities": [player]}; model = StubModel([SimpleNamespace(data=seen), SimpleNamespace(data=seen)])
+    loop = Loop(env, model, mem, "grid"); loop.place, loop.prev_frame = "a", env.screenshot()
+    loop.world.self_spot, loop.world._self_from_motion = [.5, .5], True
+    monkeypatch.setattr(loop_module, "act", lambda *_a, **_k: SimpleNamespace(place="a", ops=[], action={"go_to": "Fern"}, expect="screen_changes", why="test", text=None))
+    row = loop.step()
+    assert env.room == 2 and "leg 2 scene cut" in row["skill"]["reason"]
+    crossed = sorted(c["id"].split("@")[0] for c in mem.rows("crossings"))
+    assert crossed == ["a", "b"], mem.rows("crossings")
+
+def test_exit_on_ground_walked_without_crossing_is_noted_in_the_view(tmp_path):
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    world = World(mem, 16); world.current_place, world.pos, world.size = "room", (0, 0), (160, 144)
+    for ident, tile, exit in (("path", (0, -1), None), ("door", (2, 0), {"dir": "UP", "to": "hall"}), ("gap", (-2, 0), None)):
+        mem.upsert("entities", {"id": ident, "name": f"exit: {ident}", "kind": "exit", "tier": "interest", "place": "room", "tile": list(tile), "status": "remembered", "last": 1})
+        if ident != "gap": mem.upsert("tiles", {"id": f"room@{tile[0]},{tile[1]}", "place": "room", "x": tile[0], "y": tile[1], "floor": True, "exit": exit})
+    lines = {name: next(l for l in world.view("", "room").splitlines() if l.startswith("Thing ") and f" {name} (" in l) for name in ("path", "door", "gap")}
+    assert {name: "walked over, no way out here yet" in line for name, line in lines.items()} == {"path": True, "door": False, "gap": False}, lines
+
+def test_frontiers_refresh_on_reused_perception_and_never_go_stale_from_misses(tmp_path, monkeypatch):
+    from PIL import Image
+    import agent.world as spatial
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    world = World(mem, 16); player = {"name": "Player", "kind": "player", "at": [.5, .5]}
+    cells = {(x, -2) for x in range(-2, 3)}; monkeypatch.setattr(spatial, "unexplored", lambda *_: set(cells))
+    world.before({"screen": "world", "entities": [player], "text": []}, "room", None, (160, 144), 1)
+    ident = next(r["id"] for r in mem.rows("entities") if r.get("kind") == "frontier")
+    for step, color in ((2, "red"), (3, "blue"), (4, "green")):  # the frontier's tile is on screen, never perceived
+        per = {"screen": "world", "entities": [player], "text": []}
+        world.observe_after(per, Image.new("RGB", (160, 144), color), False, "room", (160, 144), step)
+        world.before(per, "room", None, (160, 144), step)  # the next step reuses the after-action perception
+        row = mem.get("entities", ident)
+        assert (row["status"], row["last"]) == ("open", step)
+    for step, color in ((5, "white"), (6, "black")):  # misses with no refresh between them
+        world.observe_after({"screen": "world", "entities": [player], "text": []}, Image.new("RGB", (160, 144), color), False, "room", (160, 144), step)
+    assert mem.get("entities", ident)["status"] == "open"
+
 def test_evidence_counts_distinct_world_frames_and_restores_seen_entities(tmp_path):
     from PIL import Image
 
@@ -1137,8 +1260,8 @@ def test_resolve_place_labels_precede_entity_names_and_gone_targets_remain_execu
     world = World(mem, 16); world.current_place = "p_2f"
     screen = {"entities": [{"name": "world", "kind": "object"}]}
 
-    assert world.place_label("p_world") == "Town [p_world]"
-    assert world.resolve("Town [p_world]", screen, "p_2f")["id"] == "p_world"
+    assert world.place_label("p_world") == "area 1 (looks like: Town) [p_world]"
+    assert world.resolve("area 1 (looks like: Town) [p_world]", screen, "p_2f")["id"] == "p_world"
     assert world.resolve("p_world", screen, "p_2f")["id"] == "p_world"
     assert world.resolve("Chest", {"entities": []}, "p_2f") == {
         "kind": "memory", "place": "p_2f", "tile": (2, 0), "id": "gone-chest", "stale": False}
@@ -1165,15 +1288,15 @@ def test_world_view_is_bounded_deterministic_promotes_goal_and_caps_landmark_map
     view = world.view("Find Chest near Maple", "here")
 
     assert view == world.view("Find Chest near Maple", "here") and len(view) <= 2000
-    assert view.startswith("Here: Atrium (0,0)  map: 2 walked, 2 seen,")
+    assert view.startswith("Here: area 1 (looks like: Atrium) (0,0)  map: 2 walked, 2 seen,")
     assert "Map: . walked, , seen, # blocked side, E exit already used, @ you" in view
-    assert "E at (0,-1) Kitchen → Kitchen: possible exit, unverified (never crossed)" in view and "Place: Kitchen" in view
+    assert "E at (0,-1) area 1 (looks like: Kitchen) → area 1 (looks like: Kitchen): possible exit, unverified (never crossed)" in view and "Place: area 1 (looks like: Kitchen)" in view
     assert "Thing A Chest (1, 0) object last seen (1, 0) step 4; may have moved" in view
     assert "Vanished" not in view and "Merged ghost" not in view
     assert mem.get("entities", "goal")["tier"] == "interest"
     assert all(f"Landmark {i}" in view for i in range(2, 10))
     assert all(f"Landmark {i}" not in view for i in range(2))
-    assert view.index("Place: Kitchen") < view.index("Edges:")
+    assert view.index("Place: area 1 (looks like: Kitchen)") < view.index("Edges:")
 
 
 def test_world_view_place_ranking_prefers_goal_overlap_and_keeps_duplicate_labels_unique(tmp_path):
@@ -1187,8 +1310,8 @@ def test_world_view_place_ranking_prefers_goal_overlap_and_keeps_duplicate_label
 
     view = world.view("reach forest", "here")
 
-    assert len(labels) == len(set(labels)) and "Town [here]" in labels and "Town [p_world]" in labels
-    assert view.index("Place: Forest") < view.index("Place: Cave")
+    assert len(labels) == len(set(labels)) and "area 1 (looks like: Town) [here]" in labels and "area 1 (looks like: Town) [p_world]" in labels
+    assert view.index("Place: area 1 (looks like: Forest)") < view.index("Place: area 1 (looks like: Cave)")
 
 
 def test_world_view_groups_entities_and_hides_unseen_model_stubs(tmp_path):
@@ -1300,7 +1423,81 @@ def test_called_place_name_precedes_picture_name_without_changing_matching(tmp_p
     assert world.place_label("lab") == "Lab X" and world.resolve("shop", {"entities": []}, "lab")["id"] == "lab"
     assert world.here("lab") == "Lab X"
     place(mem, "unnamed", "kitchen")
-    assert world.place_label("unnamed") == "kitchen"
+    assert world.place_label("unnamed") == "area 1 (looks like: kitchen)"
+
+
+def test_cited_name_op_replaces_the_unnamed_place_label(tmp_path):
+    mem = Memory(tmp_path); place(mem, "p", "kitchen")
+    world = World(mem, 16)
+    nb = Notebook(tmp_path, ref=world.ref, canon=world.canon, label=world.label,
+                  name=lambda ref, text, key, step: mem.call(ref.partition(":")[2], text, step, tier="text", key=key, store="places"))
+    t1 = nb.heard(1, None, "p", "This is Hall")
+    assert world.place_label("p") == "area 1 (looks like: kitchen)"
+    nb.apply_ops([{"op": "name", "key": "place:p", "text": "Hall", "why": [t1]}], 2)
+    assert world.place_label("p") == "Hall"
+
+
+def test_world_explored_line_uses_coverage_and_bumped_frontier_cells_without_writes(tmp_path):
+    mem = Memory(tmp_path); place(mem, "p", "outside")
+    mem.upsert("tiles", {"id": "p@-1,0", "place": "p", "x": -1, "y": 0, "floor": True})
+    mem.upsert("tiles", {"id": "p@0,0", "place": "p", "x": 0, "y": 0, "floor": True, "blocked": ["UP", "DOWN"]})
+    mem.upsert("entities", {"id": "north", "place": "p", "kind": "frontier", "src": "map", "status": "open", "side": "north edge", "tile": [0, -1], "letter": "A", "cells": [[0, -1]], "size": 1})
+    mem.upsert("entities", {"id": "south", "place": "p", "kind": "frontier", "src": "map", "status": "resolved", "side": "south edge", "tile": [0, 1], "cells": [[0, 1]], "size": 1})
+    world = World(mem, 16); world.current_place, world.pos = "p", (0, 0)
+    before = {name: len(mem.rows(name)) for name in ("places", "entities", "tiles", "seen", "crossings")}
+    view = world.view("", "p")
+    explored = [line for line in view.splitlines() if line.startswith("Explored:")]
+    assert len(explored) == 1 and len(explored[0]) <= 200
+    assert "north never walked, 1 frontier (1 unseen), walled" in explored[0]
+    assert "west walked to x=-1" in explored[0] and "east never walked" in explored[0] and "south never walked, walled" in explored[0]
+    assert before == {name: len(mem.rows(name)) for name in before}
+
+
+def test_name_here_stores_and_merges_spots_shows_nearby_and_confirms_from_repeated_text(tmp_path):
+    mem = Memory(tmp_path); place(mem, "p", "outside")
+    world = World(mem, 16); world.current_place, world.pos = "p", (2, 3)
+    nb = Notebook(tmp_path, ref=world.ref, canon=world.canon, label=world.label,
+                  name=lambda ref, text, key, step: world.name_here(text, key, step) if ref == "here" else mem.call(ref.partition(":")[2], text, step, tier="text", key=key, store="places" if ref.startswith("place:") else "entities"),
+                  confirm_spots=world.confirm_spots)
+    t1 = nb.heard(1, None, "p", "The Route 1 sign is here")
+    t2 = nb.heard(2, None, "p", "Route 1 is written nearby")
+    assert nb.apply_ops([{"op": "name", "key": "here", "text": "ROUTE 1", "why": [t1, t2]}], 3)[0]["result"] == "ok"
+    assert len([e for e in mem.rows("entities") if e.get("kind") == "spot"]) == 1
+    assert next(e for e in mem.rows("entities") if e.get("kind") == "spot")["why"] == [t1, t2]
+    assert 'near "ROUTE 1" (maybe, here)' in world.here("p")
+    assert 'near "ROUTE 1" (maybe, here)' in world.view("", "p").splitlines()[0]
+    world.pos = (14, 3); assert 'near "ROUTE 1"' in world.here("p")
+    world.pos = (15, 3); assert 'near "ROUTE 1"' not in world.here("p") and 'near "ROUTE 1"' not in world.view("", "p").splitlines()[0]
+    t3 = nb.heard(4, None, "p", "Route 1 sign")
+    nb.apply_ops([{"op": "name", "key": "here", "text": "route-1", "why": [t3]}], 5)
+    assert len([e for e in mem.rows("entities") if e.get("kind") == "spot"]) == 1
+    nb.heard(23, None, "p", "Route 1")
+    assert mem.rows("entities")[-1]["status"] == "confirmed"
+    world.pos = (2, 3); assert 'near "ROUTE 1" (here)' in world.here("p")
+    mem.unplaced = "p"
+    t4 = nb.heard(24, None, "p", "Another Route 1 sign")
+    assert nb.apply_ops([{"op": "name", "key": "here", "text": "Route 1", "why": [t4]}], 25)[0]["result"].startswith("error:")
+    assert len([e for e in mem.rows("entities") if e.get("kind") == "spot"]) == 1
+
+
+def test_named_spots_do_not_age_from_world_picture_misses(tmp_path):
+    from PIL import Image
+    mem = Memory(tmp_path); place(mem, "p", "outside")
+    mem.upsert("entities", {"id": "spot:p:route", "place": "p", "tile": [1, 0], "name": "Route 1", "kind": "spot", "status": "maybe", "last": 1})
+    world = World(mem, 16); world.current_place = "p"
+    for step, value in ((2, 0), (3, 255)):
+        world._record_view({"screen": "world", "entities": []}, Image.new("L", (160, 144), value), False, "p", (160, 144), step, (.5, .5), {})
+    assert mem.get("entities", "spot:p:route")["status"] == "maybe"
+
+
+def test_named_spot_does_not_take_identity_from_a_perceived_thing(tmp_path):
+    mem = Memory(tmp_path); place(mem, "p", "outside")
+    world = World(mem, 16); world.current_place = "p"
+    spot = world.name_here("North Garden", ["t1"], 1)
+    assert spot["src"] == "map"
+    observed = mem.observe({"screen": "world", "entities": [{"name": "North Garden", "kind": "object", "at": [.55, .5]}]}, "p", 2, {0: (0, 0)})[0]
+    assert observed != spot["id"] and mem.get("entities", observed)["kind"] == "object"
+    assert mem.get("entities", spot["id"])["status"] == "maybe"
 
 
 def test_joined_odometer_fates_update_source_logs_and_absent_odometer_is_inert(tmp_path):
@@ -1399,11 +1596,11 @@ def test_world_view_lists_all_place_exits_before_any_other_place_things(tmp_path
 
     view = world.view("", "here")
 
-    headings = [view.index(f"Place: {name}") for name in ("North", "South", "West")]
-    exit_rows = [line for line in view.splitlines() if line == "  Exit Atrium → Atrium: possible exit, unverified (never crossed)"]
+    headings = [view.index(f"Place: area 1 (looks like: {name})") for name in ("North", "South", "West")]
+    exit_rows = [line for line in view.splitlines() if line == "  Exit area 1 (looks like: Atrium) → area 1 (looks like: Atrium): possible exit, unverified (never crossed)"]
     exits = [view.index(line) for line in exit_rows]
     first_other_things = view.find("Things: ")
-    assert len(set(headings)) == 3 and len(exits) == 3 and view.index("Things here: Atrium") < min(headings)
+    assert len(set(headings)) == 3 and len(exits) == 3 and view.index("Things here: area 1 (looks like: Atrium)") < min(headings)
     assert max(headings + exits) < first_other_things and len(view) <= 2000
 
 
@@ -1424,13 +1621,27 @@ def test_world_view_keeps_drawn_letters_in_legend_when_crowded(tmp_path):
         mem.upsert("tiles", {"id": f"room@{x},{y}", "place": "room", "x": x, "y": y, "floor": True, "blocked": [], "pushed": [], "step": 1})
     view = world.view("", "room")
     rows = view.splitlines()
-    grid = rows[1:1 + MAP_H]
+    grid = rows[2:2 + MAP_H]
     legend = {line.split()[1] for line in rows if line.startswith(("Thing ", "Landmark ")) and len(line.split()) > 2}
     drawn = {c for row in grid for c in row if c.isalnum() and c not in "@E"}
 
     assert drawn <= legend and len(world.legend) < 50 and len(view) <= VIEW_TOKENS * 4
     x0, y0 = world.pos[0] - MAP_W // 2, world.pos[1] - MAP_H // 2
     assert grid[2 - y0][4 - x0] == "."  # the last entity's legend does not fit, so its floor tile stays plain
+
+
+def test_world_view_draws_top_row_thing_without_overwriting_explored(tmp_path):
+    from agent.world import MAP_W
+    mem = Memory(tmp_path); place(mem, "room", "Room")
+    mem.upsert("tiles", {"id": "room@0,-7", "place": "room", "x": 0, "y": -7, "floor": True})
+    world = World(mem, 16); world.current_place, world.pos = "room", (0, 0)
+    before = next(line for line in world.view("", "room").splitlines() if line.startswith("Explored:"))
+    mem.upsert("entities", {"id": "top", "name": "Top object", "kind": "furniture", "src": "perception", "place": "room", "tile": [0, -7], "status": "remembered", "last": 1, "seen": 1, "tier": "interest"})
+
+    rows = world.view("", "room").splitlines()
+    explored = next(line for line in rows if line.startswith("Explored:"))
+    symbol = next(symbol for symbol, ref in world.legend.items() if ref == "thing:top")
+    assert explored == before and rows[2][MAP_W // 2] == symbol and len(rows[2]) == MAP_W
 
 
 def test_world_view_labels_other_place_detail_bundle(tmp_path):
@@ -1447,9 +1658,9 @@ def test_world_view_labels_other_place_detail_bundle(tmp_path):
     view = world.view("", "here")
 
     lines = view.splitlines()
-    assert "Things here: Atrium" in lines
-    assert lines.index("Place: Hall") < lines.index("  Exit Atrium → Atrium: possible exit, unverified (never crossed)") < lines.index("Things: Hall")
-    assert lines[lines.index("Things: Hall") + 1] == "  Thing: Chest remembered"
+    assert "Things here: area 1 (looks like: Atrium)" in lines
+    assert lines.index("Place: area 1 (looks like: Hall)") < lines.index("  Exit area 1 (looks like: Atrium) → area 1 (looks like: Atrium): possible exit, unverified (never crossed)") < lines.index("Things: area 1 (looks like: Hall)")
+    assert lines[lines.index("Things: area 1 (looks like: Hall)") + 1] == "  Thing: Chest remembered"
 
 
 def test_memory_call_newer_same_tier_name_replaces_and_world_uses_called_name(tmp_path):
@@ -1757,7 +1968,7 @@ def test_boot_title_and_dialogues_leave_one_navigable_place_with_no_screen_label
     world.name(run_start, "Hall", 2)
     assert "name" not in mem.get("places", run_start)  # a run-start place is never named
     world.name(arrived, "Hall", 8)
-    assert world.place_label(arrived) == "Hall"
+    assert world.place_label(arrived) == "area 2 (looks like: Hall)"
 
 
 def test_model_screen_type_is_never_a_name_but_reference_labels_are_allowed(tmp_path):
@@ -1811,10 +2022,10 @@ def test_view_exit_table_refuted_thing_and_run_start_place(tmp_path):
 
     view = world.view("", "here")
 
-    assert "E at (2,0) Hall → Hall: possible exit, unverified (never crossed)" in view and "E at (0,-1) Garden → Garden: possible exit, unverified (never crossed)" in view  # edge counts per destination no longer count
-    assert "E at (-1,0) side door: possible exit, unverified (never crossed)" in view and "  Exit Atrium → Atrium: possible exit, unverified (never crossed)" in view
+    assert "E at (2,0) area 1 (looks like: Hall) → area 1 (looks like: Hall): possible exit, unverified (never crossed)" in view and "E at (0,-1) area 1 (looks like: Garden) → area 1 (looks like: Garden): possible exit, unverified (never crossed)" in view  # edge counts per destination no longer count
+    assert "E at (-1,0) side door: possible exit, unverified (never crossed)" in view and "  Exit area 1 (looks like: Atrium) → area 1 (looks like: Atrium): possible exit, unverified (never crossed)" in view
     assert "Don't believe: sign (not working: walked into 3×, steps 104–107)" in view
-    assert "Place: Hall" in view and "run_start" not in view and "Place: place" not in view and "place 1" not in view
+    assert "Place: area 1 (looks like: Hall)" in view and "run_start" not in view and "Place: place" not in view and "place 1" not in view
     assert len(view) <= VIEW_TOKENS * 4
 
 
@@ -1832,6 +2043,18 @@ def test_travel_inferred_arrival_uses_view_but_observed_arrival_keeps_precedence
     assert result.status == "done" and world.current_place == "expected" and world.pos == ((2, 1) if src == "inferred" else (0, 0))
     assert mem.get("tiles", "source@1,0")["exit"] == ({**edge, "arrive": [2, 1], "src": "observed", "settled": True} if src == "inferred" else edge)
 
+
+def test_travel_through_an_inferred_exit_lands_where_the_pixels_say_and_corrects_the_exit(tmp_path, monkeypatch):
+    import numpy as np
+    from PIL import Image; from agent.skills import Ctx, SkillResult; from agent import world as world_module; from tests.agent.fakes import GridEnv, StubModel
+    mem = Memory(tmp_path); place(mem, "source", "Source"); place(mem, "expected", "Expected"); place(mem, "actual", "Actual")
+    mem.upsert("tiles", {"id": "source@1,0", "place": "source", "x": 1, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": {"dir": "RIGHT", "to": "expected", "arrive": [0, 0], "src": "inferred"}, "step": 1})
+    frame = Image.fromarray(np.random.default_rng(7).integers(1, 4, (144, 160), dtype=np.uint8) * 80); mem.remember_view("actual", (3, 2), frame)
+    monkeypatch.setattr(world_module, "approach", lambda ctx, *_a, **_k: SkillResult("done", "scene cut", 1, 0, frame, frame, (0, 0), False, [("RIGHT", (0, 0))]))
+    world = World(mem, 16); world.current_place = "source"
+    result = world.travel(Ctx(GridEnv(), StubModel([]), 16), [{"place": "source", "dirs": ["RIGHT"], "push": "RIGHT", "expect": "expected", "exit_tile": (1, 0)}], 5)
+    assert (result.status, world.current_place, world.pos) == ("blocked", "actual", (3, 2)) and "mismatch" in result.reason
+    assert mem.get("tiles", "source@1,0")["exit"]["to"] == "actual"
 
 def test_travel_leg_through_a_matching_exit_counts_the_departure(tmp_path, monkeypatch):
     from PIL import Image; from agent.skills import Ctx, SkillResult; from agent import world as world_module; from tests.agent.fakes import GridEnv, StubModel
@@ -2028,13 +2251,13 @@ def test_view_exit_lines_say_status_and_the_dead_end_line_names_the_through_exit
     world = World(mem, 16); world.current_place = "b"
 
     b = world.view("", "b")
-    assert "E at (0,0) Room A -> Room A used 1×\n" in b and "E at (1,0) Room C -> Room C used 1× (1 unexplored exit beyond)" in b
-    assert "Everything unexplored from here is through: Room C" in b
+    assert "E at (0,0) area 1 (looks like: Room A) -> area 1 (looks like: Room A) used 1×\n" in b and "E at (1,0) area 1 (looks like: Room C) -> area 1 (looks like: Room C) used 1× (1 unexplored exit beyond)" in b
+    assert "Everything unexplored from here is through: area 1 (looks like: Room C)" in b
 
     world.current_place = "c"
     c = world.view("", "c")
     assert "E at (0,-2) north: possible exit, unverified (never crossed)" in c  # no destination known: no arrow
-    assert "E at (1,2) not an exit: hatch (walked into 3×, steps 104–107)" in c and "E at (0,0) Room B -> Room B used 1×" in c
+    assert "E at (1,2) not an exit: hatch (walked into 3×, steps 104–107)" in c and "E at (0,0) area 1 (looks like: Room B) -> area 1 (looks like: Room B) used 1×" in c
     assert "Everything unexplored from here is through" not in c  # its own unverified exit is unexplored ground
 
 def test_open_screen_edges_count_unseen_cells_past_them_until_seen(tmp_path):
@@ -2060,7 +2283,7 @@ def test_explore_dirs_routes_to_open_cells_and_extends_half_a_view(tmp_path):
     assert routes == {"UP": {"dirs": ["UP"] * 7, "steps": 3, "unseen": 1, "to": (0, -3)},
                       "RIGHT": {"dirs": ["RIGHT"] * 7, "steps": 2, "unseen": 1, "to": (2, 0)}}
     assert "(2 unseen cells)" in world.view("", "room").splitlines()[0]
-    assert "unseen by direction: UP 1, RIGHT 1" in world.view("", "room").splitlines()[0]
+    assert "unseen by direction" not in world.view("", "room").splitlines()[0]  # frontier lines give direction; a per-direction count contradicted them
     assert World(mem, None).explore_dirs("room") == {}
 
 
@@ -2234,10 +2457,12 @@ def test_plan_ignores_actors_of_another_place_on_later_legs(tmp_path):
     world = World(mem, 16); world.current_place = "room"; world.pos = (-1, 0)
     world.actor_tiles = frozenset({(1, 0)})  # a room actor standing where the other-place corridor runs
 
-    legs = world.plan({"kind": "place", "place": "other", "tile": (2, 0), "id": "other", "stale": False})
+    legs = world.plan({"kind": "screen", "place": "other", "tile": (2, 0), "id": "lamp", "stale": False})
 
     assert [leg["place"] for leg in legs] == ["room", "other"]
     assert legs[0]["dirs"] == ["RIGHT"] and legs[1]["dirs"] == ["RIGHT", "RIGHT"]
+    place_legs = world.plan({"kind": "place", "place": "other", "tile": (2, 0), "id": "other", "stale": False})
+    assert [leg["place"] for leg in place_legs] == ["room"]  # arriving is the goal: no walk on to the place's anchor tile (it may be stairs)
 
 
 def test_plan_route_to_an_exit_tile_avoids_an_actor(tmp_path):
@@ -2397,7 +2622,7 @@ def test_tied_exit_names_are_no_ref_but_list_candidates_and_route_through_their_
     world = World(mem, 16)
 
     assert world.ref("exit: stairs") is None
-    assert world.ties("exit: stairs") == [("thing:e_exit_stairs", "tiled room"), ("thing:e_exit_stairs_2", "room")]
+    assert world.ties("exit: stairs") == [("thing:e_exit_stairs", "area 1 (looks like: tiled room)"), ("thing:e_exit_stairs_2", "area 1 (looks like: room)")]
     assert world.ties("door") == []
     assert world.exit_route("thing:e_exit_stairs") == ("place:p_tiled", "place:p_room")
     assert world.exit_route("thing:e_exit_stairs_2") is None
@@ -2515,7 +2740,7 @@ def test_odometer_no_response_is_at_the_moved_to_tile(tmp_path):
     assert mem.get("tiles", "room@1,0").get("silent") == {"UP": 1}
 
 
-def test_subtile_remainder_crosses_drains_once(tmp_path):
+def test_continuous_scroll_remainder_crosses_drains_once(tmp_path):
     _, world = _odo_world(tmp_path); frame = camera(); world.odometer(frame(100, 100), 0)
     seq, x, y = feed(world.odometer, frame, 0, 100, 100, 8, 0)
     for segment in world._odometer_drain(seq, "room", 1): world._odometer_fold(segment, "room", 1)
@@ -2569,6 +2794,13 @@ def test_odometer_trace_logs_each_segment_fate(tmp_path):
     for segment in world._odometer_drain(seq, "room", 2): world._odometer_fold(segment, "room", 2)
     [seg] = world.odometer_segments()
     assert seg["fate"] == "dropped" and seg["px"] == [-32, 0]
+
+
+def test_odometer_step_trace_reports_frame_processing_cost(tmp_path):
+    _, world = _odo_world(tmp_path); world.odometer_begin(); frame = camera(); world.odometer(frame(100, 100), 0)
+    seq, _, _ = feed(world.odometer, frame, 0, 100, 100, 16, 0)
+    for segment in world._odometer_drain(seq, "room", 1): world._odometer_fold(segment, "room", 1)
+    assert isinstance(world.odometer_trace()["cost_ms"], float) and world.odometer_trace()["cost_ms"] >= 0
 
 
 def test_gap_after_restore_does_not_move_position(tmp_path):
@@ -2869,3 +3101,69 @@ def test_seen_rim_of_walkable_ground_is_a_frontier_and_a_rim_ring_splits_by_side
     ring = {(0, -2), (0, 4), (2, 1), (-2, 1), (1, -1), (-1, -1), (1, 3), (-1, 3), (2, 0), (2, 2), (-2, 0), (-2, 2)}
     sides = sorted(len(r) for r in _side_regions(ring, [(0, y) for y in range(3)]))
     assert len(sides) >= 4 and sum(sides) == len(ring)  # one ring around the walked area becomes one frontier per side
+
+
+def _same_rows(path):
+    if not path.exists(): return []
+    return [row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()) if row.get("label") == "same"]
+
+def test_cell_that_changes_look_in_place_links_but_a_mostly_changed_frame_does_not(tmp_path):
+    from PIL import Image, ImageDraw
+
+    mem = Memory(tmp_path); place(mem, "room", "room"); world = World(mem, 16)
+    mem.looks = Looks(tmp_path / "game.jsonl", "run")
+    player = {"name": "Player", "kind": "player", "at": [.5, .5]}
+    observe = lambda frame, step: world.observe_after({"screen": "world", "entities": [player]}, frame, False, "room", (160, 144), step)
+    world.before({"screen": "world", "entities": [player], "text": []}, "room", None, (160, 144), 1)
+    observe(Image.new("RGB", (160, 144), "white"), 1)
+    one_cell = Image.new("RGB", (160, 144), "white"); ImageDraw.Draw(one_cell).rectangle([96, 80, 111, 95], fill="black")
+    observe(one_cell, 2)
+    assert len(_same_rows(tmp_path / "game.jsonl")) == 1
+    observe(Image.new("RGB", (160, 144), "black"), 3)
+    assert len(_same_rows(tmp_path / "game.jsonl")) == 1
+
+def test_actor_tile_that_changes_look_never_links(tmp_path):
+    from PIL import Image, ImageDraw
+
+    mem = Memory(tmp_path); place(mem, "room", "room"); world = World(mem, 16)
+    mem.looks = Looks(tmp_path / "game.jsonl", "run")
+    player = {"name": "Player", "kind": "player", "at": [.5, .5]}
+    observe = lambda frame, step: world.observe_after({"screen": "world", "entities": [player]}, frame, False, "room", (160, 144), step)
+    world.before({"screen": "world", "entities": [player], "text": []}, "room", None, (160, 144), 1)
+    world.actor_tiles = frozenset({(2, 1)})
+    observe(Image.new("RGB", (160, 144), "white"), 1)
+    one_cell = Image.new("RGB", (160, 144), "white"); ImageDraw.Draw(one_cell).rectangle([96, 80, 111, 95], fill="black")
+    observe(one_cell, 2)
+    assert _same_rows(tmp_path / "game.jsonl") == []
+
+
+def test_travel_through_an_unconfirmed_inferred_exit_leaves_the_landing_open_for_the_loop(tmp_path, monkeypatch):
+    import numpy as np
+    from PIL import Image; from agent.skills import Ctx, SkillResult; from agent import world as world_module; from tests.agent.fakes import GridEnv, StubModel
+    mem = Memory(tmp_path); place(mem, "source", "Source"); place(mem, "guess", "Guess")
+    mem.upsert("tiles", {"id": "source@1,0", "place": "source", "x": 1, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": {"dir": "RIGHT", "to": "guess", "arrive": [0, 0], "src": "inferred"}, "step": 1})
+    frame = Image.fromarray(np.random.default_rng(7).integers(1, 4, (144, 160), dtype=np.uint8) * 80)
+    monkeypatch.setattr(world_module, "approach", lambda ctx, *_a, **_k: SkillResult("done", "scene cut", 1, 0, frame, frame, (0, 0), False, [("RIGHT", (0, 0))]))
+    world = World(mem, 16); world.current_place = "source"
+    result = world.travel(Ctx(GridEnv(), StubModel([]), 16), [{"place": "source", "dirs": ["RIGHT"], "push": "RIGHT", "expect": "guess", "exit_tile": (1, 0)}], 5)
+    assert result.status == "done" and world._travel_open and world.current_place == "source"
+
+
+def test_merge_is_refused_and_recorded_when_the_same_tile_looks_different_in_each_place(tmp_path):
+    import numpy as np
+    from PIL import Image
+    mem = Memory(tmp_path); place(mem, "a", "A"); place(mem, "b", "B")
+    shot = lambda seed: Image.fromarray(np.random.default_rng(seed).integers(1, 4, (144, 160), dtype=np.uint8) * 80)
+    mem.remember_view("a", (0, 0), shot(1)); mem.remember_view("b", (0, 0), shot(2)); mem.remember_view("a", (3, 3), shot(3)); mem.remember_view("b", (3, 3), shot(3))
+    world = World(mem, 16)
+    assert world.merge("a", "b", 9, (0, 0)) is False
+    assert mem.get("places", "a").get("state") != "merged" and mem.get("places", "a")["merge_refused"] == ["b", 9, "views disagree"]
+
+
+def test_merge_goes_ahead_when_the_views_on_shared_tiles_agree(tmp_path):
+    import numpy as np
+    from PIL import Image
+    mem = Memory(tmp_path); place(mem, "a", "A"); place(mem, "b", "B")
+    shot = Image.fromarray(np.random.default_rng(1).integers(1, 4, (144, 160), dtype=np.uint8) * 80)
+    mem.remember_view("a", (0, 0), shot); mem.remember_view("b", (0, 0), shot)
+    assert World(mem, 16).merge("a", "b", 9, (0, 0)) is True and mem.get("places", "a")["state"] == "merged"

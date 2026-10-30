@@ -297,6 +297,20 @@ Gitignored data (`data/samples/`, `runs/`, `.cache/`) stays on disk, outside ver
 | E4 | Curiosity run with patterns and shortcuts | Door → place, trainer → battle and move selection are all executed, and prediction accuracy rises over the run |
 | E5 | Second, unfamiliar game | Same metrics with no core code changes |
 
+### Milestone ladder (Pokémon Red, live runs)
+
+Judged on RAM truth (`truth.jsonl`), evaluation only: the first step each rung holds. `scripts/eval_run.py` (`LADDER`) computes it; `summary.json` carries it as `ladder`.
+
+| Rung | Holds at the first truth row with |
+|---|---|
+| M0 | left bedroom (map 37), left house (map 0, map loaded), reached lab (map 40) |
+| **M1** | starter: `party > 0` |
+| — | first battle ended (`battle` goes non-zero to 0), reached Route 1 (map 12) |
+| **M2** | Route 1 `y <= 12`, or Viridian City (map 1) |
+| **M3** | Viridian Mart (map 42, where the parcel is handed over), then Oak's lab again |
+
+A round's live verdict is the **invocation tail**: rungs first reached after the inherited prefix (`ladder.invocation.new_milestones`) and its best Route 1 y. Rungs reached in the copied prefix are not the round's result.
+
 ## 14. Open questions
 
 - **Position from pixels:** can image registration (measuring how far the screen scrolled) give a reliable player position in tile games? To be measured in E2.

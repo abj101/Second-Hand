@@ -208,7 +208,7 @@ def test_resume_ignores_checkpoint_modes_and_records_only_runtime_mode(tmp_path,
     assert run_agent.main(["--headless", "--resume", "--steps", "1", "--max-calls", "5", "--run", str(run)]) == 0
 
     kwargs, loop = built[-1]
-    assert kwargs == {"looks": Path("runs/looks/pokemon_red.jsonl")} and loop.provenance_incomplete is False and loop.invocation == 1
+    assert kwargs == {"looks": Path("runs/looks/pokemon_red.jsonl"), "lessons": Path("runs/lessons/pokemon_red.jsonl")} and loop.provenance_incomplete is False and loop.invocation == 1
     manifest = json.loads((run / "manifest.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert manifest["modes"] == {"headless": True} and "decide" not in manifest["modes"] and "act_text" not in manifest["modes"] and manifest["provenance"] == "complete"
 
@@ -321,3 +321,31 @@ def test_normal_runner_selects_visible_owner_and_records_runtime_mode(tmp_path, 
     assert dict(calls)["constructed"] == dict(calls)["owner"] == main_thread
     assert dict(calls)["agent"] != main_thread
     assert json.loads((run / "manifest.jsonl").read_text())["modes"]["headless"] is False
+
+
+def test_copied_run_dir_does_not_keep_the_previous_lineage_summary(tmp_path, monkeypatch, stub_runner):
+    _spy_runner(monkeypatch, stub_runner)
+    source = tmp_path / "m1_old"
+    assert run_agent.main(["--headless", "--steps", "2", "--max-calls", "5", "--run", str(source)]) == 0
+    (source / "summary.json").write_text(json.dumps({"steps_to_starter": 97, "m1_gate_pass": True}), encoding="utf-8")
+    copy = tmp_path / "m1_new"; shutil.copytree(source, copy)
+
+    assert run_agent.main(["--headless", "--resume", "--from-step", "0", "--steps", "1", "--max-calls", "5", "--run", str(copy)]) == 0
+
+    summary = json.loads((copy / "summary.json").read_text(encoding="utf-8"))
+    assert summary["m1_gate_pass"] is False and summary["steps_to_starter"] is None
+    invocation = summary["ladder"]["invocation"]
+    assert (invocation["invocation"], invocation["resumed_from_run"], invocation["inherited_steps"]) == (2, "m1_old", 0)
+
+
+def test_crashed_invocation_still_rewrites_the_summary(tmp_path, monkeypatch, stub_runner):
+    _spy_runner(monkeypatch, stub_runner)
+    run = tmp_path / "run"; run.mkdir(); (run / "summary.json").write_text('{"stale": true}', encoding="utf-8")
+    def crash(*args, **kwargs): raise RuntimeError("boom")
+    monkeypatch.setattr(run_agent, "_play", crash)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_agent.main(["--headless", "--steps", "1", "--max-calls", "5", "--run", str(run)])
+
+    summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+    assert "stale" not in summary and summary["ladder"]["invocation"]["invocation"] == 1

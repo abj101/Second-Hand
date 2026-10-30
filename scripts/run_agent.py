@@ -10,6 +10,7 @@ from agent.memory import Memory
 from agent.model import ModelCancelled, ModelUnavailable, Ollama
 from agent.observer import wait_settled
 from scripts.truth_pokered import read
+from scripts.eval_run import write_summary
 class CallCap(RuntimeError): pass
 MODEL = "gemma4:31b-cloud"
 MAX_HASHED_BYTES = 5 * 1024 * 1024
@@ -163,15 +164,27 @@ def main(argv=None):
     invocation_row = append_manifest(run, manifest_record(resume=a.resume, start_checkpoint=cp.name if cp else None, from_step=a.from_step,
         steps=a.steps, max_calls=a.max_calls, stage=a.stage, stage_b_cap=a.stage_b_cap, model=MODEL, modes={"headless": a.headless},
         source=source_fingerprint(Path(__file__).resolve().parents[1]), notes=notes))
-    if a.headless:
-        env = PyBoyEnv(find_rom(), state=str(cp / "pyboy.state") if cp else None)
-        return _play(env, a, run, cp, state if cp else None, boot, invocation_row)
-    from agent.env_pyboy import LivePyBoyHost
-    from scripts.watch_run import FramePublisher
-    publisher = FramePublisher(run)
-    try: host = LivePyBoyHost(find_rom(), state=str(cp / "pyboy.state") if cp else None)
-    except BaseException: publisher.close(); raise
-    return run_continuous(host, publisher, lambda env, cancel: _play(env, a, run, cp, state if cp else None, boot, invocation_row, cancel))
+    (run / "summary.json").unlink(missing_ok=True)  # a copied run dir carries the previous lineage's summary
+    try:
+        if a.headless:
+            env = PyBoyEnv(find_rom(), state=str(cp / "pyboy.state") if cp else None)
+            return _play(env, a, run, cp, state if cp else None, boot, invocation_row)
+        from agent.env_pyboy import LivePyBoyHost
+        from scripts.watch_run import FramePublisher
+        publisher = FramePublisher(run)
+        try: host = LivePyBoyHost(find_rom(), state=str(cp / "pyboy.state") if cp else None)
+        except BaseException: publisher.close(); raise
+        return run_continuous(host, publisher, lambda env, cancel: _play(env, a, run, cp, state if cp else None, boot, invocation_row, cancel))
+    finally: _summarize(run)
+
+def _summarize(run):
+    """Rewrite summary.json from the run files, ending or crashing, and print the ladder verdict; never masks the run's own result."""
+    try:
+        lad = write_summary(run)["ladder"]; inv = lad["invocation"]
+        print(f"verdict: highest={lad['highest']} best_route1_y={lad['lineage']['best_route1_y']} | invocation {inv['invocation']} steps={inv['steps']} "
+              f"inherited={inv['inherited_steps']} from={inv['resumed_from_run']} new={inv['new_milestones'] or 'none'} "
+              f"route1_y={inv['best_route1_y']} requests={inv['requests']}", flush=True)
+    except Exception as error: print(f"summary_failed={error!r}", flush=True)
 
 def _play(env, a, run, cp, state, boot, invocation_row, cancelled=None):
     from agent.env_pyboy import LiveEnvClosed, LiveEnvFailed
@@ -192,7 +205,7 @@ def _play(env, a, run, cp, state, boot, invocation_row, cancelled=None):
         _ledger(run, a.stage, stage_cap); invocation[0] += 1
         check_cancel()
         return post(payload)
-    model._post = guarded; loop = Loop(env, model, Memory(run / "memory"), a.game, looks=Path("runs/looks") / f"{a.game}.jsonl")
+    model._post = guarded; loop = Loop(env, model, Memory(run / "memory"), a.game, looks=Path("runs/looks") / f"{a.game}.jsonl", lessons=Path("runs/lessons") / f"{a.game}.jsonl")
     loop.invocation = invocation_row["invocation"]
     if cp:
         loop.restore(state)

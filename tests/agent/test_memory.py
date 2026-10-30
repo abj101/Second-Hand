@@ -597,3 +597,26 @@ def test_called_claims_rank_by_tier(tmp_path):
     assert mem.get("entities", "a")["called"] == "OAK2"
     mem.call("b", "NEW", 4, tier="text", key="t-3")  # an old called with no called_src counts as said
     assert mem.get("entities", "b")["called"] == "OLD"
+
+
+def test_pooled_outcomes_are_summed_once_until_a_new_row_arrives(tmp_path):
+    looks = Looks(tmp_path / "l.jsonl", run="r")
+    for i, look in enumerate("ABC"): looks.add(look, "UP:blocked", "room", (i, 0), i)
+    looks.link("A", "B", "room", (0, 0), 3); looks.link("B", "C", "room", (1, 0), 4)
+    first = looks.outcomes("C", "UP")
+    assert dict(first) == {"blocked": 3} and looks.outcomes("A", "UP") is first  # one group, one sum
+    looks.add("B", "UP:moved", "room", (1, 0), 5)
+    assert dict(looks.outcomes("A", "UP")) == {"blocked": 3, "moved": 1}
+
+def test_linked_looks_pool_outcomes_and_carry_and_survive_reload(tmp_path):
+    path = tmp_path / "l.jsonl"; looks = Looks(path, run="r")
+    looks.add("A", "RIGHT:blocked", "room", (1, 2), 1)
+    looks.add("A", "RIGHT:blocked", "room", (1, 2), 2)
+    looks.add("B", "UP:carried:2", "room", (3, 4), 3)
+    assert not looks.outcomes("B", "RIGHT") and "A" not in looks.carry_looks
+    looks.link("A", "B", "room", (1, 2), 4)
+    assert dict(looks.outcomes("B", "RIGHT")) == {"blocked": 2} and "A" in looks.carry_looks
+    assert looks.link("B", "A", "room", (1, 2), 5) is None and looks.link("A", "B", "room", (1, 2), 6) is None
+    assert sum('"same"' in line for line in path.read_text(encoding="utf-8").splitlines()) == 1
+    reloaded = Looks(path, run="next")
+    assert dict(reloaded.outcomes("B", "RIGHT")) == {"blocked": 2} and "A" in reloaded.carry_looks

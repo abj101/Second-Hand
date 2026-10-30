@@ -180,7 +180,7 @@ def test_browser_frame_loop_rejects_late_epoch_and_closes_bitmaps():
     harness = r'''
 const assert = require("node:assert/strict");
 const live = {dataset:{}, getContext:()=>({drawImage(bitmap){drawn.push(bitmap.seq)}, clearRect(){drawn.length=0}})};
-const fstep = {textContent:""}, els={live,fstep};
+const els={live};
 function $(id){return els[id]}
 let last={}, after=0; globalThis.document={hidden:false,addEventListener(){}};
 let drawn=[], closed=[], fetchCount=0, activeFetch=0, maxFetch=0, activeBitmap=0, maxBitmap=0, releaseDecode;
@@ -215,7 +215,6 @@ function response(run,generation,seq,{delay=false}={}){
   assert.deepEqual(drawn,[2]); assert.deepEqual(closed,[1,2]);
   assert.equal(maxBitmap,1); assert.equal(maxFetch,1);
   assert.equal(live.dataset.frameSeq,"2"); assert.equal(live.dataset.capturedMonotonic,"10");
-  assert.equal(fstep.textContent,"LIVE / FRAME 2 / 7 MS");
 })().catch(error=>{console.error(error);process.exitCode=1});
 '''
     result = subprocess.run([node, "-e", production + harness + tail], capture_output=True, text=True, timeout=10)
@@ -233,7 +232,7 @@ def test_browser_keeps_last_frame_on_fetch_failure_and_visibility_change():
 const assert = require("node:assert/strict");
 let drawn=[], timers=[], rafs=[], fetches=[], listener, fetchCount=0;
 const live={dataset:{},getContext:()=>({drawImage(b){drawn.push(b.seq)},clearRect(){drawn.length=0}})};
-const els={live,fstep:{textContent:""}};
+const els={live};
 function $(id){return els[id]}
 let last={run:"run",generation:"g1"}, after=0;
 globalThis.document={hidden:false,addEventListener(event,fn){listener=fn}};

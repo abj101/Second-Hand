@@ -1,6 +1,6 @@
 import json
 
-from scripts.eval_run import evaluate
+from scripts.eval_run import evaluate, write_summary
 
 
 def write(path, rows):
@@ -969,3 +969,94 @@ def test_heard_leads_not_lost_when_still_present_or_parked(tmp_path):
 
     assert _lifecycle(run)["history_metrics"]["heard_leads"] == {
         "opened": 2, "closed": 0, "parked": 1, "still_open": 1, "dropped": 0, "silently_lost": 0}
+
+
+def _lineage(run, truth, manifest, trace=None, calls=()):
+    write(run / "truth.jsonl", [{"step": i, **row} for i, row in enumerate(truth, 1)])
+    write(run / "trace.jsonl", trace or [{"step": i} for i in range(1, len(truth))])
+    write(run / "manifest.jsonl", manifest)
+    write(run / "calls.jsonl", list(calls))
+
+
+def test_ladder_records_first_milestone_steps_and_separates_this_invocation_from_the_inherited_prefix(tmp_path):
+    from scripts.eval_run import ladder
+    world = lambda m, y=5, **k: {"map": m, "map_h": 9, "y": y, "x": 5, **k}
+    truth = [{"map": 0, "map_h": 0}, world(38), world(37), world(0), world(40), world(40, party=1),
+             world(40, party=1, battle=2), world(40, party=1), world(12, 30, party=1), world(12, 12, party=1, battle=1),
+             world(12, 12, party=1, text_box=True), world(12, 12, party=1), world(12, 12, party=1)]
+    trace = [{"step": i} for i in range(1, 12)] + [{"step": 12, "execution": "failed"}]
+    calls = [{"step": 3, "cached": False, "requests": 1, "prompt_tokens": 10, "output_tokens": 1},
+             {"step": 9, "cached": False, "requests": 2, "prompt_tokens": 20, "output_tokens": 2},
+             {"step": 9, "cached": True, "requests": 0, "prompt_tokens": 99, "output_tokens": 9}]
+    _lineage(tmp_path / "run", truth, [{"invocation": 1, "t": "a", "resume": False, "start_checkpoint": None},
+                                       {"invocation": 2, "t": "b", "resume": True, "start_checkpoint": "000008"}], trace, calls)
+
+    result = ladder(tmp_path / "run")
+
+    assert result["milestones"] == {"m0_left_bedroom": 3, "m0_left_house": 4, "m0_reached_lab": 5, "m1_starter": 6,
+                                    "first_battle_ended": 8, "reached_route1": 9, "m2_route1_north": 10,
+                                    "m3_mart_parcel": None, "m3_parcel_to_oak": None}
+    assert result["highest"] == "m2_route1_north" and result["lineage"]["best_route1_y"] == 12
+    inv = result["invocation"]
+    assert inv["invocation"] == 2 and inv["inherited_steps"] == 8 and inv["resumed_from_checkpoint"] == "000008"
+    assert inv["steps"] == [9, 12] and inv["new_milestones"] == ["reached_route1", "m2_route1_north"]
+    assert inv["step_types"] == {"moved": 1, "battle": 1, "dialogue": 1, "failed": 1}
+    assert (inv["calls"], inv["requests"], inv["tokens"]) == (2, 2, 22)
+    assert (result["lineage"]["requests"], result["lineage"]["tokens"]) == (3, 33)
+
+
+def test_ladder_counts_route1_y0_as_m2_and_reaches_m3_only_when_oak_follows_the_mart(tmp_path):
+    from scripts.eval_run import ladder
+    truth = [{"map": 12, "y": 0, "party": 1}, {"map": 1, "y": 20, "party": 1}, {"map": 40, "party": 1}, {"map": 42, "party": 1}, {"map": 40, "party": 1}]
+    _lineage(tmp_path / "run", truth, [{"invocation": 1, "t": "a", "resume": False, "start_checkpoint": None}])
+
+    milestones = ladder(tmp_path / "run")["milestones"]
+
+    assert milestones["m2_route1_north"] == 1 and milestones["m3_mart_parcel"] == 4 and milestones["m3_parcel_to_oak"] == 5
+
+
+def test_ladder_names_the_sibling_run_a_lineage_was_copied_from(tmp_path):
+    from scripts.eval_run import ladder
+    boot = {"invocation": 1, "t": "a", "resume": False, "start_checkpoint": None}
+    first = {"invocation": 2, "t": "b", "resume": True, "start_checkpoint": "000002"}
+    truth = [{"map": 38}] * 4
+    _lineage(tmp_path / "r1", truth, [boot])
+    _lineage(tmp_path / "r2", truth, [boot, first])
+    _lineage(tmp_path / "r3", truth, [boot, first, {"invocation": 3, "t": "c", "resume": True, "start_checkpoint": "000002"}])
+
+    assert ladder(tmp_path / "r2")["invocation"]["resumed_from_run"] == "r1"
+    assert ladder(tmp_path / "r3")["invocation"]["resumed_from_run"] == "r2"
+    assert ladder(tmp_path / "r1")["invocation"]["resumed_from_run"] is None
+
+
+def test_ladder_cli_prints_one_row_per_globbed_run_and_writes_nothing(tmp_path):
+    import subprocess, sys
+    from pathlib import Path
+    for name in ("m1_a", "m1_b"):
+        _lineage(tmp_path / name, [{"map": 38}, {"map": 37}], [{"invocation": 1, "t": name, "resume": False, "start_checkpoint": None}])
+    script = Path(__file__).resolve().parents[2] / "scripts" / "eval_run.py"
+
+    done = subprocess.run([sys.executable, str(script), "--ladder", str(tmp_path / "m1_*")], cwd=tmp_path, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    rows = [line for line in done.stdout.splitlines() if line.startswith("| m1_")]
+    assert [row.split(" | ")[0:2] for row in rows] == [["| m1_a", "2"], ["| m1_b", "2"]]
+    assert not list(tmp_path.glob("*/summary.json"))
+
+
+def test_write_summary_counts_persisted_expected_quest_verdicts(tmp_path):
+    run = tmp_path / "run"; memory = run / "memory"
+    memory.mkdir(parents=True)
+    (run / "trace.jsonl").write_text("", encoding="utf-8")
+    (run / "truth.jsonl").write_text("", encoding="utf-8")
+    (memory / "notebook.json").write_text(json.dumps({"quests": [
+        {"expect": "Viridian City", "verdict": "right"},
+        {"expect": "Fuchsia Town", "verdict": "wrong"},
+        {"expect": "Lavender Town", "verdict": "open"},
+        {"expect": None, "verdict": "wrong"},
+    ]}), encoding="utf-8")
+
+    summary = write_summary(run)
+
+    assert summary["guesses"] == {"right": 1, "wrong": 1, "open": 1}
+    assert json.loads((run / "summary.json").read_text(encoding="utf-8"))["guesses"] == summary["guesses"]

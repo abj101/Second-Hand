@@ -21,7 +21,7 @@ from scripts.run_agent import CallCap, _ledger
 GAME = "pokemon_red"
 BUTTONS = ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "START", "SELECT"]
 RUN_NAME = "m1_ps_s0"
-ATTEMPT_CAP = 26
+ATTEMPT_CAP = 60
 PROBE_STEPS = {("m1_long", 71), ("m1_long", 72)}
 
 
@@ -38,6 +38,18 @@ class DryModel:
         else:
             data = {"text": "test"}
         return SimpleNamespace(data=data, text="", ms=0, prompt_tokens=0, output_tokens=0)
+
+
+class Split:
+    """Perception goes to one model, every other role to another, so combos can be scored per frame."""
+    def __init__(self, see, do): self.see, self.do, self.ms = see, do, {}
+    seq = property(lambda self: self.see.seq + self.do.seq)
+    calls = property(lambda self: self.see.calls + self.do.calls)
+
+    def ask(self, *args, role="", **kwargs):
+        reply = (self.see if role == "perceiver" else self.do).ask(*args, role=role, **kwargs)
+        self.ms.setdefault(role, []).append(round(reply.ms))  # cache hits report the original call's time
+        return reply
 
 
 def _rows(path):
@@ -171,7 +183,7 @@ def evaluate(entry, trace_by_step, truth_by_step, model, attempts):
     previous = trace_by_step.get(step - 1)
     with tempfile.TemporaryDirectory(prefix="s0_frame_", dir=ROOT / ".tmp/ps") as isolated:
         mem = Memory(Path(isolated) / "memory")
-        loop = Loop(SimpleNamespace(tile_px=16), model, mem, GAME)
+        loop = Loop(SimpleNamespace(tile_px=16, press=lambda *a, **k: None, tick=lambda *a, **k: None), model, mem, GAME)
         loop.tile_px = loop.world.tile_px = 16
         loop.prev = {"screen": previous.get("screen")} if previous else None
         # Every world frame is mark-eligible: the eval measures prompts with the marker; S1 unit tests own eligibility.
@@ -203,6 +215,7 @@ def evaluate(entry, trace_by_step, truth_by_step, model, attempts):
         options = loop.world.options(per, place, {}, 1, inputs=BUTTONS)
         if isinstance(model, DryModel): model.option = options[0]["n"]
         focus = f"{loop.notebook.render_focus(loop.world.label)}\nHere: {loop.world.here(place)}"
+        if entry.get("goal"): focus = focus.replace("Goal: (none)", f"Goal: {entry['goal']}", 1)
         choice = act(model, per, focus, options, BUTTONS, controls)
         label, point, verb = _point_for(choice.action, per)
         self_target = bool(point is not None and truth_self is not None and
@@ -218,7 +231,7 @@ def evaluate(entry, trace_by_step, truth_by_step, model, attempts):
                   "action": label, "target": point, "self_target": self_target, "ok": ok,
                   "truth_self": truth_self, "self_seed": seeded_self,
                   "self_from_motion": seeded_from_motion, "truth_injected": truth_injected,
-                  "attempts": attempts[0]}
+                  "attempts": attempts[0], "ms": dict(model.ms) if hasattr(model, "ms") else None}
         print(f'{entry["run"]} {step:03d} | {result["screen"]} | player {before_fix or "none"} | marked={result["marked"]} '
               f'| {label} {point} | self_target={self_target} | ok={ok}', flush=True)
         return result
@@ -249,6 +262,8 @@ def main(argv=None):
     parser.add_argument("--frames", type=Path, default=ROOT / "scripts/frames.json")
     parser.add_argument("--out", type=Path, default=ROOT / ".tmp/ps/baseline.json")
     parser.add_argument("--dry", action="store_true", help="run with a zero-request stub model")
+    parser.add_argument("--perceiver", default="gemma4:31b-cloud", help="model for screen reading; replies are cached under .tmp/ps/percache")
+    parser.add_argument("--actor", default="gemma4:31b-cloud", help="model for the act choice")
     args = parser.parse_args(argv)
     entries = json.loads(args.frames.read_text(encoding="utf-8"))
     traces, truths = {}, {}
@@ -259,10 +274,14 @@ def main(argv=None):
     _validate(entries, traces, truths, parser)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     (ROOT / ".tmp/ps").mkdir(parents=True, exist_ok=True)
-    model = DryModel() if args.dry else Ollama("gemma4:31b-cloud", cache_dir=None)
     attempts = [0]
-    if not args.dry:
-        model._post = _guarded_post(model._post, attempts)
+    if args.dry:
+        model = DryModel()
+    else:
+        see, do = Ollama(args.perceiver, cache_dir=ROOT / ".tmp/ps/percache"), Ollama(args.actor, cache_dir=None)
+        for m in {id(see): see, id(do): do}.values():
+            m._post = _guarded_post(m._post, attempts)
+        model = Split(see, do)
     before, results = _ledger_snapshot(), []
     status, error = "ok", None
     for entry in entries:
@@ -275,7 +294,7 @@ def main(argv=None):
             status, error = "unavailable", str(exc)
             break
     after = _ledger_snapshot()
-    output = {"status": status, "error": error,
+    output = {"status": status, "error": error, "perceiver": args.perceiver, "actor": args.actor,
               "truth_injection": "m1 label projection is harness-only; agent/ never reads RAM truth",
               "attempts": attempts[0], "ledger_before": before, "ledger_after": after, "results": results}
     args.out.write_text(json.dumps(output, indent=2), encoding="utf-8")

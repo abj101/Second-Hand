@@ -54,9 +54,28 @@ def test_prompt_sections_are_ordered_and_have_no_chapter_or_log_history():
 def test_system_is_bounded_and_uses_generic_game_language():
     assert SYSTEM.count(".") <= 8  # the approved frontier sentence adds one period
     assert all(term not in SYSTEM.casefold() for term in ("door", "window", "rug", "stairs", "oak", "mom", "next door"))
-    assert "reopen" in SCHEMA["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+    assert "reopen" in SCHEMA["properties"]["ops"]["items"]["properties"]["op"]["enum"] and "story" not in SCHEMA["properties"]["ops"]["items"]["properties"]["op"]["enum"]
     assert "belie" not in (SYSTEM + REPLY).casefold() and "because" not in SCHEMA["properties"]["ops"]["items"]["properties"]
     assert SCHEMA["required"] == ["ops", "why"]
     assert SCHEMA["properties"]["why"]["maxLength"] == 200
     assert SCHEMA["properties"]["ops"]["items"]["properties"]["target"] == {"type": "string"}
     assert "top, target, done and drop take an open quest key" in REPLY.casefold()
+
+
+def test_empty_lessons_keep_prompt_identical_and_active_lessons_follow_map(tmp_path):
+    import json
+    from agent.lessons import Lessons
+    base, empty = StubModel({}), StubModel({})
+    args = ("trigger", notebook(), "MAP", ["SCREEN"], ["ACTION"], "EVIDENCE")
+    missing = Lessons(tmp_path / "missing.jsonl").render()
+    inactive_path = tmp_path / "inactive.jsonl"
+    inactive_path.write_text(json.dumps({"id": "l1", "text": "candidate", "status": "candidate"}) + "\n", encoding="utf-8")
+    inactive = Lessons(inactive_path).render()
+    plan(base, *args)
+    plan(empty, *args, lessons=missing)
+    inactive_model = StubModel({}); plan(inactive_model, *args, lessons=inactive)
+    assert base.calls[0][1] == empty.calls[0][1] == inactive_model.calls[0][1]
+    active = StubModel({})
+    plan(active, *args, lessons="l1: Wait for a sign")
+    prompt = active.calls[0][1]
+    assert prompt.index("Map and memory: MAP") < prompt.index("Lessons (your own earlier play; may be wrong; screen wins): l1") < prompt.index("Text on screen now: SCREEN")

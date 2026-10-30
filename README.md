@@ -1,4 +1,4 @@
-# Adaptive Screen Agent
+# Second Hand
 
 > **Branch `feat/lean-agent`: the main spec is [docs/spec.md](docs/spec.md).** A lean agent is being rebuilt from that spec. Everything below, and the code in `loop/`, describes the previous harness. It stays for reference until the lean agent reaches milestone M1.
 

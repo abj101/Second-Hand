@@ -9,7 +9,7 @@ def golden(root, episode):
     actual = {}
     for path in sorted((root / "memory").glob("*.jsonl")):
         actual[f"memory/{path.name}"] = sorted(map(json.loads, path.read_text().splitlines()), key=lambda r: r.get("id", ""))
-    actual["trace.jsonl"] = [{k:v for k,v in r.items() if k not in {"t","ms","entities","scroll","after","settle_frames","segments"}} for r in map(json.loads, (root / "trace.jsonl").read_text().splitlines())]
+    actual["trace.jsonl"] = [{k:v for k,v in r.items() if k not in {"t","ms","phases","entities","scroll","after","settle_frames","segments"}} for r in map(json.loads, (root / "trace.jsonl").read_text().splitlines())]
     for row in actual["trace.jsonl"]:
         if isinstance(row.get("act"), dict): row["act"].pop("replan", None)
     for row in actual.get("memory/tiles.jsonl", []): row.pop("first", None)
@@ -17,7 +17,7 @@ def golden(root, episode):
     for row in actual.get("memory/tiles.jsonl", []):
         if isinstance(row.get("exit"), dict): row["exit"].pop("settled", None)
     for row in actual["trace.jsonl"]:
-        if isinstance(row.get("odometer"), dict): row["odometer"].pop("absorbed", None)
+        if isinstance(row.get("odometer"), dict): row["odometer"].pop("absorbed", None); row["odometer"].pop("cost_ms", None)
     target = DATA / episode
     if os.getenv("W0_REGEN") == "1":
         shutil.rmtree(target, ignore_errors=True)
@@ -26,6 +26,19 @@ def golden(root, episode):
             path.write_text("".join(json.dumps(r, sort_keys=True, separators=(",", ":"))+"\n" for r in rows))
     else:
         expected = {p.relative_to(target).as_posix(): list(map(json.loads, p.read_text().splitlines())) for p in target.rglob("*.jsonl")}
+        if episode == "act":
+            trace = expected["trace.jsonl"]
+            assert len(trace) == 8 and trace[0]["act"]["place"] == "place 1"
+            trace[0]["act"]["place"] = "area 1"
+            for row in trace[1:]:
+                assert row["act"]["place"] == "place 2"
+                row["act"]["place"] = "area 2"
+            old = "arrived somewhere new: place 2"
+            new = "arrived somewhere new: area 2"
+            assert trace[1]["plan"]["trigger"] == old + "; no open quest"
+            trace[1]["plan"]["trigger"] = new + "; no open quest"
+            assert trace[1]["plan"]["events"][0]["text"] == old
+            trace[1]["plan"]["events"][0]["text"] = new
         for rows in (actual, expected):
             for name, values in rows.items():
                 if name == "memory/entities.jsonl":

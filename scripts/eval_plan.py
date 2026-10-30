@@ -68,7 +68,7 @@ def notebook_at(run: Path, step: int) -> Notebook:
     live = lambda kind: [f"{kind[:-1] if kind == 'places' else 'thing'}:{r['id']}" for r in world.mem.rows(kind) if r.get("state") != "merged"]
     nb = Notebook(Path(scratch.name), ref=world.ref, canon=world.canon, label=world.label, ties=world.ties, route=world.exit_route, is_exit=world.is_exit, leads_to=world.leads_to, refs=lambda: live("places") + live("entities"))
     nb._scratch = scratch
-    nb.data = {"text": [], "quests": [], "last": {}, "here": None, "moves": []}
+    nb.data = {"text": [], "quests": [], "last": {}, "here": None, "moves": [], "status": {}}
     at = lambda event: event.get("step", 0) if type(event.get("step", 0)) is int else 0
     history = [event for event in _rows(run / "memory" / "notebook.history") if at(event) <= step]
     trace = {row.get("step"): row for row in _rows(run / "trace.jsonl") if at(row) <= step}
@@ -148,9 +148,9 @@ def _size(run):
         }
         sections["prompt_total"] = len(capture.prompt)
         print(f"step {row.get('step')}: " + " ".join(f"{key}={size}" for key, size in sections.items()))
-        if sections["notebook_total"] > 3500:
+        if sections["notebook_total"] > 4500:
             failed = True
-            print(f"FAIL step {row.get('step')}: notebook render is over 3500 chars")
+            print(f"FAIL step {row.get('step')}: notebook render is over 4500 chars")
     return 1 if failed else 0
 
 

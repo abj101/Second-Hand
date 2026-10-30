@@ -31,6 +31,7 @@ def test_status_is_optional_persisted_recent_first_and_inert_without_fields(tmp_
     assert (nb.render(), nb.render_focus(lambda ref: str(ref)), nb.data) == before
     nb.status([{"name": f"M{i}", "value": i, "max": 10} for i in range(5)], 3)
     nb.status([{"name": "M2", "value": 9, "max": 10}], 4)
+    nb.status([{"name": "M5", "value": 5}], 5)
     line = "Status (last seen): M2 9/10 (step 4); M4 4/10 (step 3); M3 3/10 (step 3); M1 1/10 (step 3)"
     assert line in nb.render() and line in nb.render_focus(lambda ref: str(ref))
     nb.status([{"name": "Health", "value": 56, "max": 100, "unit": "%"}], 5)
@@ -38,6 +39,7 @@ def test_status_is_optional_persisted_recent_first_and_inert_without_fields(tmp_
     loaded = notebook(tmp_path)
     assert loaded.data["status"] == ({name: {"value": value, "max": 10, "step": step}
                                       for name, value, step in (("M0", 0, 3), ("M1", 1, 3), ("M3", 3, 3), ("M4", 4, 3), ("M2", 9, 4))}
+                                     | {"M5": {"value": 5, "max": None, "step": 5}}
                                      | {"Health": {"value": 56, "max": 100, "step": 5, "unit": "%"}})
 
 
@@ -210,8 +212,8 @@ def test_render_count_caps_cited_history_and_character_size(tmp_path):
     assert rendered.count("Recently closed:") == 1 and '- closed0 "' not in rendered and '- closed6 "' in rendered
     assert "Held beliefs:" not in rendered and "Ruled out:" not in rendered
     assert "t1 Guide at Hall: \"Line 0. " + "x" * 500 + "\"" in rendered
-    assert "t12 Guide" not in rendered and all(f"t{i} Guide" in rendered for i in range(13, 21))
-    assert len(rendered) <= 3500
+    assert "t6 Guide" not in rendered and all(f"t{i} Guide" in rendered for i in range(7, 13))
+    assert len(rendered) <= 4500
 
 
 def test_render_shows_a_long_recent_line_whole_within_budget(tmp_path):
@@ -615,3 +617,180 @@ def test_frontier_quest_closes_when_entering_new_place_through_it(tmp_path):
     assert nb.observe(3, "place:new") == ["q"]
     assert nb.data["quests"][0]["reason"] == "entered"
     assert "entered north edge A" in nb._evidence(nb.data["quests"][0])
+
+
+def test_expected_quests_record_right_wrong_and_open_verdicts_and_render_guesses(tmp_path):
+    frontiers = {}
+    nb = notebook(tmp_path, ref=lambda value: value if str(value).startswith(("place:", "thing:")) else None,
+                  canon=lambda value: value, label=lambda value: "north Fuchsia" if str(value).endswith(":f") else str(value).partition(":")[2],
+                  frontier_state=lambda value: frontiers.get(str(value).partition(":")[2]),
+                  place_first=lambda place: 1, ground_far=lambda place, since: True)
+    t1 = nb.heard(1, None, "p", "Old notes")
+    nb.apply_ops([{"op": "add", "key": "right", "text": "Find a city", "why": [t1], "expect": "the Viridian City"}], 2)
+    nb.heard(3, None, "p", "Viridian is nearby")
+    nb.apply_ops([{"op": "done", "key": "right", "reason": "found"}], 4)
+    assert nb.data["quests"][0]["verdict"] == "right"
+    t2 = nb.heard(5, None, "p", "Old notes")
+    nb.apply_ops([{"op": "add", "key": "stopwords", "text": "Find route", "why": [t2], "expect": "the city route"}], 6)
+    nb.heard(7, None, "p", "The city route is known")
+    nb.apply_ops([{"op": "done", "key": "stopwords", "reason": "found"}], 8)
+    assert next(q for q in nb.data["quests"] if q["key"] == "stopwords")["verdict"] == "right"
+
+    frontiers["f"] = {"kind": "frontier", "src": "map", "status": "open"}
+    t3 = nb.heard(9, None, "p", "Old notes")
+    nb.apply_ops([{"op": "add", "key": "wrong", "text": "Search north", "why": [t3], "target": "thing:f", "expect": "Fuchsia Town"}], 10)
+    nb.observe(11, "p")
+    frontiers["f"].update(status="resolved", resolved_step=12)
+    nb.observe(12, "p")
+    wrong = next(q for q in nb.data["quests"] if q["key"] == "wrong")
+    assert wrong["verdict"] == "wrong" and "expect Fuchsia Town, verdict wrong" in nb.render()
+    assert "guessed Fuchsia Town north Fuchsia: wrong, step 12" in nb.render()
+
+    t4 = nb.heard(13, None, "p", "Old notes")
+    nb.apply_ops([{"op": "add", "key": "open", "text": "Find another town", "why": [t4], "target": "unexplored", "expect": "Lavender Town"}], 14)
+    nb.observe(15, "p")
+    open_quest = next(q for q in nb.data["quests"] if q["key"] == "open")
+    assert open_quest["reason"] == "new ground" and open_quest["verdict"] == "open"
+
+
+def test_named_place_since_opening_can_confirm_expected_quest(tmp_path):
+    ref = lambda value: value if str(value).startswith(("place:", "thing:")) else None
+    canon = lambda value: value
+    nb = notebook(tmp_path, ref=ref, canon=canon, name=lambda *args: {"kind": None})
+    t1 = nb.heard(1, None, "p", "Old note")
+    nb.apply_ops([{"op": "add", "key": "q", "text": "Go there", "why": [t1], "expect": "Viridian City"}], 2)
+    t2 = nb.heard(3, None, "p", "The town has a sign")
+    nb.apply_ops([{"op": "name", "key": "place:p", "text": "Viridian City", "why": [t2]}], 4)
+    reloaded = notebook(tmp_path, ref=ref, canon=canon)
+    assert reloaded.data["names"] == nb.data["names"]
+    reloaded.apply_ops([{"op": "done", "key": "q", "reason": "there"}], 5)
+    assert reloaded.data["quests"][0]["verdict"] == "right"
+
+
+def test_expected_name_words_must_come_from_one_named_place_or_spot(tmp_path):
+    ref = lambda value: value if str(value).startswith(("place:", "thing:")) else None
+    nb = notebook(tmp_path, ref=ref, canon=lambda value: value, name=lambda *args: {"kind": None})
+    t1 = nb.heard(1, None, "p", "Old note")
+    nb.apply_ops([{"op": "add", "key": "q", "text": "Find it", "why": [t1], "expect": "Viridian Forest"}], 2)
+    t2 = nb.heard(3, None, "p", "A sign")
+    nb.apply_ops([{"op": "name", "key": "place:a", "text": "Viridian", "why": [t2]}], 4)
+    t3 = nb.heard(5, None, "p", "Another sign")
+    nb.apply_ops([{"op": "name", "key": "place:b", "text": "Forest", "why": [t3]}], 6)
+    nb.apply_ops([{"op": "done", "key": "q", "reason": "found"}], 7)
+    assert nb.data["quests"][0]["verdict"] == "open"
+
+
+def test_wrong_guess_evidence_survives_reopen_and_retarget(tmp_path):
+    nb = notebook(tmp_path)
+    nb.apply_ops([{"op": "add", "key": "first", "text": "Find Viridian City", "why": "Find it", "expect": "Viridian City", "target": "unexplored"}], 1)
+    nb.apply_ops([{"op": "drop", "key": "first", "reason": "not found"}], 2)
+    nb.apply_ops([{"op": "add", "key": "second", "text": "Find Lavender Town", "why": "Find it", "expect": "Lavender Town", "target": "unexplored"}], 3)
+    nb.apply_ops([{"op": "drop", "key": "second", "reason": "not found"}], 4)
+    nb = notebook(tmp_path)
+    nb.apply_ops([{"op": "reopen", "key": "first", "reason": "try again"}], 5)
+    nb.apply_ops([{"op": "target", "key": "first", "target": "unexplored", "expect": "Pewter City"}], 6)
+    rendered = nb.render()
+    assert "guessed Viridian City unexplored: wrong, step 2" in rendered
+    assert "guessed Lavender Town unexplored: wrong, step 4" in rendered
+    assert "guessed Pewter City" not in rendered
+
+
+def test_closed_quests_fold_only_when_text_status_and_target_match(tmp_path):
+    nb = notebook(tmp_path)
+    quests = [
+        {"key": "q12", "text": "Find the gate!", "status": "done", "closed": 12, "reason": "Found it", "target": "place:a"},
+        {"key": "q13", "text": "find the gate", "status": "done", "closed": 13, "reason": "Found it again", "target": "place:a"},
+        {"key": "q14", "text": "find the gate", "status": "dropped", "closed": 14, "reason": "Changed plans", "target": "place:a"},
+        {"key": "q15", "text": "find the gate", "status": "done", "closed": 15, "reason": "Different target", "target": "place:b"},
+    ]
+    nb.data["quests"] = quests
+    rendered = nb.render()
+    assert '- q12–q13 "find the gate": done 2× (last at step 13 — Found it again)' in rendered
+    assert '- q14 "find the gate": dropped at step 14 — Changed plans' in rendered
+    assert '- q15 "find the gate": done at step 15 — Different target' in rendered
+
+
+def test_open_quest_notes_matching_closed_history(tmp_path):
+    nb = notebook(tmp_path)
+    nb.data["quests"] = [
+        {"key": "q1", "text": "Find Mira!", "status": "done", "closed": 1, "reason": "Mira left"},
+        {"key": "q2", "text": "find mira", "status": "dropped", "closed": 2, "reason": "Look elsewhere"},
+        {"key": "q3", "text": "Find Mira", "status": "open", "closed": None},
+    ]
+    assert "(closed before: done 1×, dropped 1×; last: Look elsewhere)" in nb.render()
+
+
+def test_quest_add_keeps_lesson_citations_from_why(tmp_path):
+    nb = notebook(tmp_path)
+    assert nb.apply_ops([{"op": "add", "key": "q", "text": "Use the map", "why": "l7 and l12 helped"}], 1)[0]["result"] == "ok"
+    assert nb.data["quests"][0]["lessons"] == ["l7", "l12"]
+    assert "(uses l7, l12)" in nb.render()
+
+
+def test_inert_render_is_byte_identical_with_eight_texts_and_unique_closed_quests(tmp_path):
+    nb = notebook(tmp_path)
+    for i in range(8): nb.heard(i, "Guide", "Hall", f"Line {i}")
+    nb.data["quests"] = [{"key": f"q{i}", "text": f"Quest {i}", "status": "done", "closed": i, "reason": f"Reason {i}"} for i in range(5)]
+    expected = "Your last ops (step 0):\nYour last why:\n\nOpen quests (first is worked on now):\nRecently closed:\n" + "\n".join(f'- q{i} "Quest {i}": done at step {i} — Reason {i}' for i in (4, 3, 2, 1, 0)) + "\nGame text:\n" + "\n".join(f't{i+1} Guide at Hall: "Line {i}"' for i in range(8))
+    assert nb.render() == expected
+
+
+def test_render_stays_under_4500_for_two_hundred_texts_and_sixty_quests(tmp_path):
+    nb = notebook(tmp_path)
+    for i in range(200): nb.heard(i, None, "Hall", f"Message {i} " + "x" * 1200)
+    nb.data["quests"] = [
+        {"key": f"open{i}", "text": f"Open objective {i}: " + "o" * 170, "status": "open", "why": []}
+        for i in range(5)
+    ] + [
+        {"key": f"q{i}", "text": f"Closed objective {i // 11}: " + "c" * 55, "status": "done", "closed": i, "reason": "Reached"}
+        for i in range(55)
+    ]
+    rendered = nb.render()
+    assert len(rendered) <= 4500
+    assert "Earlier:" in rendered and "Game text:" in rendered
+
+
+def test_earlier_keeps_latest_literal_text_for_normalized_duplicates_in_newest_first_order(tmp_path):
+    nb = notebook(tmp_path)
+    nb.heard(0, None, "Hall", "Meet Mira at Blue Door.")
+    nb.heard(1, None, "Hall", "meet MiRa at blue door!")
+    nb.heard(2, None, "Hall", "Carry the red key.")
+    for i in range(8): nb.heard(i + 3, None, "Hall", f"Recent {i}")
+
+    lines = nb.render().splitlines()
+    earlier = lines.index("Earlier:")
+    assert lines[earlier + 1] == 't3 text at Hall: "Carry the red key."'
+    assert lines[earlier + 2] == 't2 text at Hall: "meet MiRa at blue door!"'
+    assert not any(line.startswith("t1 text") for line in lines)
+
+
+def test_earlier_block_includes_separators_within_nine_hundred_characters(tmp_path):
+    nb = notebook(tmp_path)
+    for i in range(30): nb.heard(i, None, "Hall", f"Unique {i} " + "x" * 200)
+
+    lines = nb.render().splitlines()
+    start = lines.index("Earlier:")
+    end = lines.index("Game text:", start + 1)
+    assert len("\n".join(lines[start:end])) <= 900
+    assert any(line.startswith("t23 text") for line in lines[end + 1:])
+
+
+def test_earlier_shrinks_to_fit_crowded_render_without_cutting_citations_or_recent_text(tmp_path):
+    nb = notebook(tmp_path)
+    nb.heard(0, None, "Hall", "A cited old fact")
+    for i in range(1, 200): nb.heard(i, None, "Hall", f"Message {i} " + "x" * 1200)
+    nb.data["quests"] = [
+        {"key": f"open{i}", "text": f"Open objective {i}: " + "o" * 380, "status": "open", "why": ["t1"] if i == 0 else []}
+        for i in range(5)
+    ] + [
+        {"key": f"q{i}", "text": f"Closed objective {i // 11}: " + "c" * 65, "status": "done", "closed": i, "reason": "Reached"}
+        for i in range(55)
+    ]
+
+    rendered = nb.render()
+    lines = rendered.splitlines()
+    start, end = lines.index("Earlier:"), lines.index("Game text:")
+    earlier_block = "\n".join(lines[start:end])
+    assert len(rendered) <= 4500 and len(earlier_block) < 900
+    assert 't1 text at Hall: "A cited old fact"' in rendered
+    assert any(line.startswith('t200 text at Hall: "Message 199') for line in lines[end + 1:])

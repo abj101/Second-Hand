@@ -31,6 +31,8 @@ def frame_shift(prev, frame, max_shift=4, tile_px=None):
     top, bottom = _moving_rows(a, b)
     if bottom - top < a.shape[0] / 2: return None
     a, b = a[top:bottom], b[top:bottom]
+    search_range = max_shift if tile_px is None else max(max_shift, 4, tile_px)
+    if _zero_profile_is_best(a, b, search_range) and changed(prev, frame) <= .5: return None
     shift = scroll(a, b) if max_shift == 4 else scroll(a, b, max_shift)
     if shift is None and tile_px is not None: shift = scroll(a, b, max(4, tile_px))
     return shift if shift is not None else "cut" if changed(prev, frame) > .5 else None
@@ -201,6 +203,22 @@ def _moving_rows(a, b):
     same = np.all(np.asarray(a) == np.asarray(b), axis=tuple(range(1, np.asarray(a).ndim)))
     rows = np.flatnonzero(~same)
     return (int(rows[0]), int(rows[-1]) + 1) if len(rows) else (0, 0)
+
+
+def _zero_profile_is_best(a, b, max_shift):
+    if max_shift < 1: return False
+    a, b = np.asarray(a), np.asarray(b)
+    row_axes = tuple(range(1, a.ndim)); col_axes = (0,) + tuple(range(2, a.ndim))
+    for axis in (row_axes, col_axes):
+        pa, pb = a.mean(axis=axis), b.mean(axis=axis); scores = []
+        for shift in range(-max_shift, max_shift + 1):
+            size = len(pa) - abs(shift)
+            aa = pa[max(-shift, 0):max(-shift, 0) + size]
+            bb = pb[max(shift, 0):max(shift, 0) + size]
+            scores.append(float(np.mean(np.abs(aa - bb))))
+        zero = scores[max_shift]
+        if not all(zero < score for i, score in enumerate(scores) if i != max_shift): return False
+    return True
 
 
 def scroll(a: Image.Image, b: Image.Image, max_shift: int = 4) -> tuple[int, int] | None:

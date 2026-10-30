@@ -1,5 +1,5 @@
 [project]
-name = "adaptive-screen-agent"
+name = "second-hand"
 version = "0.2.0"
 description = "Application-agnostic visual state discovery and verified action learning."
 readme = "README.md"

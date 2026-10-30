@@ -267,7 +267,7 @@ def handler(follow: Follow):
     return Handler
 
 
-PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>Avatar Run</title>
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>Second Hand Run</title>
 <style>
 /* palette and type copied from loop/adaptive/diagnostics_window.py */
 :root{--bg:#080808;--panel:#0d0d0d;--fg:#f2f2f2;--muted:#858585;--dim:#303030;--subtle:#171717}
@@ -304,11 +304,11 @@ canvas{display:block;width:100%;background:var(--bg);border:1px solid var(--dim)
 footer{display:flex;justify-content:space-between;border-top:1px solid var(--fg);padding:10px 18px;color:var(--muted);font-size:10px}
 @media (max-width:1100px){body{height:auto;overflow:auto}main{grid-template-columns:1fr;grid-template-rows:none}.grow{flex:none}.grow>:last-child{flex:none;max-height:420px}}
 </style></head><body>
-<header><b>AVATAR / RUN</b><span id="run" class="muted"></span><span style="flex:1"></span>
+<header><b>SECOND HAND / RUN</b><span id="run" class="muted"></span><span style="flex:1"></span>
 <button id="follow">FOLLOW LIVE</button><span id="badge" class="badge"><i></i><span>IDLE</span></span></header>
 <main>
 <!-- row-major 3x2 grid: top-row panels share one bottom seam -->
-<section class="grow"><h3>FRAME <span><span id="lcount"></span> <button id="after">LIVE</button> <button id="overlay">OVERLAY OFF</button> <span id="fstep"></span></span></h3><div class="stage"><canvas id="live" width="160" height="144"></canvas><img id="frame" alt="" hidden><canvas id="lens" hidden></canvas></div></section>
+<section class="grow"><h3>FRAME <span><button id="after">LIVE</button> <button id="overlay">OVERLAY OFF</button></span></h3><div class="stage"><canvas id="live" width="160" height="144"></canvas><img id="frame" alt="" hidden><canvas id="lens" hidden></canvas></div></section>
 <section class="grow"><div id="card" class="out"><div class="k">MODEL OUTPUT</div><div class="big">WAITING FOR TRACE</div><div class="muted">start scripts/run_agent.py on this run</div></div><div id="detail" class="kv"></div></section>
 <section class="grow"><h3>MAP <select id="place"></select></h3><canvas id="map"></canvas></section>
 <div class="col"><section><h3>CONTROLS <span id="ckind"></span></h3><div id="controls"></div></section>
@@ -325,7 +325,7 @@ let pinned=null, chosenPlace=null, last={};
 const VIEWS=["LIVE","BEFORE","AFTER","MOTION"]; let after=0; const setView=v=>{after=v; $("after").textContent=VIEWS[v]; render()}; $("after").onclick=()=>setView((after+1)%4);
 let overlay=false; $("overlay").onclick=()=>{overlay=!overlay; $("overlay").textContent=overlay?"OVERLAY ON":"OVERLAY OFF"; render()};
 let frameEpoch=0, frameAbort=null, frameConnected=false, displayedSeq=-1, visible=true, frameBusy=false, frameWake=false;
-function resetFrames(){frameEpoch++; if(frameAbort) frameAbort.abort(); frameAbort=null; frameConnected=false; displayedSeq=-1; $("live").dataset.frameSeq=""; $("live").dataset.capturedMonotonic=""; $("fstep").textContent=""; $("live").getContext("2d").clearRect(0,0,160,144)}
+function resetFrames(){frameEpoch++; if(frameAbort) frameAbort.abort(); frameAbort=null; frameConnected=false; displayedSeq=-1; $("live").dataset.frameSeq=""; $("live").dataset.capturedMonotonic=""; $("live").getContext("2d").clearRect(0,0,160,144)}
 async function pullFrame(){
   if(frameBusy){frameWake=true;return}
   if(!visible||document.hidden){setTimeout(pullFrame,250);return}
@@ -334,13 +334,12 @@ async function pullFrame(){
   try{
     const res=await fetch("/live-frame",{cache:"no-store",signal:controller.signal});
     if(!res.ok) throw Error("frame unavailable");
-    const run=res.headers.get("X-Run"), generation=res.headers.get("X-Generation"), seq=+res.headers.get("X-Frame-Seq"), captured=res.headers.get("X-Captured-Monotonic"), age=res.headers.get("X-Frame-Age-Ms");
+    const run=res.headers.get("X-Run"), generation=res.headers.get("X-Generation"), seq=+res.headers.get("X-Frame-Seq"), captured=res.headers.get("X-Captured-Monotonic");
     const bitmap=await createImageBitmap(await res.blob());
     try{
       if(epoch===frameEpoch&&run===expectedRun&&generation===expectedGeneration&&run===last.run&&generation===last.generation&&seq>displayedSeq){
         $("live").getContext("2d").drawImage(bitmap,0,0); displayedSeq=seq;
         $("live").dataset.frameSeq=String(seq); $("live").dataset.capturedMonotonic=captured;
-        if(after===0) $("fstep").textContent=`LIVE / FRAME ${seq} / ${age} MS`;
       }
     }finally{bitmap.close()}
     if(epoch===frameEpoch&&run===expectedRun&&generation===expectedGeneration&&run===last.run&&generation===last.generation) frameConnected=true;
@@ -371,7 +370,7 @@ function render(){
   $("run").textContent=last.run||""; $("badge").className="badge"+(last.live?" live":""); $("badge").lastChild.textContent=last.live?"LIVE":"IDLE";
   $("fstat").textContent=live?`STEP ${String(live.step).padStart(5,"0")} / ${label(live.place).toUpperCase()}`:"STEP —"; $("fcalls").textContent=`${last.calls||0} MODEL CALLS`;
   $("live").hidden=overlay||after!==0; $("frame").hidden=overlay||after===0; $("lens").hidden=!overlay;
-  if(r){ const src="/"+(after===3&&r.frame?r.frame.replace(".png","_motion.gif"):after===2&&r.after?r.after:r.frame); if(after&&!$("frame").src.endsWith(src)) $("frame").src=src; if(after) $("fstep").textContent="STEP "+r.step+(pinned!=null?" / PINNED":"");
+  if(r){ const src="/"+(after===3&&r.frame?r.frame.replace(".png","_motion.gif"):after===2&&r.after?r.after:r.frame); if(after&&!$("frame").src.endsWith(src)) $("frame").src=src;
     const c=r.choice||{}, sk=r.skill||{}, p=r.plan, o=r.outcome||{}, a=r.act||{}, pr=r.pred||{}, j=v=>v==null?"":typeof v==="object"?JSON.stringify(v):String(v);
     const ents=r.entities||[];
     const groups=[  // only what the vision and act calls returned, plus the outcome and any replan
@@ -400,7 +399,7 @@ function lens(r){ // the perception layer over a small copy of the frame: detect
   const k=Math.min(cv.width/img.naturalWidth,cv.height/img.naturalHeight), W=img.naturalWidth*k, H=img.naturalHeight*k, X=(cv.width-W)/2, Y=(cv.height-H)/2;
   ctx.imageSmoothingEnabled=false; ctx.globalAlpha=.55; ctx.drawImage(img,X,Y,W,H); ctx.globalAlpha=1;
   const at=p=>[X+p[0]*W,Y+p[1]*H], ents=(r.entities||[]).filter(e=>Array.isArray(e.at)), t=16*k;
-  ctx.font="10px Consolas"; ctx.textBaseline="bottom"; $("lcount").textContent=`${ents.length} ENTITIES${r.perception_reused?" / CACHED":""}`;
+  ctx.font="10px Consolas"; ctx.textBaseline="bottom";
   if(Array.isArray(r.self_spot)){const [x,y]=at(r.self_spot); ctx.strokeStyle="#f2f2f2"; ctx.lineWidth=2; ctx.strokeRect(x-t/2,y-t/2,t,t); ctx.lineWidth=1}
   if(r.player_fix&&r.player_fix.from&&r.player_fix.to){const [a,b]=at(r.player_fix.from),[c,d]=at(r.player_fix.to); ctx.strokeStyle="#858585"; ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(a,b); ctx.lineTo(c,d); ctx.stroke(); ctx.setLineDash([])}
   for(const e of ents){ const [x,y]=at(e.at), me=String(e.kind).toLowerCase()==="player";

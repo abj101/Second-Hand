@@ -1,5 +1,6 @@
 import difflib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -11,7 +12,7 @@ def _refs(value):
 
 
 class Notebook:
-    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None, name=None, place_first=None, ground_far=None, frontier_state=None, frontier_entered=None) -> None:
+    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None, name=None, confirm_spots=None, place_first=None, ground_far=None, frontier_state=None, frontier_entered=None) -> None:
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
         self.file, self.history = root / "notebook.json", root / "notebook.history"
@@ -21,6 +22,7 @@ class Notebook:
         self.is_exit = is_exit or (lambda ref: False)
         self.leads_to = leads_to or (lambda ref: [])
         self.name = name or (lambda ident, text, key, step: None)  # applies a name the planner read in game text
+        self.confirm_spots = confirm_spots or (lambda text, step: None)
         self.place_first = place_first or (lambda place: None)
         self.ground_far = ground_far or (lambda place, since: False)
         self.frontier_state = frontier_state or (lambda ref: None)
@@ -35,6 +37,7 @@ class Notebook:
             if not isinstance(self.data["last"], dict): self.data["last"] = {}
             if not isinstance(self.data["moves"], list): self.data["moves"] = []
             if not isinstance(self.data["status"], dict): self.data["status"] = {}
+            if isinstance(loaded.get("names"), list): self.data["names"] = loaded["names"]
             self.log = loaded.get("log", [])
         else:
             self.data = {"text": [], "quests": [], "last": {}, "here": None, "moves": [], "status": {}}
@@ -69,6 +72,23 @@ class Notebook:
     def _known_key(self, key):
         return any(row.get("key") == key for row in self.data["text"] if isinstance(row, dict))
 
+    def _expect_ok(self, value):
+        return value is None or isinstance(value, str) and len(value.strip()) <= 40
+
+    def _verdict(self, quest):
+        expect = quest.get("expect")
+        if not expect: return
+        words = re.findall(r"[a-z0-9]+", expect.casefold())
+        content = [w for w in words if w not in {"the", "a", "of", "to", "city", "town", "route"}] or words
+        opened, closed = quest.get("opened", 0), quest.get("closed", 0)
+        heard = " ".join(str(row.get("text", "")) for row in self.data["text"] if opened <= row.get("step", -1) <= closed)
+        expected = set(content)
+        named = (row.get("name", "") for row in self.data.get("names", []) if (row.get("ref", "").startswith("place:") or row.get("kind") == "spot") and opened <= row.get("step", -1) <= closed)
+        matched = bool(content) and (expected <= set(re.findall(r"[a-z0-9]+", heard.casefold())) or any(expected <= set(re.findall(r"[a-z0-9]+", name.casefold())) for name in named))
+        verdict = "right" if matched else "wrong" if quest.get("reason") == "explored" or quest.get("status") == "dropped" else "open"
+        quest["verdict"] = verdict
+        if verdict == "wrong": quest.setdefault("wrong_guesses", []).append({"expect": expect, "target": quest.get("target"), "closed": closed})
+
     def _no_target(self, target, name=False):
         ties = self.ties(target)
         if ties:  # the candidates are refs the planner can name; the closest-label list would hide them
@@ -100,6 +120,8 @@ class Notebook:
             if any(q.get("key") == key for q in quests): return "key is already used"
             text, why = op_data.get("text"), op_data.get("why")
             if not isinstance(text, str) or not text.strip(): return "text is empty"
+            expect = op_data.get("expect")
+            if not self._expect_ok(expect): return "expect exceeds 40 characters"
             refs = [r for r in _refs(why) if isinstance(r, str) and self._known_key(r)]
             own = not refs
             if sum(q.get("status") == "open" for q in quests) >= MAX_OPEN: return "maximum open quests reached"
@@ -109,6 +131,8 @@ class Notebook:
             if resolved and self._at_here(resolved): return self._already_here(resolved)
             value = {"key": key, "text": text, "why": [] if own else refs, "target": resolved,
                      "status": "open", "opened": step, "closed": None, "reason": None}
+            if isinstance(why, str) and (lessons := re.findall(r"\bl\d+\b", why)): value["lessons"] = lessons
+            if isinstance(expect, str) and expect.strip(): value["expect"] = expect.strip()
             if own: value.update(basis=(why.strip() if isinstance(why, str) and why.strip() else text.strip())[:200], source="own")  # own ideas are trusted without reconciliation; add map-evidence reconciliation if needed
             quests.append(value)
             event["quest"] = value
@@ -118,12 +142,16 @@ class Notebook:
             if not reason and isinstance(why, str) and why.strip(): reason = why
             if not isinstance(reason, str) or not reason.strip(): return "reason is empty (a sentence, not t-keys)" if isinstance(why, list) else "reason is empty"
             quest.update(status="done" if op == "done" else "dropped", closed=step, reason=reason)
+            self._verdict(quest)
             event["quest"] = quest
         elif op == "reopen":
             reason = op_data.get("reason")
             if not quest or quest.get("status") not in ("done", "dropped"): return "key is not closed"
             if not isinstance(reason, str) or not reason.strip(): return "reason is empty"
             if sum(q.get("status") == "open" for q in quests) >= MAX_OPEN: return "maximum open quests reached"
+            if quest.get("verdict") == "wrong" and not quest.get("wrong_guesses"):
+                quest["wrong_guesses"] = [{"expect": quest.get("expect"), "target": quest.get("target"), "closed": quest.get("closed")}]
+            quest.pop("verdict", None)
             quests.remove(quest)
             quests.insert(0, quest)
             quest.update(status="open", closed=None, by=None, reason=reason, reopened=step)
@@ -135,19 +163,26 @@ class Notebook:
         elif op == "target":
             target = op_data.get("target")
             if target is None: return "target is missing"
+            expect = op_data.get("expect")
+            if not self._expect_ok(expect): return "expect exceeds 40 characters"
             resolved = "unexplored" if target == "unexplored" else self._resolve(target)
             if resolved is None: return self._no_target(target)
             if resolved and self._at_here(resolved): return self._already_here(resolved)
             quest.update(target=resolved, retargeted=step)
+            if isinstance(expect, str):
+                if expect.strip(): quest["expect"] = expect.strip()
+                else: quest.pop("expect", None)
             event["quest"] = quest
         elif op == "name":
             text, refs = op_data.get("text"), _refs(op_data.get("why"))
-            resolved = self._resolve(key)
-            if resolved is None or not resolved.startswith(("thing:", "place:")): return self._no_target(key, name=True)
+            resolved = "here" if key == "here" else self._resolve(key)
+            if resolved is None or resolved != "here" and not resolved.startswith(("thing:", "place:")): return self._no_target(key, name=True)
             if not isinstance(text, str) or not text.strip() or len(text.strip()) > 40: return "text must be 1 to 40 characters"
             if not refs or any(not isinstance(r, str) or not self._known_key(r) for r in refs): return "why must cite game-text keys"
             event["name"] = {"thing": resolved, "text": text.strip(), "why": refs}
-            self.name(resolved, text.strip(), refs[0], step)
+            named = self.name(resolved, text.strip(), refs if resolved == "here" else refs[0], step)
+            if resolved == "here" and not isinstance(named, dict): return "here is not a located world place"
+            self.data.setdefault("names", []).append({"ref": resolved, "name": text.strip(), "kind": named.get("kind") if isinstance(named, dict) else None, "step": step, "why": refs})
             if resolved.startswith("place:") and self.data.get("here") and self.canon(self.data["here"]) != resolved:
                 event["result"] = f"ok (named {self.label(resolved)}, not where you are)"
         if op in ("add", "done", "drop", "reopen", "top", "target", "name"):
@@ -190,6 +225,7 @@ class Notebook:
                  "who": self.canon(who) if who else None}
         if at is not None: value["at"] = at
         self.data["text"].append(value)
+        self.confirm_spots(text, step)
         events = [{"step": step, "op": "text", "value": value}]
         self._save(events)
         return key
@@ -209,8 +245,10 @@ class Notebook:
             if quest.get("status") != "open" or not target: continue
             if target == "unexplored":
                 first = self.place_first(here) if here else None
-                if type(since) is int and (prev != here and type(first) is int and first >= since or self.ground_far(here, since)):
-                    quest.update(status="done", closed=step, reason="reached", by="observe")
+                new_place = type(since) is int and prev != here and type(first) is int and first >= since
+                if new_place or type(since) is int and self.ground_far(here, since):
+                    quest.update(status="done", closed=step, reason="reached" if new_place else "new ground", by="observe")
+                    self._verdict(quest)
                     closed.append(quest["key"]); events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
                 # any newly minted place satisfies this target; add a directional frontier only if quests need precision.
                 continue
@@ -218,11 +256,13 @@ class Notebook:
                 reason = "explored" if frontier.get("status") == "resolved" and frontier.get("resolved_step", step) >= since else "entered" if here and prev != here and self.frontier_entered(target, prev, here, step) else None
                 if reason:
                     quest.update(status="done", closed=step, reason=reason, by="observe")
+                    self._verdict(quest)
                     closed.append(quest["key"]); events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
                 continue
             if target.partition(":")[0] != "place": continue
             if (type(since) is int and step < since) or prev == here or here != self.canon(target): continue
             quest.update(status="done", closed=step, reason="reached", by="observe")
+            self._verdict(quest)
             closed.append(quest["key"])
             events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
         if events or prev != here: self._save(events)
@@ -241,6 +281,7 @@ class Notebook:
             ) else None
             if reason is None: continue
             quest.update(status="done", closed=step, reason=reason, by="observe")
+            self._verdict(quest)
             closed.append(quest["key"])
             events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
         return closed
@@ -281,7 +322,7 @@ class Notebook:
         target = q.get("target")
         if q.get("by") != "observe" or not target:
             return q.get("reason", "")
-        if target == "unexplored": return "reached a place you have not been before"
+        if target == "unexplored": return "reached a place you have not been before" if q.get("reason") != "new ground" else "reached new ground, still in the same place"
         if target.startswith("thing:") and (frontier := self.frontier_state(target)) and frontier.get("kind") == "frontier" and frontier.get("src") == "map":
             if q.get("reason") == "entered": return f"entered {self.label(target)}"
             next_rows = [self.frontier_state(f"thing:{ident}") for ident in frontier.get("continues", [])]
@@ -305,47 +346,100 @@ class Notebook:
     def render(self) -> str:
         d = self.data
         open_quests = [q for q in d["quests"] if q.get("status") == "open"]
-        closed = sorted((q for q in d["quests"] if q.get("status") in ("done", "dropped")),
-                        key=lambda q: q.get("closed", 0), reverse=True)[:5]
+        closed_all = sorted((q for q in d["quests"] if q.get("status") in ("done", "dropped")), key=lambda q: q.get("closed", 0), reverse=True)
+        norm = lambda text: " ".join(re.findall(r"[a-z0-9]+", str(text).casefold()))
+        groups = {}
+        for q in closed_all: groups.setdefault((norm(q.get("text", "")), q.get("status"), q.get("target")), []).append(q)
+        closed = sorted(groups.values(), key=lambda group: group[0].get("closed", 0), reverse=True)[:5]
         cited = self._game_text_for(open_quests)
         cited_keys = {row["key"] for row in cited}
-        recent = d["text"][-8:]
         last = d["last"]
         lines = [f"Your last ops (step {last.get('step', 0)}):"]
         lines.extend(f"- {row.get('op')} {row.get('key')}: {row.get('result')}" for row in last.get("results", []))
-        lines.extend(["Your last why:", str(last.get("why", "")), "Open quests (first is worked on now):"])
-        status = list(d.get("status", {}).items())[-4:][::-1]
+        lines.extend(["Your last why:", str(last.get("why", ""))])
+        lines.append("Open quests (first is worked on now):")
+        status = sorted(reversed(list(d.get("status", {}).items())), key=lambda item: (item[1].get("max") is not None, item[1].get("step", 0)), reverse=True)[:4]
         if status: lines.append("Status (last seen): " + "; ".join(f"{name} {row['value']}{row.get('unit') or ('/' + str(row.get('max')) if row.get('max') is not None else '')} (step {row['step']})" for name, row in status))
+        closed_by_text = {}
+        for group in groups.values():
+            for q in group: closed_by_text.setdefault(norm(q.get("text", "")), []).append(q)
         for q in open_quests:
             target = f" [target: {self.label(q['target'])}]" if q.get("target") else ""
-            lines.append(f"- {q['key']}: {q['text']}{target}")
+            lessons = f" (uses {', '.join(q['lessons'])})" if q.get("lessons") else ""
+            lines.append(f"- {q['key']}: {q['text']}{target}{lessons}")
             if q.get("source") == "own": lines.append(f" (your own idea: {q.get('basis', '')})")
+            if prior := closed_by_text.get(norm(q.get("text", ""))):
+                counts = ", ".join(f"{state} {sum(row.get('status') == state for row in prior)}×" for state in ("done", "dropped") if any(row.get("status") == state for row in prior))
+                lines.append(f"  (closed before: {counts}; last: {prior[0].get('reason', '')})")
             lines.extend(f"  {self._text_line(row)}" for row in self._game_text_for([q]))
         lines.append("Recently closed:")
-        for q in closed:
+        for group in closed:
+            q = group[0]
+            keys = [str(row.get("key", "")) for row in group]
+            nums = sorted(int(key[1:]) for key in keys if re.fullmatch(r"q\d+", key))
+            key_text = f"q{min(nums)}–q{max(nums)}" if len(nums) == len(keys) and nums == list(range(min(nums), max(nums) + 1)) else ",".join(keys)
             retarget = f" (target set by you at step {q['retargeted']})" if q.get("retargeted") is not None else ""
-            lines.append(f"- {q['key']} \"{q['text']}\": {q.get('status')} at step {q.get('closed')} — {self._evidence(q)}{retarget}")
-        lines.append("Game text:")
-        lines.extend(self._text_line(row) for row in cited)
+            expect = f"; expect {q['expect']}, verdict {q.get('verdict', 'open')}" if q.get("expect") else ""
+            lessons = f" (uses {', '.join(q['lessons'])})" if q.get("lessons") else ""
+            if len(group) > 1: lines.append(f"- {key_text} \"{q['text']}\": {q['status']} {len(group)}× (last at step {q.get('closed')} — {self._evidence(q)}){retarget}{lessons}")
+            else: lines.append(f"- {q['key']} \"{q['text']}\": {q.get('status')} at step {q.get('closed')} — {self._evidence(q)}{expect}{retarget}{lessons}")
+        wrong = []
+        for q in d["quests"]:
+            guesses = q.get("wrong_guesses") or ([{"expect": q.get("expect"), "target": q.get("target"), "closed": q.get("closed")}] if q.get("verdict") == "wrong" and q.get("closed") is not None else [])
+            wrong.extend({**guess, "key": q["key"], "text": q["text"]} for guess in guesses)
+        wrong.sort(key=lambda guess: guess.get("closed") if isinstance(guess.get("closed"), int) else -1, reverse=True)
+        wrong = wrong[:3]
+        if wrong:
+            lines.append("Wrong guesses (evidence):")
+            lines.extend(f"- guessed {q['expect']} {self.label(q['target']) if q.get('target') else q['text']}: wrong, step {q.get('closed')}" for q in wrong)
+        earlier, seen = [], set()
+        for row in reversed(d["text"][:-8]):
+            norm = " ".join(re.findall(r"[a-z0-9]+", str(row.get("text", "")).casefold()))
+            if norm not in seen:
+                seen.add(norm)
+                earlier.append(row)
+        recent = d["text"][-8:]
         uncited = [row for row in recent if row.get("key") not in cited_keys]
         whole, total = 0, 0
-        for row in reversed(uncited):  # newest first: whole while the total stays within 1000 characters; the rest keep the 160 cut
+        for row in reversed(uncited):
             total += len(self._text_line(row))
             if total > 1000: break
             whole += 1
         cut = len(uncited) - whole
-        lines.extend(self._text_line(row) if i >= cut else self._text_line(row, 160) for i, row in enumerate(uncited))
+        recent_lines = [self._text_line(row) if i >= cut else self._text_line(row, 160) for i, row in enumerate(uncited)]
+        game_lines = ["Game text:", *(self._text_line(row) for row in cited), *recent_lines]
+        total_without_earlier = len("\n".join([*lines, *game_lines]))
+        earlier_limit = min(900, 4500 - total_without_earlier - 1)
+        if earlier and earlier_limit >= len("Earlier:"):
+            block, used = ["Earlier:"], len("Earlier:")
+            for row in earlier:
+                remaining = earlier_limit - used - 1
+                if remaining <= 0: break
+                candidate = self._text_line(row, 160)
+                marker = candidate.rfind(': "')
+                if marker < 0: break
+                first_word = re.search(r"[A-Za-z0-9]+", str(row.get("text", "")))
+                minimum = marker + 3 + first_word.end() if first_word else marker + 3
+                if len(candidate) < minimum: break
+                if remaining < minimum: break
+                line = candidate[:min(remaining, len(candidate))]
+                block.append(line)
+                used += 1 + len(line)
+                if len(line) < len(candidate): break
+            if len(block) > 1: lines.extend(block)
+        # Earlier is capped at 900 characters and remaining notebook space; oldest unique texts fall out first.
+        lines.extend(game_lines)
         return "\n".join(lines)
 
     def render_focus(self, label, recent=None) -> str:
         quest = self.focused_quest()
         lines = []
-        status = list(self.data.get("status", {}).items())[-4:][::-1]
+        status = sorted(reversed(list(self.data.get("status", {}).items())), key=lambda item: (item[1].get("max") is not None, item[1].get("step", 0)), reverse=True)[:4]
         if status: lines.append("Status (last seen): " + "; ".join(f"{name} {row['value']}{row.get('unit') or ('/' + str(row.get('max')) if row.get('max') is not None else '')} (step {row['step']})" for name, row in status))
         if quest:
             target = quest.get("target")
             done_when = ""
-            if target == "unexplored": done_when = " (done when: you reach a place you have not been before)"
+            if target == "unexplored": done_when = " (done when: you reach a place you have not been before, or new ground far from where you have walked)"
             elif target:
                 kind = target.partition(":")[0]
                 if kind == "thing":

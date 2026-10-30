@@ -49,7 +49,7 @@ def test_inferred_duplicate_of_an_observed_door_is_one_exit_and_display_and_trav
     assert len(rec) == 1 and (rec[0]["tile"], rec[0]["dir"]) == ((2, 0), "RIGHT")
     assert (rec[0]["arrive"], rec[0]["src"]) == ([0, 0], "observed")  # fails before: the record has no arrive or src
     rows = [o for o in world.options(per, "room", {}, 3, inputs=INPUTS) if o["label"].startswith("go through")]
-    assert len(rows) == 1 and "crossed 1× → Hall" in " ".join(rows[0]["notes"])
+    assert len(rows) == 1 and "crossed 1× → area 1 (looks like: Hall)" in " ".join(rows[0]["notes"])
     legs = world.plan(HALL)
     assert [(leg["exit_tile"], leg["push"], leg["arrive"], leg["expect"]) for leg in legs[:1]] == [((2, 0), "RIGHT", (0, 0), "hall")]
 
@@ -58,7 +58,7 @@ def test_two_doors_to_one_destination_far_apart_stay_two_exits_and_plan_uses_one
     mem = Memory(tmp_path); rooms_with(mem, [(2, 0, OBSERVED[2]), (-2, -2, {"dir": "UP", "to": "hall", "arrive": [0, 1], "src": "observed"})])
     world, per = setup(mem, []); world.pos = (0, 0)
     labels = [o["label"] for o in world.options(per, "room", {}, 3, inputs=INPUTS) if o["label"].startswith("go through")]
-    assert len(labels) == 2 and labels[0].startswith("go through Hall,") and labels[1].startswith("go through Hall,")
+    assert len(labels) == 2 and labels[0].startswith("go through area 1 (looks like: Hall),") and labels[1].startswith("go through area 1 (looks like: Hall),")
     legs = world.plan(HALL)
     assert (legs[0]["exit_tile"], legs[0]["push"], legs[0]["arrive"]) in {((2, 0), "RIGHT", (0, 0)), ((-2, -2), "UP", (0, 1))}
 
@@ -79,7 +79,7 @@ def test_unverified_thing_next_to_a_verified_exit_is_that_exit_once(tmp_path):
     assert sum(l.startswith("go through") for l in labels) == 1
     assert not any("stairs" in l for l in labels)
     view = world.view("the stairs and the door", "room")
-    assert "E at (2,0) door -> Hall used 1×" in view
+    assert "E at (2,0) door -> area 1 (looks like: Hall) used 1×" in view
     assert sum(l.startswith("Thing ") and " door " in l for l in view.splitlines()) == 1 and not any("stairs" in l for l in view.splitlines())
 
 
@@ -88,7 +88,7 @@ def test_unverified_exit_three_tiles_away_stays_a_separate_possible_exit(tmp_pat
     mark_exit(mem, "room", (2, 0), "RIGHT", "hall", (0, 0), 1)
     world, per = setup(mem, [{"name": "exit: stairs", "kind": "exit", "at": at(-1, 0)}])
     labels = [o["label"] for o in world.options(per, "room", {}, 3, inputs=INPUTS)]
-    assert any(l.startswith("go through Hall,") for l in labels) and any(l.startswith("walk onto stairs,") for l in labels)
+    assert any(l.startswith("go through area 1 (looks like: Hall),") for l in labels) and any(l.startswith("walk onto stairs,") for l in labels)
 
 
 def test_unverified_exit_walk_onto_is_failed_only_once_a_push_on_its_tile_failed(tmp_path):
@@ -106,7 +106,7 @@ def test_two_verified_exits_with_different_destinations_next_to_each_other_stay_
     mark_exit(mem, "room", (2, 1), "DOWN", "cave", (0, 0), 1)
     world, per = setup(mem, [])
     labels = [o["label"] for o in world.options(per, "room", {}, 3, inputs=INPUTS) if o["label"].startswith("go through")]
-    assert len(labels) == 2 and labels[0].startswith("go through Hall,") and labels[1].startswith("go through Cave,")
+    assert len(labels) == 2 and labels[0].startswith("go through area 1 (looks like: Hall),") and labels[1].startswith("go through area 1 (looks like: Cave),")
 
 
 def test_same_name_exits_keep_distinct_location_labels(tmp_path):
@@ -140,7 +140,7 @@ def test_unverified_exit_with_another_known_destination_next_to_a_verified_one_s
     tile(mem, 2, -1, {"dir": "UP", "to": "cave", "arrive": [0, 0], "src": "inferred"})  # known to lead to Cave, never crossed
     world, per = setup(mem, [])
     labels = [o["label"] for o in world.options(per, "room", {}, 3, inputs=INPUTS) if (o["ref"] or "").startswith("exit:")]
-    assert labels[0].startswith("go to Cave,") and labels[1].startswith("go through Hall,")  # unverified known destination stays a guess
+    assert labels[0].startswith("go to area 1 (looks like: Cave),") and labels[1].startswith("go through area 1 (looks like: Hall),")  # unverified known destination stays a guess
 
 
 def test_unseen_cross_counts_nothing_when_no_exit_tile_is_within_one(tmp_path):
