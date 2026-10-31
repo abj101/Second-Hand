@@ -312,7 +312,7 @@ def test_normal_runner_selects_visible_owner_and_records_runtime_mode(tmp_path, 
         def publish(self, frame): pass
         def close(self, **kwargs): pass
     def play(*args): calls.append(("agent", get_ident())); return 0
-    monkeypatch.setattr(env_module, "LivePyBoyHost", Host)
+    monkeypatch.setattr(env_module, "ProcessPyBoyHost", Host)
     monkeypatch.setattr(viewer, "FramePublisher", Publisher)
     monkeypatch.setattr(run_agent, "_play", play)
     stub_runner(lambda: pytest.fail("normal runner must be visible"))

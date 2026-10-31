@@ -9,6 +9,16 @@ def notebook(tmp_path, **kwargs):
     return Notebook(tmp_path, **kwargs)
 
 
+def test_text_rows_keep_place_identity_while_old_rows_keep_their_label(tmp_path):
+    labels = {}
+    nb = notebook(tmp_path, label=lambda ref: labels.get(ref, ref))
+    nb.heard(1, "Guide", "area 5", "Welcome.", place="p5")
+    labels["place:p5"] = "POKEMON Lab"
+    row = nb.data["text"][0]
+    assert row["place"] == "p5" and "at POKEMON Lab" in nb._text_line(row)
+    assert "at old label" in nb._text_line({"key": "t0", "where": "old label", "text": "Legacy"})
+
+
 def add(key, *, target=None):
     value = {"op": "add", "key": key, "text": f"Quest {key}", "why": ["t1"]}
     if target is not None: value["target"] = target
@@ -189,7 +199,8 @@ def test_observe_closes_canonical_place_on_arrival_and_thing_only_via_heard(tmp_
 
     assert nb.observe(2, "place:hall") == []
     assert nb.observe(3, "place:old") == ["place"]
-    assert nb.data["quests"][0]["reason"] == "reached" and nb.data["quests"][0]["by"] == "observe"
+    assert nb.data["quests"][0]["status"] == "open" and nb.data["quests"][0]["target"] is None
+    assert nb.data["quests"][0]["reached"] == {"step": 3, "reason": "reached", "target": "place:new"}
     assert nb.observe(4, "place:new") == []
     assert nb.heard(5, "Mira", "Library", "Here I am.", who="thing:merged") == "t2"
     assert nb.data["quests"][1]["status"] == "open"
@@ -368,7 +379,7 @@ def test_v2_file_loads_as_empty(tmp_path):
 
     nb = notebook(tmp_path)
 
-    assert nb.data == {"text": [], "quests": [], "last": {}, "here": None, "moves": [], "status": {}}
+    assert nb.data == {"text": [], "quests": [], "objectives": [], "last": {}, "here": None, "moves": [], "status": {}, "region": None}
     assert nb.log == []
 
 
@@ -411,6 +422,16 @@ def test_unexplored_uses_retargeted_step(tmp_path):
     assert nb.apply_ops([{**add("new"), "why": "Explore"}], 2)[0]["result"] == "ok"
     assert nb.apply_ops([{"op": "target", "key": "new", "target": "unexplored"}], 7)[0]["result"] == "ok"
     assert nb.observe(8, "place:just_seen") == ["new"]
+
+
+def test_unexplored_reaches_first_region_entry_and_persists_region(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None)
+    assert nb.data["region"] is None
+    assert nb.apply_ops([{**add("new"), "target": "unexplored"}], 10)[0]["result"] == "ok"
+    region = {"id": "region-2", "place": "place:town", "first": 11, "visits": 1}
+    assert nb.observe(11, "place:town", region=region) == ["new"]
+    assert nb.data["region"] == "region-2"
+    assert notebook(tmp_path).data["region"] == "region-2"
 
 
 def test_add_with_unknown_target_keeps_the_quest_without_a_target(tmp_path):
@@ -464,7 +485,8 @@ def test_exit_quest_closes_on_a_crossing_from_its_opening_even_if_target_is_set_
     assert nb.apply_ops([{"op": "target", "key": "q", "target": "thing:stairs"}], 4)[0]["result"] == "ok"
 
     quest = nb.data["quests"][0]
-    assert quest["status"] == "done" and quest["reason"] == "crossed" and quest["closed"] == 4 and quest["by"] == "observe"
+    assert quest["status"] == "open" and quest["target"] is None
+    assert quest["reached"] == {"step": 4, "reason": "crossed", "target": "thing:stairs"}
 
 
 def test_exit_quest_closes_on_crossing_after_target_was_set_but_not_in_reverse(tmp_path):
@@ -479,8 +501,8 @@ def test_exit_quest_closes_on_crossing_after_target_was_set_but_not_in_reverse(t
 
     assert nb.observe(7, "place:tiled") == []  # back up the other way: not this exit's route
     assert nb.observe(8, "place:room") == ["late"]  # crossed after the target was set
-    assert nb.data["quests"][0]["status"] == "done"
-    assert nb.data["quests"][0]["closed"] == 8 and nb.data["quests"][0]["reason"] == "crossed"
+    assert nb.data["quests"][0]["status"] == "open" and nb.data["quests"][0]["target"] is None
+    assert nb.data["quests"][0]["reached"] == {"step": 8, "reason": "crossed", "target": "thing:stairs"}
 
 
 def test_thing_quest_closes_entered_when_target_is_set_after_linked_move(tmp_path):
@@ -494,7 +516,7 @@ def test_thing_quest_closes_entered_when_target_is_set_after_linked_move(tmp_pat
     assert nb.apply_ops([{"op": "target", "key": "q", "target": "thing:building"}], 3)[0]["result"] == "ok"
 
     quest = nb.data["quests"][0]
-    assert quest["status"] == "done" and quest["reason"] == "entered" and quest["closed"] == 3 and quest["by"] == "observe"
+    assert quest["status"] == "open" and quest["target"] is None and quest["reached"]["reason"] == "entered"
 
 
 def test_thing_quest_closes_entered_on_later_linked_move_but_ignores_other_place(tmp_path):
@@ -509,7 +531,7 @@ def test_thing_quest_closes_entered_on_later_linked_move_but_ignores_other_place
     assert nb.data["quests"][0]["status"] == "open"
     assert nb.observe(4, "place:inside") == ["q"]
     quest = nb.data["quests"][0]
-    assert quest["status"] == "done" and quest["reason"] == "entered" and quest["closed"] == 4 and quest["by"] == "observe"
+    assert quest["status"] == "open" and quest["target"] is None and quest["reached"]["reason"] == "entered"
 
 
 def test_name_op_names_a_thing_from_cited_text(tmp_path):
@@ -591,7 +613,8 @@ def test_frontier_targets_resolve_by_id_and_label_and_close_with_map_result(tmp_
     nb.observe(2, "place:room")
     frontiers["f1"].update(status="resolved", resolved_step=3)
     closed = nb.observe(3, "place:room")
-    assert closed == ["q"] and nb.data["quests"][0]["reason"] == "explored"
+    assert closed == ["q"] and nb.data["quests"][0]["status"] == "open" and nb.data["quests"][0]["target"] is None
+    assert nb.data["quests"][0]["reached"]["reason"] == "explored"
     assert "map continues at north edge B" in nb._evidence(nb.data["quests"][0])
 
 def test_notebook_resolves_frontier_with_world_id_and_exact_short_or_full_label(tmp_path):
@@ -615,7 +638,7 @@ def test_frontier_quest_closes_when_entering_new_place_through_it(tmp_path):
     nb.observe(1, "place:room")
     nb.apply_ops([add("q", target="north edge A (2 unseen)")], 2, "")
     assert nb.observe(3, "place:new") == ["q"]
-    assert nb.data["quests"][0]["reason"] == "entered"
+    assert nb.data["quests"][0]["reached"]["reason"] == "entered"
     assert "entered north edge A" in nb._evidence(nb.data["quests"][0])
 
 
@@ -643,14 +666,14 @@ def test_expected_quests_record_right_wrong_and_open_verdicts_and_render_guesses
     frontiers["f"].update(status="resolved", resolved_step=12)
     nb.observe(12, "p")
     wrong = next(q for q in nb.data["quests"] if q["key"] == "wrong")
-    assert wrong["verdict"] == "wrong" and "expect Fuchsia Town, verdict wrong" in nb.render()
-    assert "guessed Fuchsia Town north Fuchsia: wrong, step 12" in nb.render()
+    assert wrong["status"] == "open" and wrong["target"] is None and "target reached" in nb.render()
+    assert "guessed Fuchsia Town" not in nb.render()
 
     t4 = nb.heard(13, None, "p", "Old notes")
     nb.apply_ops([{"op": "add", "key": "open", "text": "Find another town", "why": [t4], "target": "unexplored", "expect": "Lavender Town"}], 14)
     nb.observe(15, "p")
     open_quest = next(q for q in nb.data["quests"] if q["key"] == "open")
-    assert open_quest["reason"] == "new ground" and open_quest["verdict"] == "open"
+    assert open_quest["status"] == "open" and open_quest["reached"]["reason"] == "new ground"
 
 
 def test_named_place_since_opening_can_confirm_expected_quest(tmp_path):
@@ -731,7 +754,7 @@ def test_inert_render_is_byte_identical_with_eight_texts_and_unique_closed_quest
     nb = notebook(tmp_path)
     for i in range(8): nb.heard(i, "Guide", "Hall", f"Line {i}")
     nb.data["quests"] = [{"key": f"q{i}", "text": f"Quest {i}", "status": "done", "closed": i, "reason": f"Reason {i}"} for i in range(5)]
-    expected = "Your last ops (step 0):\nYour last why:\n\nOpen quests (first is worked on now):\nRecently closed:\n" + "\n".join(f'- q{i} "Quest {i}": done at step {i} — Reason {i}' for i in (4, 3, 2, 1, 0)) + "\nGame text:\n" + "\n".join(f't{i+1} Guide at Hall: "Line {i}"' for i in range(8))
+    expected = "Your last ops (step 0):\nYour last why:\n\nObjectives (from game text):\nOpen quests (first is worked on now):\nRecently closed:\n" + "\n".join(f'- q{i} "Quest {i}": done at step {i} — Reason {i}' for i in (4, 3, 2, 1, 0)) + "\nGame text:\n" + "\n".join(f't{i+1} Guide at Hall: "Line {i}"' for i in range(8))
     assert nb.render() == expected
 
 
@@ -794,3 +817,65 @@ def test_earlier_shrinks_to_fit_crowded_render_without_cutting_citations_or_rece
     assert len(rendered) <= 4500 and len(earlier_block) < 900
     assert 't1 text at Hall: "A cited old fact"' in rendered
     assert any(line.startswith('t200 text at Hall: "Message 199') for line in lines[end + 1:])
+
+
+def test_objective_requires_game_text_and_renders_before_quests(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None)
+    nb.heard(1, "Guide", "Town", "Visit the workshop.")
+    assert nb.apply_ops([{"op": "objective", "key": "x1", "text": "Visit the workshop", "why": ["t1"]}], 2)[0]["result"] == "error: objective key must be oN"
+    assert nb.apply_ops([{"op": "objective", "key": "o1", "text": "Visit the workshop", "why": []}], 2)[0]["result"] == "error: objective why must cite game-text keys"
+    assert nb.apply_ops([{"op": "objective", "key": "o1", "text": "Visit the workshop", "why": ["t1"]}], 3)[0]["result"] == "ok"
+    assert nb.apply_ops([{"op": "add", "key": "q1", "text": "Find the entrance", "for": "o9"}], 4)[0]["result"] == "error: for must name an open objective"
+    assert nb.apply_ops([{"op": "add", "key": "q1", "text": "Find the entrance", "for": "o1"}], 5)[0]["result"] == "ok"
+    assert nb.apply_ops([{"op": "target", "key": "q1", "target": "place:elsewhere", "for": "o1"}], 6)[0]["result"] == "ok"
+    rendered = nb.render()
+    assert rendered.index("Objectives (from game text):") < rendered.index("Open quests")
+    assert '- o1: Visit the workshop (t1: "Visit the workshop.")' in rendered
+    assert "[for o1]" in rendered
+    focus = nb.render_focus(lambda target: target)
+    assert focus.index("Objective: Visit the workshop") < focus.index("Goal: Find the entrance")
+
+
+def test_done_closes_open_objective_and_lists_it_in_recently_closed(tmp_path):
+    nb = notebook(tmp_path)
+    nb.heard(1, None, "Town", "Find the workshop.")
+    assert nb.apply_ops([{"op": "objective", "key": "o1", "text": "Find the workshop", "why": ["t1"]}], 2)[0]["result"] == "ok"
+    assert nb.apply_ops([{"op": "done", "key": "o1", "reason": "The workshop is open."}], 3)[0]["result"] == "ok"
+    assert nb.data["objectives"][0]["status"] == "done"
+    assert "Recently closed:" in nb.render() and '- o1 "Find the workshop": done at step 3' in nb.render()
+
+
+def test_reached_quest_stays_open_until_done_or_two_unanswered_plans(tmp_path):
+    frontiers = {"f": {"kind": "frontier", "src": "map", "status": "open"}}
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None,
+                  frontier_state=lambda target: frontiers.get(str(target).partition(":")[2]))
+    nb.heard(1, None, "Town", "Explore north.")
+    assert nb.apply_ops([add("q", target="thing:f")], 2)[0]["result"] == "ok"
+    frontiers["f"].update(status="resolved", resolved_step=3)
+    assert nb.observe(3, "place:town") == ["q"]
+    quest = nb.data["quests"][0]
+    assert quest["status"] == "open" and quest["target"] is None
+    assert quest["reached"] == {"step": 3, "reason": "explored", "target": "thing:f"}
+    assert "target reached: explored; keep working toward the goal until the strategist decides" in nb.render_focus(lambda target: target)
+    seen = {"q"}
+    assert nb.unanswered_reached(4, [{"op": "done", "key": "other", "result": "ok"}], seen) == []
+    assert quest["status"] == "open" and quest["reached"]["unanswered"] == 1
+    saved = json.loads(nb.file.read_text(encoding="utf-8"))["quests"][0]["reached"]
+    assert saved["unanswered"] == 1
+    assert nb.unanswered_reached(5, [], seen) == ["q"]
+    assert quest["status"] == "done" and quest["reason"] == "(not answered) explored" and quest["by"] == "fallback" and quest["target"] == "thing:f" and "reached" not in quest
+
+
+def test_planner_done_closes_reached_quest_and_target_op_clears_reached(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None)
+    nb.heard(1, None, "Town", "Explore north.")
+    assert nb.apply_ops([add("q", target="unexplored")], 2)[0]["result"] == "ok"
+    quest = nb.data["quests"][0]
+    quest["reached"] = {"step": 3, "reason": "reached", "target": "unexplored"}
+    quest["target"] = None
+    assert nb.apply_ops([{"op": "done", "key": "q", "reason": "Found the new place"}], 4)[0]["result"] == "ok"
+    assert quest["status"] == "done" and quest["closed"] == 4 and quest["target"] == "unexplored" and "reached" not in quest
+    assert nb.apply_ops([{"op": "reopen", "key": "q", "reason": "Need another route"}], 5)[0]["result"] == "ok"
+    quest["reached"] = {"step": 6, "reason": "explored", "target": "thing:f"}
+    assert nb.apply_ops([{"op": "target", "key": "q", "target": "place:next"}], 7)[0]["result"] == "ok"
+    assert quest["target"] == "place:next" and "reached" not in quest

@@ -299,10 +299,12 @@ def _observe(run):
         for relation in relations:
             if relation.get("p") == "says" and relation.get("step") == step and relation.get("s"):
                 nb.heard(step, None, "?", str(relation.get("o", "")), who=f"thing:{relation['s']}")
-        closed = nb.observe(step, f"place:{row['place']}" if row.get("place") else None)
-        for key in closed:
+        reached = nb.observe(step, f"place:{row['place']}" if row.get("place") else None)
+        for key in reached:
             q = next(q for q in nb.data["quests"] if q.get("key") == key)
-            actual[q["text"].split(" ", 1)[1] + f"@{q['closed']}"] = q["closed"]
+            reached_step = q["reached"]["step"]
+            if q["status"] == "open" and q.get("target") is None:
+                actual[q["text"].split(" ", 1)[1] + f"@{reached_step}"] = reached_step
         activate(step)
     failed = False
     for n, item in enumerate(schedule):
@@ -313,7 +315,7 @@ def _observe(run):
         if found != expected:
             failed = True
     if failed:
-        print("FAIL: place targets must close on first entry; talk targets must stay open")
+        print("FAIL: place targets must be reached and stay open on first entry; talk targets must stay open")
     return 1 if failed else 0
 
 

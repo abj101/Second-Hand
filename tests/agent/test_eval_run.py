@@ -1060,3 +1060,18 @@ def test_write_summary_counts_persisted_expected_quest_verdicts(tmp_path):
 
     assert summary["guesses"] == {"right": 1, "wrong": 1, "open": 1}
     assert json.loads((run / "summary.json").read_text(encoding="utf-8"))["guesses"] == summary["guesses"]
+def test_evaluate_counts_failed_world_steps_without_presses_and_streak(tmp_path):
+    run = tmp_path / "run"
+    write(run / "trace.jsonl", [
+        {"step": 1, "screen": "world", "verdict": "failed"},
+        {"step": 2, "screen": "world", "verdict": "failed"},
+        {"step": 3, "screen": "world", "verdict": "failed"},
+    ])
+    write(run / "presses.jsonl", [{"step": 3, "keys": ["RIGHT"]}])
+    write(run / "truth.jsonl", [])
+
+    result = evaluate(run)
+
+    assert result["zero_press_failed"] == 2
+    assert result["zero_press_streak"] == 2
+

@@ -52,6 +52,16 @@ def _replace(tmp, path):  # Windows: a scanner or sandbox filter can hold the fr
         try: return tmp.replace(path)
         except PermissionError:
             if wait == .8: raise
+STUCK_STEPS = 10
+def stuck_player(state: dict, truth: dict) -> tuple[dict, bool]:
+    """Evaluator-only softlock guard (LV36 step 87): the player sprite vanished outside battle and RAM position stopped changing.
+    Arms only after the player sprite has been seen, so intro screens never count."""
+    # an invocation resumed inside a softlock never arms; arm from map type if that case shows up.
+    shown = any(s.get("slot") == 0 for s in truth.get("sprites", []))
+    seen, key = state.get("seen", False) or shown, (truth.get("map"), truth.get("x"), truth.get("y"))
+    hidden = seen and not shown and not truth.get("battle")
+    n = (state.get("n", 0) + 1 if key == state.get("key") else 1) if hidden else 0
+    return {"seen": seen, "key": key, "n": n}, n >= STUCK_STEPS
 def flag_manifest(run: Path, invocation: int, note: str) -> None:
     path = run / "manifest.jsonl"; rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     for row in rows:
@@ -169,10 +179,10 @@ def main(argv=None):
         if a.headless:
             env = PyBoyEnv(find_rom(), state=str(cp / "pyboy.state") if cp else None)
             return _play(env, a, run, cp, state if cp else None, boot, invocation_row)
-        from agent.env_pyboy import LivePyBoyHost
+        from agent.env_pyboy import ProcessPyBoyHost
         from scripts.watch_run import FramePublisher
         publisher = FramePublisher(run)
-        try: host = LivePyBoyHost(find_rom(), state=str(cp / "pyboy.state") if cp else None)
+        try: host = ProcessPyBoyHost(find_rom(), state=str(cp / "pyboy.state") if cp else None)
         except BaseException: publisher.close(); raise
         return run_continuous(host, publisher, lambda env, cancel: _play(env, a, run, cp, state if cp else None, boot, invocation_row, cancel))
     finally: _summarize(run)
@@ -221,10 +231,13 @@ def _play(env, a, run, cp, state, boot, invocation_row, cancelled=None):
     try:
         check_cancel()
         if boot: wait_settled(env); _checkpoint(env, loop, run)
+        stuck = {}
         for _ in range(a.steps):
             check_cancel()
             (run / "frames").mkdir(exist_ok=True); wait_settled(env); truth = {"step": loop.step_no+1, **read(env)}
             with (run / "truth.jsonl").open("a", encoding="utf8") as f: f.write(json.dumps(truth)+"\n")
+            stuck, stop = stuck_player(stuck, truth)
+            if stop: cp=_checkpoint(env, loop, run); print(f"stuck_player=no player sprite at map {stuck['key'][0]} ({stuck['key'][1]},{stuck['key'][2]}) for {stuck['n']} steps; checkpoint={cp}",flush=True); return 0
             active_step[0]=loop.step_no+1; old_calls, old_requests = model.calls, invocation[0]
             keys.clear(); seqs.clear(); clip.clear()
             try: row = loop.step()

@@ -79,3 +79,17 @@ def test_empty_lessons_keep_prompt_identical_and_active_lessons_follow_map(tmp_p
     plan(active, *args, lessons="l1: Wait for a sign")
     prompt = active.calls[0][1]
     assert prompt.index("Map and memory: MAP") < prompt.index("Lessons (your own earlier play; may be wrong; screen wins): l1") < prompt.index("Text on screen now: SCREEN")
+
+
+def test_planner_prompt_supports_game_objectives_and_reached_quests():
+    assert "when a quest's target is reached" in SYSTEM
+    assert "an objective: add it with op objective citing its t-keys" in SYSTEM
+    assert 'add|objective' in REPLY and '"for":"objective key"' in REPLY
+    props = SCHEMA["properties"]["ops"]["items"]["properties"]
+    assert "objective" in props["op"]["enum"]
+    assert props["for"] == {"type": "string", "maxLength": 8}
+
+
+def test_planner_prompt_explains_heard_speakers_and_map_letters():
+    assert "Heard here lists speakers no thing here carries yet; when the map shows which character spoke, name it (op name, key its letter, citing the t-key)." in SYSTEM
+    assert "name's key is a map letter or label" in REPLY

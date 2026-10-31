@@ -92,11 +92,12 @@ def _refuses(mem, place, at, direction, nxt, goal, occupied, static, bounds, str
     outcomes = _outcomes(mem, place, nxt, direction); total = sum(outcomes.values())
     store = getattr(mem, "looks", None); look = mem.get("looks", _id(place, nxt))
     other_carry = bool(look and store and look.get("look") in getattr(store, "carry_looks", ()))
+    own = cell and cell.get("floor") is True and cell.get("walks")
     return (direction in row.get("blocked", []) and (strict or direction in row.get("firm", [])) or
             (strict or edge.get("src") != "inferred") and direction == edge.get("dir") or
             cell and (cell.get("exit") or {}).get("src") == "observed" and nxt != goal or nxt in occupied or
         nxt in static and nxt != goal and not (total >= 2 and outcomes.get("blocked", 0) / total < .8) or cell and cell.get("floor") is False and nxt != goal and not _carried(outcomes) or
-        total >= 2 and outcomes.get("blocked", 0) / total >= .8 or other_carry and not outcomes or
+        not own and (total >= 2 and outcomes.get("blocked", 0) / total >= .8 or other_carry and not outcomes) or
             not (bounds[0] <= nxt[0] <= bounds[1] and bounds[2] <= nxt[1] <= bounds[3]))
 def route_refuses(mem, place, at, direction, *, occupied=frozenset()):
     dx, dy = DIRS[direction]; nxt = at[0] + dx, at[1] + dy

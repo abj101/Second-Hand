@@ -184,10 +184,11 @@ class World:
         self.pos, self.drift, self.drift_ref = (0, 0), None, None
         self.entity_tiles, self.entity_ids, self.actor_tiles = {}, {}, frozenset()
         self.entities, self.pa, self._prepared = [], None, None; self._prepared_segments, self._prepared_forced, self._prepared_scene_cut = [], False, False
-        self.legend = {}
+        self.legend, self.legend_place = {}, None
         self._observed_per = None
         self.novel = 0
         self.current_place = None
+        self.region = None
         self.unsettled, self.no_response = False, 0
         self._travelled = None
         self._last_miss_hash, self._last_actor_miss_hash = {}, {}
@@ -865,9 +866,9 @@ class World:
         return drift_fix
 
     def state(self):
-        return {"pos": self.pos, "drift": self.drift, "drift_ref": self.drift_ref, "entity_tiles": self.entity_tiles,
+        return {"pos": self.pos, "region": self.region, "drift": self.drift, "drift_ref": self.drift_ref, "entity_tiles": self.entity_tiles,
                 "held": _checkpoint(self._held) if self._held else None, "silent": _checkpoint(self._silent),
-                "entity_ids": self.entity_ids, "legend": self.legend,
+                "entity_ids": self.entity_ids, "legend": self.legend, "legend_place": self.legend_place,
                 "last_miss_hash": self._last_miss_hash,
             "last_actor_miss_hash": self._last_actor_miss_hash,
                 "self_spot": self.self_spot, "self_contradictions": self._self_contradictions,
@@ -875,6 +876,7 @@ class World:
                 "hud_changed": {k: v["changed"] for k, v in self._hud.items() if v["changed"] is not None}}
 
     def restore(self, state):
+        self.region = state.get("region")
         self.pos, self.drift = tuple(state.get("pos", (0, 0))), tuple(state["drift"]) if state.get("drift") else None
         self._odo_px, self._prepared_segments = (0, 0), []
         self._held = state.get("held")
@@ -882,6 +884,7 @@ class World:
         self.drift_ref, self.entity_tiles = state.get("drift_ref"), state.get("entity_tiles", {})
         self.entity_ids = {int(i): v for i, v in state.get("entity_ids", {}).items()}
         self.legend = dict(state.get("legend") or {})
+        self.legend_place = state.get("legend_place")
         self._last_miss_hash = state.get("last_miss_hash", {})
         self._last_actor_miss_hash = state.get("last_actor_miss_hash", {})
         self.self_spot = state.get("self_spot")
@@ -956,6 +959,10 @@ class World:
     def ref(self, text):
         text = str(text or "").strip()
         if not text: return None
+        if text.casefold() in {"e", "exit e"}:
+            live = {p["id"] for p in self.mem.rows("places") if p.get("state") != "merged"}
+            exits = [x for x in self._exits(self.current_place, live) if x["status"] == "verified" and x["dest"]] if self.current_place else []
+            return f"place:{exits[0]['dest']}" if len(exits) == 1 else None
         transient = self._listed_frontiers(self.current_place) if self.current_place else []
         forms = lambda r: {r.get("name", _frontier_name(r)), f"{r.get('side', '')} {r.get('letter', '')}", f"frontier {r.get('letter', '')}", f"frontier {r.get('letter', '')} {r.get('side', '')}"} | ({r["letter"]} if str(r.get("letter", "")).startswith("F") else set())  # every form the view prints
         frontier = [r for r in transient if text.casefold() in {f.casefold() for f in forms(r)}]
@@ -977,6 +984,8 @@ class World:
         key = text.casefold()
         labelled = [p for p in places if self.place_label(p["id"]).casefold() == key]
         if len(labelled) == 1: return f"place:{labelled[0]['id']}"
+        area = [p for p in places if re.sub(r" (?:\(looks like|\[).*$", "", self.place_label(p["id"]), flags=re.IGNORECASE).casefold() == key]
+        if len(area) == 1: return f"place:{area[0]['id']}"
         legacy = [p for p in places if key == f"place {p['id'].rsplit('_', 1)[-1]}" and p['id'].rsplit("_", 1)[-1].isdigit()]
         if len(legacy) == 1: return f"place:{legacy[0]['id']}"
         if (match := re.search(r"\s+\[([^\[\]]+)\]$", text)) and self.canon_place(match[1]) in maps:
@@ -1463,23 +1472,74 @@ class World:
             row["name"] = _frontier_name(row); result.append(row)
         return result
 
-    def _explored_line(self, place, used_exit_box=None, span=None):
+    def refresh_regions(self, place, step, span=None):
+        """Persist deterministic single-link clusters of settlement anchors."""
+        if span is None:
+            span = max(self.size[i] // self.tile_px for i in (0, 1)) if self.size and self.tile_px else 10
+        entities = [e for e in self.mem.rows("entities") if e.get("place") == place and e.get("state") != "merged" and e.get("status") not in ("gone", "merged") and e.get("src") != "map" and e.get("tile")]
+        buildings = [e for e in entities if normalize_kind(e.get("kind")) in ("building", "house")]
+        if not buildings:
+            return []
+        anchors = {(r["x"], r["y"]) for r in self.mem.rows("tiles") if r.get("place") == place and (exit := r.get("exit")) and exit.get("to") and exit["to"] != place}
+        anchors.update(tuple(e["tile"]) for e in entities if normalize_kind(e.get("kind")) in ("building", "house") or _is_exit(e) and any(word in str(e.get("name", "")).casefold() for word in ("door", "entrance")))
+        groups = []
+        for point in sorted(anchors):
+            touching = [group for group in groups if any(max(abs(point[0]-x), abs(point[1]-y)) <= span for x, y in group)]
+            group = {point}
+            for old in touching:
+                group.update(old)
+                groups.remove(old)
+            groups.append(group)
+        history = [e for e in self.mem.rows("entities") if e.get("kind") == "region" and e.get("place") == place]
+        old = [e for e in history if e.get("state") != "merged"]
+        rows = []
+        claimed = set()
+        for group in sorted(groups, key=min):
+            matches = [r for r in old if r["id"] not in claimed and set(map(tuple, r.get("anchors", []))) & group]
+            row = min(matches, key=lambda r: int(r["id"].rsplit("-", 1)[-1])) if matches else {}
+            ident = row.get("id") or f"region-{max((int(r['id'].rsplit('-', 1)[-1]) for r in history + rows), default=0) + 1}"
+            claimed.update(r["id"] for r in matches)
+            for merged in matches:
+                if merged["id"] != ident:
+                    self.mem.upsert("entities", {**merged, "state": "merged", "into": ident})
+            xs, ys = [p[0] for p in group], [p[1] for p in group]
+            row = {**row, "id": ident, "kind": "region", "src": "map", "place": place, "anchors": [list(p) for p in sorted(group)], "box": [min(xs), min(ys), max(xs), max(ys)], "label": f"settlement {ident.rsplit('-', 1)[-1]}", "minted": row.get("minted", step), "visits": row.get("visits", 0), "first": row.get("first"), "last": row.get("last")}
+            if row != self.mem.get("entities", ident):
+                self.mem.upsert("entities", row)
+            rows.append(row)
+        return rows
+
+    def update_region(self, place, step, span=None):
+        rows = self.refresh_regions(place, step, span)
+        current = self.region.get("id") if isinstance(self.region, dict) and self.region.get("place") == place else self.region if not isinstance(self.region, dict) else None
+        if span is None:
+            span = max(self.size[i] // self.tile_px for i in (0, 1)) if self.size and self.tile_px else 10
+        self.region = next((r for r in rows if (r["id"] == current and r["box"][0]-span//2-2 <= self.pos[0] <= r["box"][2]+span//2+2 and r["box"][1]-span//2-2 <= self.pos[1] <= r["box"][3]+span//2+2) or (r["box"][0]-span//2 <= self.pos[0] <= r["box"][2]+span//2 and r["box"][1]-span//2 <= self.pos[1] <= r["box"][3]+span//2)), None)
+        return rows, self.region
+
+    def _nearest_region(self, place):
+        regions = [r for r in self.mem.rows("entities") if r.get("kind") == "region" and r.get("place") == place and r.get("state") != "merged"]
+        current = self.region if isinstance(self.region, dict) and self.region.get("place") == place else None
+        nearest = current or min(regions, key=lambda r: (max(r["box"][0]-self.pos[0], 0, self.pos[0]-r["box"][2]) + max(r["box"][1]-self.pos[1], 0, self.pos[1]-r["box"][3]), r["id"])) if regions else None
+        return regions, nearest
+
+    def _explored_line(self, place, region=None, span=None):
         tiles = [r for r in self.mem.rows("tiles") if r.get("place") == place and r.get("floor") is True]
-        if used_exit_box is None:
-            used = [(r["x"], r["y"]) for r in self.mem.rows("tiles") if r.get("place") == place and (exit := r.get("exit")) and exit.get("to") and exit["to"] != place]
-            used_exit_box = (min(x for x, _ in used), max(x for x, _ in used), min(y for _, y in used), max(y for _, y in used)) if used else ()
         if span is None: span = max(self.size[i] // self.tile_px for i in (0, 1)) if self.size and self.tile_px else 10
         fronts = self._listed_frontiers(place)
         resolved = [r for r in self.mem.rows("entities") if r.get("place") == place and r.get("kind") == "frontier" and r.get("src") == "map" and r.get("status") == "resolved"]
         blocked = {(r["x"] + DIRS[d][0], r["y"] + DIRS[d][1]) for r in self.mem.rows("tiles") if r.get("place") == place for d in r.get("blocked", []) if d in DIRS}
         parts = []
-        for side, outward, axis, nearest in (("north", lambda t: t[1] < self.pos[1], 1, min), ("east", lambda t: t[0] > self.pos[0], 0, max), ("south", lambda t: t[1] > self.pos[1], 1, max), ("west", lambda t: t[0] < self.pos[0], 0, min)):
+        _, nearest_region = self._nearest_region(place)
+        box = nearest_region.get("box") if nearest_region else None
+        center = ((box[0]+box[2])/2, (box[1]+box[3])/2) if box else self.pos
+        for side, outward, axis, nearest in (("north", lambda t: t[1] < center[1], 1, min), ("east", lambda t: t[0] > center[0], 0, max), ("south", lambda t: t[1] > center[1], 1, max), ("west", lambda t: t[0] < center[0], 0, min)):
             walked = [r for r in tiles if outward((r["x"], r["y"]))]
             extent = nearest(r["x"] if axis == 0 else r["y"] for r in walked) if walked else None
             text = f"{side} walked to {'xy'[axis]}={extent}" if walked else f"{side} never walked"
-            if used_exit_box and extent is not None:
-                past = {"north": used_exit_box[2] - extent, "east": extent - used_exit_box[1], "south": extent - used_exit_box[3], "west": used_exit_box[0] - extent}[side]
-                if past >= span: text += f" ({past} past the used exits)"
+            if box and extent is not None:
+                past = {"north": box[1] - extent, "east": extent - box[2], "south": extent - box[3], "west": box[0] - extent}[side]
+                if past >= span and nearest_region: text += f" ({past} past {nearest_region['label']})"
             side_fronts = [f for f in fronts if str(f.get("side", "")).startswith(side)]
             cells = {tuple(c) for f in side_fronts for c in f.get("cells", [f.get("tile")]) if c}
             wall_cells = cells | {tuple(c) for f in resolved if str(f.get("side", "")).startswith(side) for c in f.get("cells", [f.get("tile")]) if c}
@@ -1517,21 +1577,36 @@ class World:
         label = self.place_label(place) + self._spot_text(place.partition(":")[2] if place.startswith("place:") else place)
         tier = lambda e: e.get("tier", "interest" if normalize_kind(e.get("kind")) in ACTOR_KINDS else "transient" if normalize_kind(e.get("kind")) in TRANSIENT else "landmark")
         tiles = [r for r in self.mem.rows("tiles") if r.get("place") == place]
-        used = [(r["x"], r["y"]) for r in tiles if (exit := r.get("exit")) and exit.get("to") and exit["to"] != place]
-        used_exit_box = (min(x for x, _ in used), max(x for x, _ in used), min(y for _, y in used), max(y for _, y in used)) if used else ()
         seen = self.mem.get("seen", place) or {"cells": []}
         seen_cells = set(seen.get("cells", []))
         edges = frontier(self.mem, place)
         unseen_cells = unexplored(self.mem, place)
         walked = sum(r.get("floor") is True for r in tiles)
         here = f"Here: {label} ({self.pos[0]},{self.pos[1]})  map: {walked} walked, {len(seen_cells)} seen, {len(edges)} untried edges ({len(unseen_cells)} unseen cells)" + (f", {past} unseen cells past open screen edges" if (past := len(open_cells(self.mem, place))) else "")
-        if used_exit_box:
-            x, y = self.pos
-            outside = {"north": used_exit_box[2] - y, "east": x - used_exit_box[1], "south": y - used_exit_box[3], "west": used_exit_box[0] - x}
+        regions, nearest = self._nearest_region(place)
+        current = self.region if isinstance(self.region, dict) and self.region.get("place") == place else None
+        if current:
+            here += f", in {current['label']} (first entered step {current.get('first')}, visit {current.get('visits', 1)})"
+        elif nearest:
+            x0, y0, x1, y1 = nearest["box"]
+            outside = {"north": y0-self.pos[1], "east": self.pos[0]-x1, "south": self.pos[1]-y1, "west": x0-self.pos[0]}
             side = max(outside, key=outside.get)
-            if outside[side] >= span: here += f", {outside[side]} tiles {side} of the used exits"
+            here += f", open ground {max(0, outside[side])} tiles {side} of {nearest['label']}"
         lines = [here]
-        lines.append(self._explored_line(place, used_exit_box, span))
+        if regions:
+            place_row = self.mem.get("places", place) or {}
+            place_labels = {self.place_label(place), str(place_row.get("name") or ""), str(place_row.get("called") or "")}
+            texts = [t for t in getattr(self, "view_texts", []) if (t.get("place") == place if t.get("place") is not None else t.get("where") in place_labels) and isinstance(t.get("at"), (list, tuple)) and len(t["at"]) == 2]
+            descriptions = []
+            for region in regions:
+                x0, y0, x1, y1 = region["box"]
+                margin = span // 2
+                keys = [t["key"] for t in sorted(texts, key=lambda t: t.get("step", 0), reverse=True)
+                        if x0-margin <= t["at"][0] <= x1+margin and y0-margin <= t["at"][1] <= y1+margin][:3]
+                center = (round((x0+x1)/2), round((y0+y1)/2))
+                descriptions.append(f"{region['label']} around {center}, visited {region.get('visits', 0)}×, texts here: {', '.join(keys) or 'none'}")
+        lines.append(self._explored_line(place, nearest, span))
+        if regions: lines.append("Regions: " + "; ".join(descriptions))
 
         x0, y0 = self.pos[0] - MAP_W // 2, self.pos[1] - MAP_H // 2
         x1, y1 = x0 + MAP_W - 1, y0 + MAP_H - 1
@@ -1566,16 +1641,31 @@ class World:
             if not _is_exit(e): return None
             return next((x for x in exit_rows if x["ident"] == e["id"] or x["tile"] and e.get("tile")
                          and max(abs(x["tile"][0] - e["tile"][0]), abs(x["tile"][1] - e["tile"][1])) <= 1), None)
-        symbols = "ABCDFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        symbols = "ABCDGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwyz0123456789"
         marks, legend, legend_refs, legend_lines, shown = {}, [], {}, {}, set()
-        mapped = set()
-        for i, e in enumerate(e for e in entities if x0 <= e["tile"][0] <= x1 and y0 <= e["tile"][1] <= y1 and tuple(e["tile"]) not in marks):
-            if i == len(symbols): break
-            mapped.update(member["id"] for member in e["_members"])
+        old_letters = self.legend if self.legend_place == place else {}
+        candidates, claimed_exits, used_symbols = [], {}, set()
+        for e in (e for e in entities if x0 <= e["tile"][0] <= x1 and y0 <= e["tile"][1] <= y1):
             rec = owner(e)
+            if rec and id(rec) in claimed_exits:
+                claimed_exits[id(rec)][3].update(member["id"] for member in e["_members"])
+                continue
+            refs = {f"thing:{member['id']}" for member in e["_members"]}
+            refs.add(f"thing:{(rec or {}).get('ident') or e['id']}")
+            symbol = next((letter for letter, ref in old_letters.items() if ref in refs and letter in symbols and letter not in used_symbols), None)
+            if symbol: used_symbols.add(symbol)
+            candidate = [e, rec, symbol, {member["id"] for member in e["_members"]}]
+            candidates.append(candidate)
+            if rec: claimed_exits[id(rec)] = candidate
+        mapped = set()
+        for e, rec, symbol, members in candidates:
+            if tuple(e["tile"]) in marks: continue
             if rec and id(rec) in shown: continue  # one exit, one legend line: its other things are not listed again
             if rec: shown.add(id(rec))
-            symbol = symbols[i]; marks[tuple(e["tile"])] = symbol
+            if symbol is None: symbol = next((letter for letter in symbols if letter not in used_symbols), None)
+            if symbol is None: break
+            used_symbols.add(symbol); marks[tuple(e["tile"])] = symbol
+            mapped.update(members)
             status = e.get("status", "remembered")
             last = f"last seen {tuple(e['tile'])} step {e.get('last', 0)}; may have moved" if status == "stale" else f"{status} step {e.get('last', 0)}"
             count = len(e["_members"])
@@ -1608,7 +1698,7 @@ class World:
         current_facts = []
         far = self.beyond(place)  # no screen things here; view's live set is navigable places, so a through exit missing from the table prints nothing
         for e in exit_rows:  # beyond suffix on this place's exits only; other places' exits show status alone
-            current_facts.append(f"E at ({e['tile'][0]},{e['tile'][1]}) {exit_text(e, far['exits'].get(e['tile']))}")
+            current_facts.append(f"Exit ({e['tile'][0]},{e['tile'][1]}) {exit_text(e, far['exits'].get(e['tile']))}")
         through = [e["head"] for e in exit_rows if e["tile"] == far["through"]] if far["dead_end"] else []
         if through: current_facts.append(f"Everything unexplored from here is through: {through[0]}")
         here = {e["id"] for e in self.mem.rows("entities") if e.get("place") == place} | set(self.entity_ids.values())
@@ -1710,7 +1800,7 @@ class World:
         heard = {row["id"]: [] for row in listed}
         for text in reversed(texts):  # latest first
             at = text.get("at"); value = str(text.get("text", ""))
-            if text.get("where") not in place_labels or text.get("step") in menu_steps or not isinstance(at, (list, tuple)) or len(at) != 2 or not value: continue
+            if (text.get("place") != place if text.get("place") is not None else text.get("where") not in place_labels) or text.get("step") in menu_steps or not isinstance(at, (list, tuple)) or len(at) != 2 or not value: continue
             distances = [(min(max(abs(at[i]-cell[i]) for i in (0, 1)) for cell in row.get("cells", [])), row["letter"], row["id"]) for row in listed if row.get("cells")]
             if distances:
                 distance, _, owner = min(distances)
@@ -1743,7 +1833,22 @@ class World:
             output.extend((label, detail[0]))
             for line in detail[1:]:
                 if len("\n".join((*output, line))) <= VIEW_TOKENS * 4: output.append(line)
-        add_detail_bundle(f"Things here: {label}", [*legend, *current_detail])
+        texts = getattr(self, "view_texts", [])
+        place_row = self.mem.get("places", place) or {}
+        heard_place_labels = {self.place_label(place), str(place_row.get("name") or ""), str(place_row.get("called") or "")}
+        live_called = {str(e.get("called", "")).casefold() for e in self.mem.rows("entities")
+                       if e.get("place") == place and e.get("called") and e.get("state") != "merged" and e.get("status") not in ("gone", "merged")}
+        speakers = {}
+        for text in sorted(enumerate(texts), key=lambda item: (item[1].get("step", 0), item[0]), reverse=True):
+            row = text[1]
+            in_place = row.get("place") == place if row.get("place") else row.get("where") in heard_place_labels
+            speaker = str(row.get("speaker") or "").strip()
+            key = row.get("key")
+            if in_place and re.fullmatch(r"[A-Za-z]{3,}", speaker) and speaker.casefold() not in live_called and key:
+                keys = speakers.setdefault(speaker, [])
+                if key not in keys and len(keys) < 3: keys.append(key)
+        heard_here = "Heard here, on no thing yet: " + ", ".join(f"{speaker} ({', '.join(keys)})" for speaker, keys in list(speakers.items())[:4]) if speakers else None
+        add_detail_bundle(f"Things here: {label}", [*legend, *([heard_here] if heard_here else []), *current_detail])
         for line in current_facts:
             if len("\n".join((*output, line))) <= VIEW_TOKENS * 4: output.append(line)
         included = set()
@@ -1764,6 +1869,7 @@ class World:
         for line in (f"Flag: {flag}" for flag in dict.fromkeys(flags)):
             if len("\n".join((*output, line))) <= VIEW_TOKENS * 4: output.append(line)
         self.legend = {symbol: ref for symbol, ref in legend_refs.items() if legend_lines[symbol] in output}
+        self.legend_place = place
         for y, index in grid_indexes.items():
             output[index] = "".join(symbol if c not in "@E" and (symbol := marks.get((x0 + x, y0 + y))) in self.legend else c for x, c in enumerate(output[index]))
         return "\n".join(output)

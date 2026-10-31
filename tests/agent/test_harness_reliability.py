@@ -145,11 +145,13 @@ def test_actor_in_a_one_tile_corridor_is_a_route_failure_then_the_same_goal_succ
     loop.step()  # the first observation creates the place (nothing to do); the fixture grid is then the agent's map of it
     seed_known_grid(loop, env)
 
+    presses_before = len(env.presses)
     first = loop.step()
 
     key = first["choice"]["intent"]
     known_blocked = env.walls | {(6, 8)}
-    assert first["skill"]["status"] == "blocked" and first["skill"]["inputs"] == 0 and first["skill"]["reason"] == "no route avoids blocker"  # refused before any skill ran: zero input, route stage (loop.cause below)
+    assert first["refused"] == "no route avoids blocker" and first["fallback"] in ("UP", "DOWN", "LEFT", "RIGHT")
+    assert first["skill"]["status"] == "done" and first["skill"]["inputs"] == 1 and len(env.presses) - presses_before == 1
     assert presses_into(env, known_blocked) == []  # no input into a known wall or the known actor
     assert loop.fails[key]["n"] == 1 and "failed at route" in loop.cause
     assert loop.mem.get("tiles", f"{loop.place}@-2,0")["floor"] is True  # the actor's tile is not a wall

@@ -82,8 +82,8 @@ def test_targeted_quest_closes_by_id_after_checkpoint_restore(tmp_path, monkeypa
     row = resumed.step()
 
     quest = resumed.notebook.data["quests"][0]
-    assert quest["key"] == "meet_guide" and quest["target"] == "place:lab"
-    assert quest["status"] == "done" and quest["closed"] == 1
+    assert quest["key"] == "meet_guide" and quest["target"] is None
+    assert quest["status"] == "open" and quest["reached"] == {"step": 1, "reason": "reached", "target": "place:lab"}
     assert [event["kind"] for event in resumed.events] == ["T3"]
     assert row["verdict"] == "progress" and resumed.stuck.progress_n == 0
     assert model.plans == []

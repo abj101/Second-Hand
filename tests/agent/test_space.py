@@ -92,6 +92,17 @@ def test_route_uses_directional_blocked_and_carry_outcomes(tmp_path):
     assert route(carried, "room", (0, 0), (2, 0)) == ["RIGHT"]
     assert route_refuses(carried, "room", (1, 1), "UP")
 
+def test_walked_floor_ignores_pooled_look_refusal_but_keeps_local_bumps(tmp_path):
+    mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "looks.jsonl", "run")
+    for step in (1, 2): _learn_outcome(mem, (1, 0), "RIGHT:blocked", step)
+    tile(mem, "room", (1, 0), walks=1)
+    assert not route_refuses(mem, "room", (0, 0), "RIGHT")
+    tile(mem, "room", (1, 0), walks=0)
+    assert route_refuses(mem, "room", (0, 0), "RIGHT")
+    tile(mem, "room", (1, 0), walks=1)
+    tile(mem, "room", (0, 0), blocked=["RIGHT"])
+    assert route_refuses(mem, "room", (0, 0), "RIGHT")
+
 def test_route_keeps_below_two_sample_fallback_and_prices_encounters(tmp_path):
     mem = Memory(tmp_path / "memory"); mem.looks = Looks(tmp_path / "looks.jsonl", "run")
     _learn_outcome(mem, (1, 0), "RIGHT:blocked", 1)

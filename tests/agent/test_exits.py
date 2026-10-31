@@ -79,7 +79,7 @@ def test_unverified_thing_next_to_a_verified_exit_is_that_exit_once(tmp_path):
     assert sum(l.startswith("go through") for l in labels) == 1
     assert not any("stairs" in l for l in labels)
     view = world.view("the stairs and the door", "room")
-    assert "E at (2,0) door -> area 1 (looks like: Hall) used 1×" in view
+    assert "Exit (2,0) door -> area 1 (looks like: Hall) used 1×" in view
     assert sum(l.startswith("Thing ") and " door " in l for l in view.splitlines()) == 1 and not any("stairs" in l for l in view.splitlines())
 
 

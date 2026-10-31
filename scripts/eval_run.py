@@ -1064,6 +1064,14 @@ def evaluate(run, *, from_step=None):
     run = Path(run)
     full_trace, truth_rows = read(run / "trace.jsonl"), read(run / "truth.jsonl")
     trace = [row for row in full_trace if from_step is None or row.get("step", 0) >= from_step]
+    pressed = {row.get("step"): row.get("keys") or [] for row in read(run / "presses.jsonl")}
+    zero_press_steps = sorted({row.get("step") for row in trace
+        if row.get("screen", "world") == "world" and row.get("verdict") == "failed"
+        and isinstance(row.get("step"), int) and not pressed.get(row.get("step"))})
+    zero_press_streak = streak = 0; previous = None
+    for step in zero_press_steps:
+        streak = streak + 1 if previous is not None and step == previous + 1 else 1
+        zero_press_streak = max(zero_press_streak, streak); previous = step
     truth = {r.get("step"): r for r in truth_rows}
     places = {r["id"]: r for r in read(run / "memory" / "places.jsonl") if r.get("id")}
     step_places = defaultdict(Counter)
@@ -1181,7 +1189,7 @@ def evaluate(run, *, from_step=None):
                            all(edges_found.values()) and game_text >= 10 and
                            m1["player_name_match"] and m1["rival_name_match"] and
                            str(player or "").casefold() != str(rival or "").casefold())
-    result = {**m1,
+    result = {**m1, "zero_press_failed": len(zero_press_steps), "zero_press_streak": zero_press_streak,
             "execution_success": _execution(trace),
             "coverage": {"confirmed_places": len(mapping), "affordance_types": sorted({
                 (r.get("choice") or {}).get("verb") for r in trace if (r.get("choice") or {}).get("verb")})},

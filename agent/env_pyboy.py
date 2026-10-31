@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import queue
+import struct
 import threading
 import time
 import uuid
@@ -398,6 +399,182 @@ class LivePyBoyHost:
         if active and not active[0].future.done():
             error = LiveEnvFailed(str(self._failure)) if self._failure else LiveEnvClosed("live action interrupted")
             self._complete(active[0], error=error)
+
+
+_W, _H = 160, 144
+_FRAME = _W * _H * 3
+_SLOTS = 240  # 4 s of frames: a parent this far behind loses frames, which frames_after reports as dropped
+_HEAD = struct.Struct("<qqq")  # newest frame seq, its generation number, child status (0 running, 1 closed, 2 failed)
+_SLOT = struct.Struct("<qqdq")  # frame seq (-1 while being written), generation number, captured monotonic, recorded during a press
+
+
+def _slot_offset(seq: int) -> int: return _HEAD.size + (seq % _SLOTS) * (_SLOT.size + _FRAME)
+
+
+def _write_slot(buf, seq: int, gen: int, captured: float, active: bool, pixels: bytes) -> None:
+    off = _slot_offset(seq)
+    _SLOT.pack_into(buf, off, -1, gen, captured, active)
+    buf[off + _SLOT.size:off + _SLOT.size + _FRAME] = pixels
+    _SLOT.pack_into(buf, off, seq, gen, captured, active)
+    _HEAD.pack_into(buf, 0, seq, gen, 0)
+
+
+def _read_slot(buf, seq: int, gen: int):
+    """(pixels, captured, active) of frame seq, or None once the ring has overwritten it (checked again after the copy)."""
+    off = _slot_offset(seq)
+    head = _SLOT.unpack_from(buf, off)
+    if head[:2] != (seq, gen): return None
+    pixels = bytes(buf[off + _SLOT.size:off + _SLOT.size + _FRAME])
+    return (pixels, head[2], bool(head[3])) if _SLOT.unpack_from(buf, off)[:2] == (seq, gen) else None
+
+
+def _child_main(conn, shm_name: str, rom: str, state: str | None, name: str) -> None:
+    """Emulator process: a LivePyBoyHost on this process's main thread, frames into shared memory, commands over the pipe."""
+    from multiprocessing import shared_memory
+    shm = shared_memory.SharedMemory(name=shm_name); buf = shm.buf
+    try:
+        host = LivePyBoyHost(rom, state=state, name=name)
+    except BaseException as exc:
+        conn.send(("error", RuntimeError(repr(exc)))); buf.release(); shm.close(); return
+    gens: dict[str, int] = {}
+    def gen() -> int: return gens.setdefault(host._generation, len(gens))
+    def put(frame: FrameSnapshot, active: bool) -> None: _write_slot(buf, frame.frame_seq, gen(), frame.captured_monotonic, active, frame.image.tobytes())
+    def listener(image, seq):  # inside _record_frame, before history: _active tells whether the frame belongs to a press
+        if image is None: put(host._latest, False)  # a state load: the new generation's frame 0
+        else: put(FrameSnapshot(host._generation, seq, image.info["captured_monotonic"], image), host._active is not None)
+    sending = threading.Lock()
+    def serve():
+        while True:
+            try: kind, value = conn.recv()
+            except (EOFError, OSError): host.stop(); return
+            if kind == "stop": host.stop(); return
+            try:
+                result = host._submit(kind, value)
+                if kind == "press": reply = ("ok", (gen(), [frame.frame_seq for frame in result]))
+                elif kind in ("ram", "save"): reply = ("ok", (gen(), result.frame.frame_seq, result.values if kind == "ram" else result.state))
+                else: reply = ("ok", (gen(), None))
+            except BaseException as exc: reply = ("error", exc)
+            with sending: conn.send(reply)
+    put(host._latest, False); host.listen(listener)
+    threading.Thread(target=serve, name="pyboy-commands", daemon=True).start()
+    with sending: conn.send(("ready", None))
+    status = 1
+    try: host.run(lambda frame: None)
+    except KeyboardInterrupt: pass
+    except BaseException: status = 2
+    finally:
+        seq, number, _ = _HEAD.unpack_from(buf, 0); _HEAD.pack_into(buf, 0, seq, number, status)
+        buf.release(); shm.close()
+
+
+class ProcessPyBoyHost:
+    """LivePyBoyHost in its own process: agent CPU work shares no interpreter lock with the emulator, so it cannot delay frames.
+    Same surface as LivePyBoyHost (run on the main thread, env facade, listen, stop); listeners run here, in the agent process."""
+
+    _HISTORY = 120
+
+    def __init__(self, rom: str | None = None, *, state: str | None = None, name: str = "pokemon_red") -> None:
+        import multiprocessing as mp
+        from multiprocessing import shared_memory
+        self.name = name
+        self._shm = shared_memory.SharedMemory(create=True, size=_HEAD.size + _SLOTS * (_SLOT.size + _FRAME))
+        _HEAD.pack_into(self._shm.buf, 0, -1, -1, 0)
+        ctx = mp.get_context("spawn")
+        self._conn, child = ctx.Pipe()
+        self._proc = ctx.Process(target=_child_main, args=(child, self._shm.name, rom or find_rom(), state, name), name="pyboy", daemon=True)
+        self._proc.start(); child.close()
+        try:
+            if not self._conn.poll(60): raise RuntimeError("emulator process did not start")
+            kind, value = self._conn.recv()
+            if kind != "ready": raise value
+        except BaseException:
+            self._proc.terminate(); self._shm.close(); self._shm.unlink(); raise
+        self._condition, self._sending = threading.Condition(), threading.Lock()
+        self._history: deque[FrameSnapshot] = deque(maxlen=self._HISTORY)
+        self._recent: deque[FrameSnapshot] = deque(maxlen=_SLOTS)  # every frame, press frames included, for command replies
+        self._listeners: list[Callable[[Image.Image | None, int], None]] = []
+        self._stop, self._closed, self._failure = threading.Event(), False, None
+        seq, self._gen = _HEAD.unpack_from(self._shm.buf, 0)[:2]
+        self._generation, self._seq = str(uuid.uuid4()), seq
+        self._latest = self._frame_at(seq)[0]
+        self._recent.append(self._latest)
+        self.env = _LivePyBoyEnv(self)
+
+    def _frame_at(self, seq: int):
+        read = _read_slot(self._shm.buf, seq, self._gen)
+        if read is None: return None, False
+        pixels, captured, active = read
+        image = Image.frombytes("RGB", (_W, _H), pixels)
+        image.info.update(generation=self._generation, frame_seq=seq, captured_monotonic=captured)
+        return FrameSnapshot(self._generation, seq, captured, image), active
+
+    def run(self, publish: Callable[[FrameSnapshot], None]) -> None:
+        try:
+            while not self._stop.is_set():
+                seq, gen, status = _HEAD.unpack_from(self._shm.buf, 0)
+                if gen != self._gen:  # a state load restarted frames at 0 in a new generation
+                    self._gen, self._seq, self._generation = gen, -1, str(uuid.uuid4())
+                    with self._condition: self._history.clear()
+                    self._recent.clear()
+                    for listener in self._listeners: listener(None, 0)
+                for s in range(max(self._seq + 1, seq - _SLOTS + 1), seq + 1):
+                    frame, active = self._frame_at(s)
+                    if frame is None: continue  # overwritten before it was read: a gap frames_after reports
+                    for listener in self._listeners if s else ():
+                        listener(frame.image, s)
+                    with self._condition:
+                        self._latest = frame; self._recent.append(frame)
+                        if s and not active: self._history.append(frame)
+                        self._condition.notify_all()
+                    if s: publish(frame)
+                self._seq = max(self._seq, seq)
+                if status or not self._proc.is_alive():
+                    if status != 1: self._failure = LiveEnvFailed("emulator process failed")
+                    break
+                time.sleep(0.002)  # polled, so frames reach the agent up to 2 ms late; a pipe wake-up if that ever matters
+        finally:
+            self.stop()
+            if self._sending.acquire(timeout=1):
+                try: self._conn.send(("stop", None))
+                except (OSError, ValueError): pass
+                finally: self._sending.release()
+            self._proc.join(5)
+            if self._proc.is_alive(): self._proc.terminate()
+            with self._condition:
+                self._closed = True
+                self._condition.notify_all()
+            self._shm.close()
+            try: self._shm.unlink()
+            except FileNotFoundError: pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._condition: self._condition.notify_all()
+
+    def listen(self, fn) -> None:
+        self._raise_if_unavailable(); self._listeners.append(fn)
+
+    def _raise_if_unavailable(self) -> None:
+        if self._failure: raise LiveEnvFailed(str(self._failure)) from self._failure
+        if self._closed or self._stop.is_set(): raise LiveEnvClosed("live PyBoy host is closed")
+
+    def _submit(self, kind: str, value: object):
+        self._raise_if_unavailable()
+        with self._sending:
+            try: self._conn.send((kind, value)); status, result = self._conn.recv()
+            except (EOFError, OSError) as exc: raise LiveEnvClosed("emulator process stopped") from exc
+        if status == "error": raise result
+        gen, *rest = result
+        if kind == "press": return tuple(f for f in (self._replied(gen, s) for s in rest[0]) if f is not None)
+        if kind == "load": return None
+        frame = self._replied(gen, rest[0]) or self._latest
+        return RamSnapshot(_copy_frame(frame), rest[1]) if kind == "ram" else SavedState(_copy_frame(frame), rest[1])
+
+    def _replied(self, gen: int, seq: int) -> FrameSnapshot | None:
+        """The frame a command reply names, once this process has read it."""
+        with self._condition:
+            self._condition.wait_for(lambda: self._closed or self._gen == gen and self._latest.frame_seq >= seq, timeout=2)
+            return next((f for f in reversed(self._recent) if f.frame_seq == seq and self._gen == gen), None)
 
 
 def _copy_frame(frame: FrameSnapshot) -> FrameSnapshot:

@@ -7,15 +7,16 @@ SYSTEM = (
     "Reply with operations that change your notebook, or with no operations when nothing should change; "
     "each operation is applied in order or answered with an error; you see the results next time. "
     "A quest's why cites the t-keys the quest comes from; if no game text supports it, give one sentence. "
-    "Target the place, exit, thing, frontier, or unexplored outcome being pursued; use unexplored only for new places or ground, and a frontier for an unseen edge of a known place supported by nearby text or things; target that frontier to keep a heading within known ground; mostly walled approaches likely mark the world edge, and a closed frontier reports continuing frontiers; place or exit targets close on arrival, unexplored on a new place or ground, and other targets with done. "
+    "Target the place, exit, thing, frontier, or unexplored outcome being pursued; use unexplored only for new places or ground, and a frontier for an unseen edge of a known place supported by nearby text or things; target that frontier to keep a heading within known ground; mostly walled approaches likely mark the world edge, and a closed frontier reports continuing frontiers; when a quest's target is reached you are asked whether the quest is achieved: answer done with why, or give it a new target "
+    "Game text that asks you to go somewhere, find, get, give or do something is an objective: add it with op objective citing its t-keys; quests are steps toward an objective (field for); close an objective with done only when shown memory or text shows it happened. "
     "Close a quest with done or drop and a reason; the first open quest is worked on now, and top changes it; "
-    "when game text names something or somewhere you can see on the map, you may name it with op name, citing the text; such a name stays a guess (shown 'maybe') until the game itself names it when you talk to it. Use name key here for a cited spot name; record what you expect, because wrong guesses are evidence; return only JSON."
+    "when game text names something or somewhere you can see on the map, you may name it with op name, citing the text; such a name stays a guess (shown 'maybe') until the game itself names it when you talk to it. Heard here lists speakers no thing here carries yet; when the map shows which character spoke, name it (op name, key its letter, citing the t-key). Use name key here for a cited spot name; record what you expect, because wrong guesses are evidence; return only JSON."
 )
 REPLY = (
-    'Reply JSON: {"ops":[{"op":"add|done|drop|reopen|top|target|name","key":"id",'
+    'Reply JSON: {"ops":[{"op":"add|objective|done|drop|reopen|top|target|name","key":"id",'
     '"text":"text","why":"t-keys or one sentence when no game text supports the quest","target":"place-id, thing-id, frontier id or unexplored",'
-    '"reason":"reason","expect":"expected find, up to 40 characters"}],"why":"why this plan"}. '
-    "Use only fields needed by each operation; include at most 8 operations. Top, target, done and drop take an open quest key (add creates one); done and drop need a reason sentence; name's key is a map label. "
+    '"reason":"reason","expect":"expected find, up to 40 characters","for":"objective key"}],"why":"why this plan"}. '
+    "Use only fields needed by each operation; include at most 8 operations. Top, target, done and drop take an open quest key (add creates one); done and drop need a reason sentence; name's key is a map letter or label. "
     "Use names and targets only when their IDs appear in Map and memory; never infer IDs from labels or coordinates. A name op must cite a shown t-key; use other ops only when their keys and targets are supported by shown memory, and do not add unrelated ops."
 )
 SCHEMA = {
@@ -27,9 +28,10 @@ SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["add", "done", "drop", "reopen", "top", "target", "name"]},
+                    "op": {"type": "string", "enum": ["add", "objective", "done", "drop", "reopen", "top", "target", "name"]},
                     "key": {"type": "string", "maxLength": 40},
                     "text": {"type": "string"},
+                    "for": {"type": "string", "maxLength": 8},
                     "why": {"oneOf": [
                         {"type": "string"},
                         {"type": "array", "items": {"type": "string"}},
