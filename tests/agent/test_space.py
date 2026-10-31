@@ -239,13 +239,13 @@ def test_route_can_reach_observed_exit_tile_when_it_is_the_goal(tmp_path):
     assert route(mem, "town", (0, 1), (0, 0)) == ["UP"]
 
 
-def test_route_can_enter_inferred_exit_tile_on_the_way_to_another_goal(tmp_path):
+def test_route_avoids_inferred_exit_tile_on_the_way_to_another_goal(tmp_path):
     mem = Memory(tmp_path)
     mark_exit(mem, "town", (0, 0), "UP", "house", (0, 1), 1)
     tile(mem, "house", (0, 0))
     tile(mem, "house", (0, 2))
     path = route(mem, "house", (0, 0), (0, 2))
-    assert path is not None and (0, 1) in _walk((0, 0), path)
+    assert path is not None and (0, 1) not in _walk((0, 0), path)
 
 
 def test_explore_dirs_routes_around_observed_exit_tile(tmp_path):
@@ -519,3 +519,18 @@ def test_route_refuses_an_edge_blocked_under_a_linked_look(tmp_path):
     assert not route_refuses(mem, "room", (0, 0), "RIGHT")
     mem.looks.link("A", "B", "room", (1, 0), 3)
     assert route_refuses(mem, "room", (0, 0), "RIGHT")
+
+
+def test_route_penalizes_inferred_exit_but_keeps_only_way_and_goal(tmp_path):
+    mem = Memory(tmp_path)
+    for x in range(-1, 4):
+        for y in range(-1, 2):
+            tile(mem, "hall", (x, y))
+    tile(mem, "hall", (1, 0), exit={"dir": "DOWN", "src": "inferred"})
+    path = route(mem, "hall", (0, 0), (2, 0))
+    assert path is not None and len(path) == 4 and (1, 0) not in _walk((0, 0), path)
+
+    blocked = {(x, y) for x in range(-2, 5) for y in range(-2, 3) if y != 0 or x not in (0, 1, 2)}
+    assert route(mem, "hall", (0, 0), (2, 0), occupied=blocked) == ["RIGHT", "RIGHT"]
+
+    assert route(mem, "hall", (0, 0), (1, 0)) == ["RIGHT"]

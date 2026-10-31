@@ -142,6 +142,29 @@ def test_done_and_drop_use_sentence_why_as_reason(tmp_path, op, status):
     assert nb.data["quests"][0]["reason"] == "Found another way forward."
 
 
+def test_add_rejects_objective_shaped_quest_keys(tmp_path):
+    nb = notebook(tmp_path)
+
+    assert nb.apply_ops([add("o5")], 1)[0]["result"] == (
+        "error: quest keys cannot look like objective keys (oN); use op objective for an objective, or a qN key for a quest"
+    )
+
+
+@pytest.mark.parametrize("open_keys, expected", [
+    (["o1", "o3"], "for must name an open objective (open: o1, o3)"),
+    ([], "for must name an open objective (none open)"),
+])
+def test_for_error_lists_open_objectives(tmp_path, open_keys, expected):
+    nb = notebook(tmp_path)
+    nb.heard(1, None, "Guide", "A clue.")
+    for key in open_keys:
+        nb.apply_ops([{"op": "objective", "key": key, "text": f"Goal {key}", "why": ["t1"]}], 2)
+
+    result = nb.apply_ops([{**add("q"), "for": "missing"}], 3)
+
+    assert result[0]["result"] == f"error: {expected}"
+
+
 def test_add_resolves_legend_target_from_current_world_view(tmp_path):
     from agent.memory import Memory
     from agent.world import World
@@ -825,7 +848,7 @@ def test_objective_requires_game_text_and_renders_before_quests(tmp_path):
     assert nb.apply_ops([{"op": "objective", "key": "x1", "text": "Visit the workshop", "why": ["t1"]}], 2)[0]["result"] == "error: objective key must be oN"
     assert nb.apply_ops([{"op": "objective", "key": "o1", "text": "Visit the workshop", "why": []}], 2)[0]["result"] == "error: objective why must cite game-text keys"
     assert nb.apply_ops([{"op": "objective", "key": "o1", "text": "Visit the workshop", "why": ["t1"]}], 3)[0]["result"] == "ok"
-    assert nb.apply_ops([{"op": "add", "key": "q1", "text": "Find the entrance", "for": "o9"}], 4)[0]["result"] == "error: for must name an open objective"
+    assert nb.apply_ops([{"op": "add", "key": "q1", "text": "Find the entrance", "for": "o9"}], 4)[0]["result"] == "error: for must name an open objective (open: o1)"
     assert nb.apply_ops([{"op": "add", "key": "q1", "text": "Find the entrance", "for": "o1"}], 5)[0]["result"] == "ok"
     assert nb.apply_ops([{"op": "target", "key": "q1", "target": "place:elsewhere", "for": "o1"}], 6)[0]["result"] == "ok"
     rendered = nb.render()
@@ -833,7 +856,7 @@ def test_objective_requires_game_text_and_renders_before_quests(tmp_path):
     assert '- o1: Visit the workshop (t1: "Visit the workshop.")' in rendered
     assert "[for o1]" in rendered
     focus = nb.render_focus(lambda target: target)
-    assert focus.index("Objective: Visit the workshop") < focus.index("Goal: Find the entrance")
+    assert focus.index("Objective: Visit the workshop") < focus.index("Goal: reach place:elsewhere (retargeted step 6; earlier wording: Find the entrance)")
 
 
 def test_done_closes_open_objective_and_lists_it_in_recently_closed(tmp_path):
@@ -879,3 +902,81 @@ def test_planner_done_closes_reached_quest_and_target_op_clears_reached(tmp_path
     quest["reached"] = {"step": 6, "reason": "explored", "target": "thing:f"}
     assert nb.apply_ops([{"op": "target", "key": "q", "target": "place:next"}], 7)[0]["result"] == "ok"
     assert quest["target"] == "place:next" and "reached" not in quest
+
+
+def test_focused_quest_targeting_actor_who_left_is_reached_with_last_seen_step(tmp_path):
+    actor = {"kind": "npc", "status": "gone", "note": "left: step 9", "last": 7}
+    nb = notebook(tmp_path, ref=lambda target: target, frontier_state=lambda target: actor)
+    nb.apply_ops([add("q", target="thing:guide")], 2)
+
+    assert nb.observe(10, None) == ["q"]
+    quest = nb.data["quests"][0]
+    assert quest["reached"] == {"step": 10, "reason": "it is not here any more (last seen step 7)", "target": "thing:guide"}
+    assert quest["target"] is None
+
+
+def test_retarget_text_replaces_quest_wording_and_later_retarget_shows_it_as_earlier(tmp_path):
+    nb = notebook(tmp_path, ref=lambda value: value if value.startswith(("place:", "thing:")) else None,
+                  label=lambda target: "Harbor")
+    nb.heard(1, None, "Town", "Find the harbor.")
+    assert nb.apply_ops([{"op": "add", "key": "q", "text": "Find the old harbor", "why": ["t1"]}], 2)[0]["result"] == "ok"
+    quest = nb.data["quests"][0]
+
+    result = nb.apply_ops([{"op": "target", "key": "q", "target": "place:harbor", "text": "Visit the harbor"}], 3)
+    assert result[0]["result"] == "ok"
+    assert quest["text"] == "Visit the harbor" and quest["texts"] == ["Find the old harbor"]
+    assert "Goal: Visit the harbor" in nb.render_focus(lambda target: "Harbor")
+
+    assert nb.apply_ops([{"op": "target", "key": "q", "target": "thing:harbor"}], 4)[0]["result"] == "ok"
+    assert "Goal: reach Harbor (retargeted step 4; earlier wording: Visit the harbor)" in nb.render_focus(lambda target: "Harbor")
+    quest["reached"] = {"step": 5, "reason": "arrived", "target": "thing:harbor"}
+    quest["target"] = None
+    assert "Goal: reach Harbor (retargeted step 4; earlier wording: Visit the harbor) (target reached: arrived; keep working toward the goal until the strategist decides)" in nb.render_focus(lambda target: "Harbor")
+
+
+def test_quest_never_retargeted_keeps_its_current_goal_line(tmp_path):
+    nb = notebook(tmp_path)
+    assert nb.apply_ops([{"op": "add", "key": "q", "text": "Find the harbor", "why": "A goal"}], 1)[0]["result"] == "ok"
+    assert "Goal: Find the harbor" in nb.render_focus(lambda target: target)
+
+
+def test_quest_steps_add_rewrite_and_render_current_and_next_outcomes(tmp_path):
+    nb = notebook(tmp_path, quest_steps=True)
+    steps = [{"goal": "leave house", "done_when": "outside"},
+             {"goal": "get starter", "done_when": "starter received"},
+             {"goal": "enter lab", "done_when": "inside lab"}]
+    assert nb.apply_ops([dict(add("q1"), steps=steps)], 1)[0]["result"] == "ok"
+    quest = nb.data["quests"][0]
+    assert quest["steps"] == [dict(row, status="open") for row in steps] and quest["cursor"] == 0
+    assert nb.mark_step_done("q1", 2)
+    replacement = [{"goal": "walk around fence", "done_when": "past fence"}]
+    assert nb.apply_ops([{"op": "steps", "key": "q1", "steps": replacement}], 3)[0]["result"] == "ok"
+    assert quest["steps"] == [dict(steps[0], status="done"), dict(replacement[0], status="open")]
+    assert quest["cursor"] == 1
+
+    quest.update(steps=[dict(row, status="open") for row in steps], cursor=0)
+    focus = nb.render_focus(lambda target: target)
+    assert "Now: step 1/3: leave house (done when: outside)" in focus
+    assert "Then: get starter (done when: starter received)" in focus
+    assert "Then: enter lab (done when: inside lab)" in focus
+    rendered = nb.render()
+    assert "current: leave house" in rendered and "next: get starter" in rendered
+
+
+def test_steps_are_ignored_without_quest_steps_flag(tmp_path):
+    nb = notebook(tmp_path)
+    assert nb.apply_ops([dict(add("q1"), steps=[{"goal": "leave", "done_when": "outside"}])], 1)[0]["result"] == "ok"
+    assert "steps" not in nb.data["quests"][0]
+    assert nb.apply_ops([{"op": "steps", "key": "q1", "steps": [{"goal": "leave", "done_when": "outside"}]}], 2)[0]["result"] == "error: unknown op"
+
+
+def test_invalid_quest_steps_are_rejected_and_closed_quests_cannot_rewrite_them(tmp_path):
+    nb = notebook(tmp_path, quest_steps=True)
+    for index, done_when in enumerate(("x" * 81, "", "   "), 1):
+        invalid = [{"goal": "leave", "done_when": done_when}]
+        assert nb.apply_ops([dict(add(f"bad{index}"), steps=invalid)], index)[0]["result"].startswith("error: steps must be")
+    assert nb.data["quests"] == []
+    valid = [{"goal": "leave", "done_when": "outside"}]
+    assert nb.apply_ops([dict(add("q1"), steps=valid)], 4)[0]["result"] == "ok"
+    assert nb.apply_ops([{"op": "done", "key": "q1", "reason": "complete"}], 5)[0]["result"] == "ok"
+    assert nb.apply_ops([{"op": "steps", "key": "q1", "steps": valid}], 6)[0]["result"] == "error: q1 is closed (done at step 5); reopen it first"

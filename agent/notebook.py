@@ -12,7 +12,7 @@ def _refs(value):
 
 
 class Notebook:
-    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None, name=None, confirm_spots=None, place_first=None, ground_far=None, frontier_state=None, frontier_entered=None) -> None:
+    def __init__(self, root: Path, *, ref=None, canon=None, label=None, refs=None, ties=None, route=None, is_exit=None, leads_to=None, name=None, confirm_spots=None, place_first=None, ground_far=None, frontier_state=None, frontier_entered=None, quest_steps=False) -> None:
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
         self.file, self.history = root / "notebook.json", root / "notebook.history"
@@ -27,6 +27,7 @@ class Notebook:
         self.ground_far = ground_far or (lambda place, since: False)
         self.frontier_state = frontier_state or (lambda ref: None)
         self.frontier_entered = frontier_entered or (lambda ref, prev, here, step: False)
+        self.quest_steps = bool(quest_steps)
         try:
             loaded = json.loads(self.file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -112,6 +113,11 @@ class Notebook:
         resolved = self.canon(resolved)
         return resolved if isinstance(resolved, str) and resolved.startswith(("place:", "thing:")) else None
 
+    @staticmethod
+    def _open_objective_error(objectives):
+        opened = [o["key"] for o in objectives if o.get("status") == "open"]
+        return "for must name an open objective (" + ("open: " + ", ".join(opened) if opened else "none open") + ")"
+
     def _apply(self, op, key, step, op_data, event):
         quests = self.data["quests"]
         quest = next((q for q in quests if q.get("key") == key), None)
@@ -135,10 +141,11 @@ class Notebook:
             objective.update(status="done" if op == "done" else "dropped", closed=step, reason=reason)
             event["objective"] = objective
             return None
-        if op in ("done", "drop", "top", "target") and (not quest or quest.get("status") != "open"):
+        if (op in ("done", "drop", "top", "target") or op == "steps" and self.quest_steps) and (not quest or quest.get("status") != "open"):
             return f"{key} is not a quest yet; add it first" if not quest else f"{key} is closed ({quest['status']} at step {quest.get('closed')}); reopen it first"
         if op == "add":
             if any(q.get("key") == key for q in quests): return "key is already used"
+            if re.fullmatch(r"o\d+", key): return "quest keys cannot look like objective keys (oN); use op objective for an objective, or a qN key for a quest"
             text, why = op_data.get("text"), op_data.get("why")
             if not isinstance(text, str) or not text.strip(): return "text is empty"
             expect = op_data.get("expect")
@@ -147,7 +154,7 @@ class Notebook:
             own = not refs
             if sum(q.get("status") == "open" for q in quests) >= MAX_OPEN: return "maximum open quests reached"
             objective_key = op_data.get("for")
-            if objective_key is not None and not any(o.get("key") == objective_key and o.get("status") == "open" for o in objectives): return "for must name an open objective"
+            if objective_key is not None and not any(o.get("key") == objective_key and o.get("status") == "open" for o in objectives): return self._open_objective_error(objectives)
             target = op_data.get("target")
             resolved = "unexplored" if target == "unexplored" else self._resolve(target) if target is not None else None  # an add whose target names nothing known keeps its text and why: the quest just has no target
             if target is not None and resolved is None and self.ties(target): return self._no_target(target)
@@ -158,6 +165,10 @@ class Notebook:
             if isinstance(why, str) and (lessons := re.findall(r"\bl\d+\b", why)): value["lessons"] = lessons
             if isinstance(expect, str) and expect.strip(): value["expect"] = expect.strip()
             if own: value.update(basis=(why.strip() if isinstance(why, str) and why.strip() else text.strip())[:200], source="own")  # own ideas are trusted without reconciliation; add map-evidence reconciliation if needed
+            if self.quest_steps and "steps" in op_data:
+                steps = self._valid_steps(op_data["steps"])
+                if steps is None: return "steps must be a list of 1 to 6 steps with a non-empty goal and done_when up to 80 characters"
+                value.update(steps=steps, cursor=0)
             quests.append(value)
             event["quest"] = value
         elif op in ("done", "drop"):
@@ -195,13 +206,29 @@ class Notebook:
             if resolved is None: return self._no_target(target)
             if resolved and self._at_here(resolved): return self._already_here(resolved)
             objective_key = op_data.get("for")
-            if objective_key is not None and not any(o.get("key") == objective_key and o.get("status") == "open" for o in objectives): return "for must name an open objective"
+            if objective_key is not None and not any(o.get("key") == objective_key and o.get("status") == "open" for o in objectives): return self._open_objective_error(objectives)
+            text = op_data.get("text")
+            if "text" in op_data and (not isinstance(text, str) or not text.strip()): return "text is empty"
             quest.update(target=resolved, retargeted=step)
+            if text is not None:
+                quest.setdefault("texts", []).append(quest.get("text", ""))
+                quest["text"] = text.strip()
+                quest["text_step"] = step
             if objective_key is not None: quest["for"] = objective_key
             quest.pop("reached", None)
             if isinstance(expect, str):
                 if expect.strip(): quest["expect"] = expect.strip()
                 else: quest.pop("expect", None)
+            event["quest"] = quest
+        elif op == "steps" and self.quest_steps:
+            proposed = self._valid_steps(op_data.get("steps"))
+            if proposed is None: return "steps must be a list of 1 to 6 steps with a non-empty goal and done_when up to 80 characters"
+            current = quest.get("steps", [])
+            cursor = quest.get("cursor", 0)
+            if not isinstance(current, list) or type(cursor) is not int or not 0 <= cursor <= len(current):
+                return "quest steps are invalid"
+            done = [dict(row, status="done") for row in current[:cursor] if isinstance(row, dict)]
+            quest.update(steps=done + proposed, cursor=len(done))
             event["quest"] = quest
         elif op == "name":
             text, refs = op_data.get("text"), _refs(op_data.get("why"))
@@ -215,9 +242,38 @@ class Notebook:
             self.data.setdefault("names", []).append({"ref": resolved, "name": text.strip(), "kind": named.get("kind") if isinstance(named, dict) else None, "step": step, "why": refs})
             if resolved.startswith("place:") and self.data.get("here") and self.canon(self.data["here"]) != resolved:
                 event["result"] = f"ok (named {self.label(resolved)}, not where you are)"
-        if op in ("add", "objective", "done", "drop", "reopen", "top", "target", "name"):
+        if op in ("add", "objective", "done", "drop", "reopen", "top", "target", "name") or op == "steps" and self.quest_steps:
             return None
         return "unknown op"
+
+    @staticmethod
+    def _valid_steps(value):
+        if not isinstance(value, list) or not 1 <= len(value) <= 6: return None
+        result = []
+        for row in value:
+            if not isinstance(row, dict): return None
+            goal, done_when = row.get("goal"), row.get("done_when")
+            if not isinstance(goal, str) or not goal.strip() or not isinstance(done_when, str) or not done_when.strip() or len(done_when) > 80: return None
+            status = row.get("status", "open")
+            if status not in ("open", "done"): return None
+            result.append({"goal": goal.strip(), "done_when": done_when, "status": status})
+        return result
+
+    def mark_step_done(self, key, step):
+        quest = next((q for q in self.data["quests"] if q.get("key") == key and q.get("status") == "open"), None)
+        if not self.quest_steps or not quest: return False
+        steps, cursor = quest.get("steps"), quest.get("cursor")
+        if not isinstance(steps, list) or type(cursor) is not int or not 0 <= cursor < len(steps) or not isinstance(steps[cursor], dict): return False
+        steps[cursor]["status"] = "done"
+        cursor += 1
+        quest["cursor"] = cursor
+        event = {"step": step, "op": "step_done", "key": key, "cursor": cursor}
+        if cursor == len(steps):
+            target = quest.get("target")
+            quest.update(target=None, reached={"step": step, "reason": "all steps done", "target": target})
+            event["reached"] = quest["reached"]
+        self._save([event])
+        return True
 
     def apply_ops(self, ops, step: int, why: str = "") -> list[dict]:
         rows, events = [], []
@@ -287,7 +343,17 @@ class Notebook:
                     closed.append(quest["key"]); events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
                 # any newly minted place satisfies this target; add a directional frontier only if quests need precision.
                 continue
-            if target.startswith("thing:") and (frontier := self.frontier_state(target)) and frontier.get("kind") == "frontier" and frontier.get("src") == "map":
+            actor = self.frontier_state(target) if target.startswith("thing:") else None
+            if (quest is self.focused_quest() and actor and actor.get("status") == "gone"
+                    and str(actor.get("note", "")).startswith("left: step ")):
+                last_seen = actor.get("last", step)
+                reason = f"it is not here any more (last seen step {last_seen})"
+                quest["reached"] = {"step": step, "reason": reason, "target": target}
+                quest["target"] = None
+                closed.append(quest["key"]); events.append({"step": step, "op": "observe", "key": quest["key"], "quest": quest})
+                continue
+            if target.startswith("thing:") and actor and actor.get("kind") == "frontier" and actor.get("src") == "map":
+                frontier = actor
                 reason = "explored" if frontier.get("status") == "resolved" and frontier.get("resolved_step", step) >= since else "entered" if here and prev != here and self.frontier_entered(target, prev, here, step) else None
                 if reason:
                     quest["reached"] = {"step": step, "reason": reason, "target": target}
@@ -444,6 +510,11 @@ class Notebook:
             lessons = f" (uses {', '.join(q['lessons'])})" if q.get("lessons") else ""
             lines.append(f"- {q['key']}: {q['text']}{for_objective}{target}{lessons}{reached_text}")
             if q.get("source") == "own": lines.append(f" (your own idea: {q.get('basis', '')})")
+            if self.quest_steps and isinstance(q.get("steps"), list):
+                cursor = q.get("cursor", 0)
+                if type(cursor) is int:
+                    lines.extend(f"  - {('done' if index < cursor or row.get('status') == 'done' else 'current' if index == cursor else 'next')}: {row['goal']} (done when: {row['done_when']})"
+                                 for index, row in enumerate(q["steps"]) if isinstance(row, dict) and isinstance(row.get("goal"), str) and isinstance(row.get("done_when"), str))
             if prior := closed_by_text.get(norm(q.get("text", ""))):
                 counts = ", ".join(f"{state} {sum(row.get('status') == state for row in prior)}\u00d7" for state in ("done", "dropped") if any(row.get("status") == state for row in prior))
                 lines.append(f"  (closed before: {counts}; last: {prior[0].get('reason', '')})")
@@ -515,10 +586,11 @@ class Notebook:
         status = sorted(reversed(list(self.data.get("status", {}).items())), key=lambda item: (item[1].get("max") is not None, item[1].get("step", 0)), reverse=True)[:4]
         if status: lines.append("Status (last seen): " + "; ".join(f"{name} {row['value']}{row.get('unit') or ('/' + str(row.get('max')) if row.get('max') is not None else '')} (step {row['step']})" for name, row in status))
         if quest:
-            target = quest.get("target")
             reached = quest.get("reached")
+            target = quest.get("target") or (reached or {}).get("target")
             done_when = f" (target reached: {reached['reason']}; keep working toward the goal until the strategist decides)" if reached else ""
-            if target == "unexplored": done_when = " (done when: you reach a place you have not been before, or new ground far from where you have walked)"
+            if reached: pass
+            elif target == "unexplored": done_when = " (done when: you reach a place you have not been before, or new ground far from where you have walked)"
             elif target:
                 kind = target.partition(":")[0]
                 if kind == "thing":
@@ -528,7 +600,21 @@ class Notebook:
                 else: done_when = f" (done when: you enter {label(target)})"
             objective = next((o for o in self.data.get("objectives", []) if o.get("key") == quest.get("for") and o.get("status") == "open"), None)
             if objective: lines.append(f"Objective: {objective['text']}")
-            lines.extend([f"Goal: {quest['text']}{done_when}", "Because:"])
+            retargeted = quest.get("retargeted")
+            text_step = quest.get("text_step", quest.get("opened", 0))
+            if target and isinstance(retargeted, int) and retargeted > text_step:
+                goal = f"Goal: reach {label(target)} (retargeted step {retargeted}; earlier wording: {quest['text']}){done_when}"
+            else:
+                goal = f"Goal: {quest['text']}{done_when}"
+            lines.append(goal)
+            if self.quest_steps and isinstance(quest.get("steps"), list):
+                steps, cursor = quest["steps"], quest.get("cursor", 0)
+                if type(cursor) is int and 0 <= cursor < len(steps) and isinstance(steps[cursor], dict):
+                    current = steps[cursor]
+                    lines.append(f"Now: step {cursor + 1}/{len(steps)}: {current.get('goal', '')} (done when: {current.get('done_when', '')})")
+                    lines.extend(f"Then: {row['goal']} (done when: {row['done_when']})" for row in steps[cursor + 1:cursor + 3]
+                                 if isinstance(row, dict) and isinstance(row.get("goal"), str) and isinstance(row.get("done_when"), str))
+            lines.append("Because:")
             rows = self._game_text_for([quest])[:3]
             if quest.get("source") == "own": lines.append(f"(your own idea: {quest.get('basis', '')})")
         else:

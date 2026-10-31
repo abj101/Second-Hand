@@ -151,6 +151,7 @@ def main(argv=None):
     ap.add_argument("--resume", action="store_true"); ap.add_argument("--from-step", type=int); ap.add_argument("--stage", choices="abpqc")
     ap.add_argument("--stage-b-cap", type=int, choices=(180, 300), default=180)
     ap.add_argument("--headless", action="store_true", help="deterministic offline stepping instead of the visible continuous runtime")
+    ap.add_argument("--quest-steps", action="store_true")
     a = ap.parse_args(argv); run = a.run
     if a.steps < 1 or a.max_calls < 1: ap.error("steps and max-calls must be positive")
     if "m1" in str(run).lower() and a.steps > 600: ap.error("m1 runs are limited to 600 cumulative steps")
@@ -216,6 +217,7 @@ def _play(env, a, run, cp, state, boot, invocation_row, cancelled=None):
         check_cancel()
         return post(payload)
     model._post = guarded; loop = Loop(env, model, Memory(run / "memory"), a.game, looks=Path("runs/looks") / f"{a.game}.jsonl", lessons=Path("runs/lessons") / f"{a.game}.jsonl")
+    if a.quest_steps: loop.quest_steps = loop.notebook.quest_steps = True
     loop.invocation = invocation_row["invocation"]
     if cp:
         loop.restore(state)

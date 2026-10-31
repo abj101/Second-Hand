@@ -2620,15 +2620,16 @@ def test_actor_in_the_way_keeps_a_remembered_row(tmp_path):
     assert world.reachable("thing:fern", per, "room") and world.actor_tiles == frozenset({(-1, 0)})
 
 
-def test_actor_absent_from_current_view_is_gone_but_static_thing_is_remembered(tmp_path):
+@pytest.mark.parametrize("anchor", [None, "screen"])
+def test_actor_absent_from_current_view_is_gone_but_static_thing_is_remembered(tmp_path, anchor):
     mem = Memory(tmp_path); place(mem, "room", "room")
     for ident, name, kind in (("guide", "Guide", "npc"), ("sign", "Sign", "object")):
-        mem.upsert("entities", {"id": ident, "name": name, "kind": kind, "place": "room", "tile": [0, 0], "status": "remembered", "tier": "interest", "last": 1})
+        mem.upsert("entities", {"id": ident, "name": name, "kind": kind, "place": "room", "tile": [0, 0], "status": "remembered", "tier": "interest", "last": 1, "anchor": anchor})
     world = World(mem, 16)
     per = {"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [.5, .5]}]}
     from PIL import Image
     world.before(per, "room", None, (160, 144), 5, frame=Image.new("RGB", (160, 144), "red"))
-    assert mem.get("entities", "guide")["status"] == "remembered" and mem.get("entities", "guide")["misses"] == 1
+    assert mem.get("entities", "guide")["status"] == "gone" and mem.get("entities", "guide")["note"] == "left: step 5"
     world.before({**per, "entities": list(per["entities"])}, "room", "room", (160, 144), 6, frame=Image.new("RGB", (160, 144), "blue"))
     rows = world.options(per, "room", {}, 5)
 
@@ -3297,3 +3298,27 @@ def test_world_view_shows_heard_speakers_without_repeating_called_things(tmp_pat
     assert line == "Heard here, on no thing yet: GREEN (t11), RED (t7), BLUE (t6, t5, t4)"
     world.view_texts = [{"key": "t1", "step": 1, "speaker": "HP", "where": "Elsewhere"}]
     assert "Heard here," not in world.view("", "room")
+
+
+def test_quest_distances_penalize_inferred_exit_but_not_exit_goal(tmp_path):
+    mem = Memory(tmp_path)
+    for x in range(-1, 4):
+        for y in range(-1, 2):
+            mem.upsert("tiles", {"id": f"hall@{x},{y}", "place": "hall", "x": x, "y": y, "floor": True, "blocked": [], "pushed": [], "exit": None, "step": 1})
+    mem.upsert("tiles", {"id": "hall@1,0", "place": "hall", "x": 1, "y": 0, "floor": True, "blocked": [], "pushed": [], "exit": {"dir": "DOWN", "src": "inferred"}, "step": 1})
+    world = World(mem, 16)
+    assert world._quest_distances("hall", [(2, 0)])[(0, 0)] == 4
+    assert world._quest_distances("hall", [(1, 0)])[(0, 0)] == 1
+
+
+def test_thing_notes_show_newest_two_text_keys_that_thing_said(tmp_path):
+    world = World(Memory(tmp_path), 16)
+    world.view_texts = [
+        {"key": "t1", "who": "thing:oak"},
+        {"key": "t2", "who": "thing:oak"},
+        {"key": "t3", "who": "thing:other"},
+        {"key": "t4", "who": "thing:oak"},
+    ]
+    assert "said: t2, t4" in world._notes("oak")
+    world.view_texts = [{"key": "t5", "who": "thing:other"}]
+    assert "said:" not in world._notes("oak")

@@ -2965,3 +2965,34 @@ def test_all_loop_planner_paths_receive_capped_active_lessons(tmp_path, monkeypa
     assert [trigger for trigger, _ in captured] == ["stuck: no_progress", "no open quest", "no open quest"]
     assert all(text for _, text in captured) and len({text for _, text in captured}) == 1
     assert len(captured[0][1]) <= 1200 and len(captured[0][1].splitlines()) == 20
+
+
+def test_actor_leaving_under_player_reaches_focused_quest_before_plan(tmp_path):
+    mem = Memory(tmp_path / "memory")
+    mem.upsert("places", {"id": "room", "screen": "world", "state": "place"})
+    mem.upsert("entities", {"id": "guide", "name": "Guide", "kind": "npc", "place": "room", "tile": [0, 0], "status": "remembered", "last": 7})
+    loop = Loop(GridEnv(), StubModel([]), mem, "grid")
+    loop.notebook.data["quests"].append({"key": "q", "status": "open", "target": "thing:guide", "opened": 1, "text": "Find Guide"})
+    per = {"screen": "world", "text": [], "entities": [{"name": "Player", "kind": "player", "at": [.5, .5]}]}
+
+    loop.world.before(per, "room", None, (160, 144), 9)
+    assert mem.get("entities", "guide")["note"] == "left: step 9"
+    loop._observe_left_actor("room", 9)
+
+    reached = loop.notebook.data["quests"][0]["reached"]
+    assert reached["reason"] == "it is not here any more (last seen step 7)"
+    assert loop.notebook.data["here"] == "place:room" and loop.notebook.data["moves"] == []
+    assert "it is not here any more" in loop._plan_trigger(per)
+    assert loop.events[0]["kind"] == "T3"
+
+
+def test_act_step_done_advances_cursor_and_reaches_quest_after_last_outcome(tmp_path):
+    loop = Loop(GridEnv(), StubModel([]), Memory(tmp_path / "memory"), "grid")
+    loop.quest_steps = loop.notebook.quest_steps = True
+    steps = [{"goal": "leave house", "done_when": "outside"}, {"goal": "enter lab", "done_when": "inside lab"}]
+    assert loop.notebook.apply_ops([{"op": "add", "key": "q1", "text": "Reach the lab", "steps": steps}], 1)[0]["result"] == "ok"
+    quest = loop.notebook.focused_quest()
+    assert loop._step_done(quest, SimpleNamespace(step_done=True), 2)
+    assert quest["cursor"] == 1 and "reached" not in quest
+    assert loop._step_done(quest, SimpleNamespace(step_done=True), 3)
+    assert quest["cursor"] == 2 and quest["reached"] == {"step": 3, "reason": "all steps done", "target": None}

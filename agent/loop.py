@@ -50,6 +50,7 @@ class Loop:
             self.lessons = Lessons(lessons)
         else: self.lessons = None
         self.flags = []
+        self.quest_steps = False
         self.trace = Trace(mem.root.parent / "trace.jsonl"); self.step_no = 0
         self.place = None; self.prev = None; self.tile_px = getattr(env, "tile_px", None)
         self.move_frames = 16; self.stuck = Stuck()
@@ -163,6 +164,7 @@ class Loop:
         proj = self.world.before(per, place, prior, size, self.step_no + 1, frame=before)[0]
         self._retire_frontiers(self.step_no + 1)
         self._update_region(place, self.step_no + 1)
+        self._observe_left_actor(place, self.step_no + 1)
         drift_fix = None
         self._learn(per.get("text", []), (self.prev or {}).get("text", []), self.step_no + 1, place, per.get("screen"))
         self.world.view_flags = self.flags
@@ -177,18 +179,18 @@ class Loop:
             evidence = self._evidence()
             recent = [f"{(r.get('choice') or {}).get('verb')} {(r.get('choice') or {}).get('target') or ''} -> {r.get('verdict')}" for r in self.recent]
             lesson_text = self.lessons.render() if self.lessons else ""
-            p = plan(self.model, trigger, self.notebook, view, per.get("text", []), recent, evidence=evidence, lessons=lesson_text)
+            p = plan(self.model, trigger, self.notebook, view, per.get("text", []), recent, evidence=evidence, lessons=lesson_text, quest_steps=self.quest_steps)
             self.new_places, self.planner_evidence = [], []
             results = self.notebook.apply_ops(p.ops, self.step_no + 1, p.why)
             self.notebook.unanswered_reached(self.step_no + 1, results, reached_for_plan)
             if p.ops and self.notebook.focus is None and any(not r["result"].startswith("ok") or r["op"] in ("done", "drop") for r in results):
                 reached_for_plan = {q.get("key") for q in self.notebook.data["quests"] if q.get("status") == "open" and q.get("reached")}
-                p = plan(self.model, "no open quest", self.notebook, self.world.view("", place, self.fails), per.get("text", []), recent, lessons=lesson_text)
+                p = plan(self.model, "no open quest", self.notebook, self.world.view("", place, self.fails), per.get("text", []), recent, lessons=lesson_text, quest_steps=self.quest_steps)
                 more = self.notebook.apply_ops(p.ops, self.step_no + 1, p.why); results += more
                 self.notebook.unanswered_reached(self.step_no + 1, more, reached_for_plan)
                 if p.ops and self.notebook.focus is None and all(r["result"].startswith("ok") for r in more):  # ok, but its quest was already accomplished
                     reached_for_plan = {q.get("key") for q in self.notebook.data["quests"] if q.get("status") == "open" and q.get("reached")}
-                    p = plan(self.model, "no open quest", self.notebook, self.world.view("", place, self.fails), per.get("text", []), recent, lessons=lesson_text)
+                    p = plan(self.model, "no open quest", self.notebook, self.world.view("", place, self.fails), per.get("text", []), recent, lessons=lesson_text, quest_steps=self.quest_steps)
                     final = self.notebook.apply_ops(p.ops, self.step_no + 1, p.why)
                     results += final
                     self.notebook.unanswered_reached(self.step_no + 1, final, reached_for_plan)
@@ -214,7 +216,9 @@ class Loop:
         place_row = self.mem.get("places", place) or {}; here = self.world.here(place)
         if place_row.get("name") and not place_row.get("called"): here += " (name guessed from the picture)"
         focus = f"{self.notebook.render_focus(self.world.label, recent=recent)}\nHere: {here}\nGame notes: {' '.join(_load(self.game).get('notes', []))}"
-        a = act(self.model, per, focus, options, list(self.env.inputs()), "\n".join(_load(self.game).get("controls", []))); self._mark("act")
+        step_available = bool(self.quest_steps and q and isinstance(q.get("steps"), list) and type(q.get("cursor", 0)) is int and 0 <= q.get("cursor", 0) < len(q["steps"]))
+        a = act(self.model, per, focus, options, list(self.env.inputs()), "\n".join(_load(self.game).get("controls", [])), **({"step_done": True} if step_available else {})); self._mark("act")
+        self._step_done(q, a, self.step_no + 1)
         if getattr(a, "replan", False):
             self.text_replan = True
             next((e for e in reversed(self.events) if e["kind"] == "T1"), {}).update(replan=True)
@@ -720,10 +724,23 @@ class Loop:
     def _goal_text(self):
         quest = next((q for q in self.notebook.data["quests"] if q.get("status") == "open"), None)
         return str(quest.get("text", "")) if quest else ""
+
+    def _step_done(self, quest, result, step):
+        if not self.quest_steps or not quest or not getattr(result, "step_done", False) or not self.notebook.mark_step_done(quest["key"], step): return False
+        if quest.get("reached"): self._closed([quest["key"]], step)
+        return True
     def _event(self, kind, text, step):  # T4 and T5 wait at most once
         if kind in ("T1", "T2", "T3"): self.t5_armed = True
         if kind in ("T4", "T5") and any(e["kind"] == kind for e in self.events): return
         self.events.append({"kind": kind, "text": text, "step": step, **({"replan": self.text_replan} if kind == "T1" else {})})
+    def _observe_left_actor(self, place, step):
+        quest = self.notebook.focused_quest()
+        target = quest.get("target") if quest else None
+        actor = self.mem.get("entities", str(target).partition(":")[2]) if isinstance(target, str) and target.startswith("thing:") else None
+        if actor and actor.get("note") == f"left: step {step}":
+            closed = self.notebook.observe(step, f"place:{place}" if place else None, region=self.world.region)
+            self._closed(closed, step)
+
     def _closed(self, keys, step):
         if not keys: return
         quest = next((q for q in self.notebook.data["quests"] if q.get("key") in keys and q.get("reached")), None)

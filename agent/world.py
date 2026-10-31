@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from numpy import ndarray
 from agent.memory import ACTOR_KINDS, STATIC_GATE, TRANSIENT, _actor, _base, _distance, _is_exit as _memory_is_exit, VIEW_MATCH, _nameable, _stored, _view_score, normalize_kind, place_aliases, place_name
 from agent.observer import changed, cut
-from agent.space import DIRS, ENCOUNTER_COST, UNKNOWN_COST, _carried, _outcomes, _refuses, _route_context, exit_to, fold, frontier, mark_exit, outward, push_dirs, push_failed, route, route_refuses, tile_of
+from agent.space import DIRS, ENCOUNTER_COST, EXIT_COST, UNKNOWN_COST, _carried, _outcomes, _refuses, _route_context, exit_to, fold, frontier, mark_exit, outward, push_dirs, push_failed, route, route_refuses, tile_of
 from agent.skills import SkillResult, approach, on_player, press
 from agent.track import Tracker
 
@@ -294,6 +294,15 @@ class World:
         reused = per is self._observed_per
         ids = {} if per.get("screen") != "world" else self.entity_ids if reused else self.mem.observe(observed, place, step, tiles, self._hits(observed))
         self._observed_per = per; self._follow(per, ids, pa, size, frame, reused, step)
+        if (per.get("screen") == "world" and not per.get("text")
+                and not any(e.get("kind") == "dialogue_box" for e in per.get("entities", []))
+                and pa and self.tile_px and place):
+            matched = set(ids.values())
+            for row in self.mem.rows("entities"):
+                if (row.get("place") == place and row.get("tile") and tuple(row["tile"]) == tuple(self.pos)
+                        and row["id"] not in matched and row.get("state") != "merged" and _actor(row)
+                        and (row.get("status") != "gone" or not str(row.get("note", "")).startswith("left: step "))):
+                    self.mem.upsert("entities", {**row, "status": "gone", "note": f"left: step {step}"})
         held = {tuple(r["tile"]) for r in self.mem.rows("entities") if r.get("place") == place and r.get("status") not in ("gone", "stale") and self._actor(r["id"], r) and r.get("tile") and step - r.get("last", step) <= ACTOR_STALE_STEPS}  # silent walkaways hold a tile for two misses; a wall there is skipped until then
         self.actor_tiles = frozenset(held | {tiles[i] for i, e in enumerate(per.get("entities", [])) if i in tiles and (self._actor(ids.get(i), e) or self._self_from_motion and i != self._self_index(per, size) and e.get("kind", "").casefold() == "player")})
         self.entity_ids = ids
@@ -411,6 +420,8 @@ class World:
             if r.get("s") != ident: continue
             if r.get("p") == "does_nothing" and r.get("state") == "refuted" and r.get("ev"): out.append(f"not working: walked into {r.get('con', 0)}×, steps {min(r['ev'])}–{max(r['ev'])}")
             elif r.get("p") == "says" and r.get("why"): out.append(r["why"])
+        said = [row.get("key") for row in getattr(self, "view_texts", []) if row.get("who") == f"thing:{ident}" and row.get("key")]
+        if said: out.append(f"said: {', '.join(said[-2:])}")
         row = self.mem.get("entities", ident) or {}; tile = row.get("tile")
         ground = self.mem.get("tiles", f"{row.get('place')}@{tile[0]},{tile[1]}") if _is_exit(row) and tile else None
         if ground and ground.get("floor") is True and not ground.get("exit"): out.append("walked over, no way out here yet")  # a path the model called an exit; a warp needing a push still shows, only noted
@@ -1401,7 +1412,8 @@ class World:
                     if _refuses(self.mem, place, prev, direction, first, goal, occupied, static[mode], bounds, mode): continue
                     cell = self.mem.get("tiles", f"{place}@{at[0]},{at[1]}") or {}; total = sum(outcomes.values())
                     encounter = outcomes.get("encounter", 0) / total if total >= 2 else 0
-                    step_cost = (1 if carried or cell.get("floor") is True else UNKNOWN_COST) + encounter * ENCOUNTER_COST
+                    exit_cost = EXIT_COST if goal is None and cell.get("exit") else 0
+                    step_cost = (1 if carried or cell.get("floor") is True else UNKNOWN_COST) + encounter * ENCOUNTER_COST + exit_cost
                     score = cost + step_cost, unknown + (cell.get("floor") is not True)
                     if score >= best[mode].get(prev, (float("inf"), float("inf"))): continue
                     best[mode][prev] = score; heapq.heappush(queue, (*score, not mode, serial, mode, prev)); serial += 1

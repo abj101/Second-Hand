@@ -52,7 +52,7 @@ def test_prompt_sections_are_ordered_and_have_no_chapter_or_log_history():
 
 
 def test_system_is_bounded_and_uses_generic_game_language():
-    assert SYSTEM.count(".") <= 8  # the approved frontier sentence adds one period
+    assert SYSTEM.count(".") <= 10  # approved planner sentences add two periods
     assert all(term not in SYSTEM.casefold() for term in ("door", "window", "rug", "stairs", "oak", "mom", "next door"))
     assert "reopen" in SCHEMA["properties"]["ops"]["items"]["properties"]["op"]["enum"] and "story" not in SCHEMA["properties"]["ops"]["items"]["properties"]["op"]["enum"]
     assert "belie" not in (SYSTEM + REPLY).casefold() and "because" not in SCHEMA["properties"]["ops"]["items"]["properties"]
@@ -92,4 +92,23 @@ def test_planner_prompt_supports_game_objectives_and_reached_quests():
 
 def test_planner_prompt_explains_heard_speakers_and_map_letters():
     assert "Heard here lists speakers no thing here carries yet; when the map shows which character spoke, name it (op name, key its letter, citing the t-key)." in SYSTEM
+    assert "When you retarget a quest, give its new text too if the old text names another place or thing." in SYSTEM
+    assert "A thing's said: keys are the game text it showed when you talked to it." in SYSTEM
+
+
+def test_quest_steps_prompt_and_schema_are_enabled_only_on_request():
+    sentence = "A quest may carry steps: an ordered list of short outcomes, each with a done_when you could see on screen; give steps when a quest needs more than one outcome, and rewrite the remaining ones with op steps when a step fails."
+    plain, enabled = StubModel({"ops": [], "why": ""}), StubModel({"ops": [], "why": ""})
+    args = ("trigger", notebook(), "MAP", ["SCREEN"], ["ACTION"])
+    plan(plain, *args)
+    plan(enabled, *args, quest_steps=True)
+    assert plain.calls[0][0] == SYSTEM and plain.calls[0][1].endswith(REPLY) and plain.calls[0][3] is SCHEMA
+    system, prompt, _, schema, _ = enabled.calls[0]
+    assert system.endswith(sentence)
+    assert '"op":"add|objective|done|drop|reopen|top|target|name|steps"' in prompt
+    assert '"steps":[{"goal":"...","done_when":"..."}]' in prompt
+    assert prompt.endswith("; steps (on add or op steps) is the ordered remaining outcomes")
+    props = schema["properties"]["ops"]["items"]["properties"]
+    assert "steps" in props["op"]["enum"] and props["steps"]["maxItems"] == 6
     assert "name's key is a map letter or label" in REPLY
+    assert "name's key is a map letter or label; target may carry text, the quest's new wording" in REPLY

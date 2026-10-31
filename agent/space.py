@@ -3,6 +3,7 @@ DIRS = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
 _OPPOSITE = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
 UNKNOWN_COST = 3  # one constant; tune if detours over known floor grow too long.
 ENCOUNTER_COST = 4  # fixed modal penalty; tune if routes still cross encounter-prone cells.
+EXIT_COST = 20  # fixed exit penalty; tune if routes still cross doorways.
 def _id(place, pos): return f"{place}@{pos[0]},{pos[1]}"
 def _get(mem, place, pos): return mem.get("tiles", _id(place, pos))
 def _new(place, pos, step): return {"id": _id(place, pos), "place": place, "x": pos[0], "y": pos[1], "floor": None, "blocked": [], "pushed": [], "exit": None, "step": step, "first": step}
@@ -122,7 +123,8 @@ def route(mem, place, start, goal, strict=True, *, occupied=frozenset()):  # str
                 if not (bounds[0] <= landing[0] <= bounds[1] and bounds[2] <= landing[1] <= bounds[3]): continue
             else: landing = nxt; cell = _get(mem, place, landing) or {}
             next_unknown = unknown + (cell.get("floor") is not True); encounter = outcomes.get("encounter", 0) / total if total >= 2 else 0
-            score = (cost + (1 if carry or cell.get("floor") is True else UNKNOWN_COST) + encounter * ENCOUNTER_COST, next_unknown)
+            exit_cost = EXIT_COST if landing != goal and cell.get("exit") else 0
+            score = (cost + (1 if carry or cell.get("floor") is True else UNKNOWN_COST) + encounter * ENCOUNTER_COST + exit_cost, next_unknown)
             if score >= best.get(landing, (float("inf"), float("inf"))): continue
             best[landing] = score; serial += 1; heappush(queue, (*score, serial, landing, path + [direction]))
     return route(mem, place, start, goal, False, occupied=occupied) if strict else None

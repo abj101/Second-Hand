@@ -113,3 +113,17 @@ def test_replan_is_optional_and_parsed():
     assert out.replan is True
     assert schema["properties"]["replan"] == {"type": "boolean"}
     assert "replan" not in schema["required"]
+
+
+def test_step_done_is_requested_and_parsed_only_when_a_step_is_current():
+    sentence = "If the current step's done_when is visible now, set step_done true."
+    model = Queue({"why": "outside", "i": 1, "step_done": True})
+    result = act(model, PER, "Goal", OPTIONS, BUTTONS, "Controls", step_done=True)
+    system, _, _, schema, _ = model.calls[0]
+    assert system.endswith(sentence) and schema["properties"]["step_done"] == {"type": "boolean"}
+    assert result.step_done is True
+
+    plain = Queue({"why": "outside", "i": 1, "step_done": True})
+    result = act(plain, PER, "Goal", OPTIONS, BUTTONS, "Controls")
+    assert plain.calls[0][0] == SYSTEM and "step_done" not in plain.calls[0][3]["properties"]
+    assert result.step_done is False

@@ -19,6 +19,10 @@ class Act:
     option: int | None
     replan: bool = False
 
+    @property
+    def step_done(self):
+        return getattr(self, "_step_done", False)
+
 
 def _ask_valid(model, system, user, schema, check):
     """Retry once with the validation reason, then return None if still invalid."""
@@ -45,7 +49,8 @@ def _option_lines(per, options):
     return lines
 
 
-def act(model, per, focus, options, buttons, controls) -> Act:
+def act(model, per, focus, options, buttons, controls, step_done=False) -> Act:
+    system = SYSTEM + (" If the current step's done_when is visible now, set step_done true." if step_done else "")
     lines = [
         focus,
         f"Screen: {per.get('screen', '')}",
@@ -59,14 +64,16 @@ def act(model, per, focus, options, buttons, controls) -> Act:
         "i": {"type": "integer", "enum": numbers},
         "replan": {"type": "boolean"},
     }, "required": ["why", "i"], "additionalProperties": False}
+    if step_done: schema["properties"]["step_done"] = {"type": "boolean"}
 
     def pick(data):
         if "replan" in data and not isinstance(data["replan"], bool): return None, '"replan" must be boolean'
+        if "step_done" in data and not isinstance(data["step_done"], bool): return None, '"step_done" must be boolean'
         n = data.get("i")
         n = int(n) if isinstance(n, str) and n.strip().isdigit() else n
         return (n, None) if type(n) is int and n in numbers else (None, f'"i" must be one of {numbers}')
 
-    n, data = _ask_valid(model, SYSTEM, "\n".join(lines), schema, pick)
+    n, data = _ask_valid(model, system, "\n".join(lines), schema, pick)
     why = str(data.get("why") or "") if isinstance(data, dict) else ""
     option = next((o for o in options if o["n"] == n), None)
     action, text = (dict(option["action"]) if option and option["action"] else None), None
@@ -84,7 +91,7 @@ def act(model, per, focus, options, buttons, controls) -> Act:
 
         prompt = "\n".join(lines[:3] + [f"Controls:\n{controls}", f"You picked option {n}: {option['label']}.",
                                          'Reply JSON: {"buttons": up to 8 of ' + ", ".join(buttons) + ", in order}"])
-        picks, _ = _ask_valid(model, SYSTEM, prompt, schema, valid_buttons)
+        picks, _ = _ask_valid(model, system, prompt, schema, valid_buttons)
         action = {"buttons": picks} if picks else None
     elif action == {"verb": "type"}:
         schema = {"type": "object", "properties": {"text": {
@@ -92,9 +99,12 @@ def act(model, per, focus, options, buttons, controls) -> Act:
         }}, "required": ["text"], "additionalProperties": False}
         prompt = "\n".join(lines[:3] + [f"You picked option {n}: {option['label']}.",
                                          'Reply JSON: {"text": the text to type}'])
-        typed, _ = _ask_valid(model, SYSTEM, prompt, schema,
+        typed, _ = _ask_valid(model, system, prompt, schema,
                               lambda d: (d["text"].strip()[:40], None) if isinstance(d.get("text"), str) and d["text"].strip() else (None, '"text" must be a non-empty string'))
         text = typed
         action = action if text else None
 
-    return Act(action=action, text=text, why=why, option=n if option else None, replan=data.get("replan", False) if isinstance(data, dict) else False)
+    result = Act(action=action, text=text, why=why, option=n if option else None,
+                 replan=data.get("replan", False) if isinstance(data, dict) else False)
+    result._step_done = data.get("step_done", False) if isinstance(data, dict) and step_done else False
+    return result
