@@ -9,7 +9,6 @@ from typing import Any, Callable
 from PIL import Image, ImageDraw
 
 from agent.model import Reply
-from agent.world import World
 
 @lru_cache(maxsize=None)
 def _grass(tx: int, ty: int, base: tuple[int, int, int]) -> Image.Image:
@@ -206,6 +205,7 @@ def player(): return {"name": "player", "kind": "player", "at": at(0, 0)}
 
 
 def setup(mem, entities, screen="world"):
+    from agent.world import World
     world = World(mem, 16); world.current_place = "room"
     per = {"screen": screen, "text": [], "entities": [player(), *entities]}
     world.before(per, "room", None, (160, 144), 1)

@@ -51,20 +51,28 @@ def walk(step, target, start=(4, 4), size=(10, 9), max_presses=30, margin=3, max
     return ("arrived" if pos == goal else "cap"), log
 
 
+def classify(before, after, direction, blank_seen, tile_px=16):
+    """Outcome of one press from the frames either side of it: BLOCKED (unchanged), CUT (went through black),
+    MOVED (camera scrolled one tile against the press), else EVENT (big change) or BLOCKED (small change)."""
+    import numpy as np
+    from agent.observer import scroll
+
+    a, b = np.asarray(before), np.asarray(after)
+    if np.array_equal(a, b): return BLOCKED
+    if blank_seen: return CUT
+    shift = scroll(before, after, max_shift=tile_px)
+    if shift and max(map(abs, shift)) == tile_px and shift[0] * DELTA[direction][0] <= 0 and shift[1] * DELTA[direction][1] <= 0: return MOVED
+    # a turn-in-place or a sprite-only change reads as blocked; a scrolling cutscene would read as moved.
+    return EVENT if np.mean(a != b) > 0.2 else BLOCKED
+
+
 def emulator_step(env, tile_px=16, frames=16):
     """A `step` callback for a PyBoy-like env: press, wait until the screen settles, classify by scroll."""
-    import numpy as np
-    from agent.observer import scroll, wait_settled
+    from agent.observer import wait_settled
 
     def step(direction):
-        image = env.screenshot(); before = np.asarray(image)
+        image = env.screenshot()
         env.press(direction, frames)
         settle = wait_settled(env)
-        after = np.asarray(settle.frame)
-        if np.array_equal(before, after): return BLOCKED
-        if settle.blank_seen: return CUT
-        shift = scroll(image, settle.frame, max_shift=tile_px)
-        if shift and max(map(abs, shift)) == tile_px and shift[0] * DELTA[direction][0] <= 0 and shift[1] * DELTA[direction][1] <= 0: return MOVED
-        # a turn-in-place or a sprite-only change reads as blocked; a scrolling cutscene would read as moved.
-        return EVENT if np.mean(before != after) > 0.2 else BLOCKED
+        return classify(image, settle.frame, direction, settle.blank_seen, tile_px)
     return step

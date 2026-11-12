@@ -1,12 +1,34 @@
-"""Evaluator-only Pokémon Red RAM and tile-map reader."""
+"""Evaluator-only Pokémon Red RAM and tile-map reader.
+
+Charmap entries with no single-character form decode to a fixed string (pokered constants/charmap.asm):
+PK (0xE1), MN (0xE2), 'd (0xBB), 'l (0xBC), 's (0xBD), 't (0xBE), 'v (0xBF), 'r (0xE4), 'm (0xE5).
+"""
 from __future__ import annotations
 from types import SimpleNamespace
+
+# pokered symbol file (ram-dmg.sym) and source: wWarpEntries 0xD3AF (count 0xD3AE), wNumSigns 0xD4B0 and
+# wSignCoords 0xD4B1, wCurMapConnections 0xD370, wCurMapTileset 0xD367, wTilesetBank 0xD52B,
+# wTilesetCollisionPtr 0xD530, facing byte of sprite 0 (wSpriteStateData1 0xC100 + 9) at 0xC109.
+_MAP_ID, _CONNECTIONS = 0xD35E, 0xD370
+_WARP_COUNT, _WARPS = 0xD3AE, 0xD3AF
+_SIGN_COUNT, _SIGNS = 0xD4B0, 0xD4B1
+_TILESET_BANK, _COLLISION_PTR = 0xD52B, 0xD530
+_FACING_BYTE = 0xC109
+_FACING = {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}
+# (direction, wCurMapConnections bit, connection header address); the header's first byte is the map id
+_NEIGHBOURS = (("north", 0x08, 0xD371), ("south", 0x04, 0xD37C), ("west", 0x02, 0xD387), ("east", 0x01, 0xD392))
+# map ids are the `map_const` order in pokered constants/map_constants.asm
+MAP_NAMES = {0: "Pallet Town", 1: "Viridian City", 12: "Route 1", 37: "Red's House 1F", 38: "Red's House 2F",
+             39: "Blue's House", 40: "Oak's Lab", 41: "Viridian Pokecenter", 42: "Viridian Mart"}
 
 _ADDR = {"map": 0xD35E, "y": 0xD361, "x": 0xD362, "party": 0xD163,
          "battle": 0xD057, "player_name": 0xD158, "rival_name": 0xD34A,
          "map_h": 0xD368, "map_w": 0xD369, "screen_text": 0xC3A0, "sprites": 0xC100}
 _CHARS = {**dict(zip(range(0x80, 0x9A), "ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
-          **dict(zip(range(0xA0, 0xBA), "abcdefghijklmnopqrstuvwxyz")), 0x7F: " "}
+          **dict(zip(range(0xA0, 0xBA), "abcdefghijklmnopqrstuvwxyz")), 0x7F: " ",
+          **dict(zip(range(0x9A, 0xA0), "():;[]")), **dict(zip(range(0xF6, 0x100), "0123456789")),
+          0xBA: "é", 0xE0: "'", 0xE3: "-", 0xE6: "?", 0xE7: "!", 0xE8: ".", 0xF3: "/", 0xF4: ",",
+          0xE1: "PK", 0xE2: "MN", 0xBB: "'d", 0xBC: "'l", 0xBD: "'s", 0xBE: "'t", 0xBF: "'v", 0xE4: "'r", 0xE5: "'m"}
 
 
 def _text(env, start: int, size: int) -> str:
@@ -51,3 +73,31 @@ def sprites(env) -> list[dict]:
         if picture not in (0, 0xFF) and image != 0xFF and 0 <= y < 144 and 0 <= x < 160:
             out.append({"slot": slot, "picture": picture, "y": y, "x": x})
     return out
+
+
+def world(env) -> dict:
+    ram = env.ram
+    tiles = _passable_tiles(env)
+    # the screen tilemap is the only source of tile ids; a half-scrolled frame reads stale tiles
+    grid = [[ram(0xC3A0 + (2 * row + 1) * 20 + 2 * col) in tiles for col in range(10)] for row in range(9)]
+    mask = ram(_CONNECTIONS)
+    connections = {name: ram(addr) if mask & bit else None for name, bit, addr in _NEIGHBOURS}
+    warps = [{"x": ram(_WARPS + 4 * i + 1), "y": ram(_WARPS + 4 * i), "to_map": ram(_WARPS + 4 * i + 3)}
+             for i in range(ram(_WARP_COUNT))]
+    signs = [{"x": ram(_SIGNS + 2 * i + 1), "y": ram(_SIGNS + 2 * i)} for i in range(ram(_SIGN_COUNT))]
+    map_id = ram(_MAP_ID)
+    return {"facing": _FACING[ram(_FACING_BYTE)], "warps": warps, "signs": signs, "connections": connections,
+            "passable": grid, "name": MAP_NAMES.get(map_id, f"map {map_id}")}
+
+
+def _passable_tiles(env) -> set[int]:
+    """Tile ids of the current tileset's collision list in ROM, read as pokered's CheckTilePassable does (0xFF ends it)."""
+    ram = env.ram
+    ptr = ram(_COLLISION_PTR) | ram(_COLLISION_PTR + 1) << 8
+    # pointers below 0x4000 are in the fixed bank (the bedroom's list is there); others use the tileset bank
+    bank = 0 if ptr < 0x4000 else ram(_TILESET_BANK)
+    tiles = set()
+    while (tile := env.pyboy.memory[bank, ptr]) != 0xFF:
+        tiles.add(tile)
+        ptr += 1
+    return tiles

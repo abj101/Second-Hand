@@ -13,6 +13,7 @@ from scripts.truth_pokered import read
 from scripts.eval_run import write_summary
 class CallCap(RuntimeError): pass
 MODEL = "gemma4:31b-cloud"
+def is_cloud(tag: str) -> bool: return tag.endswith(("-cloud", ":cloud"))
 MAX_HASHED_BYTES = 5 * 1024 * 1024
 TOTAL_CAP, M1_CAP = 17854, 17804  # persistent e3 ledger caps; raised only with user approval
 def source_fingerprint(root: Path = Path(".")) -> dict:
@@ -152,8 +153,10 @@ def main(argv=None):
     ap.add_argument("--stage-b-cap", type=int, choices=(180, 300), default=180)
     ap.add_argument("--headless", action="store_true", help="deterministic offline stepping instead of the visible continuous runtime")
     ap.add_argument("--quest-steps", action="store_true")
+    ap.add_argument("--model", default=MODEL, help="Ollama tag; a local tag runs with --max-calls 0 as no cap")
+    ap.add_argument("--store", type=Path, default=Path("runs"), help="folder holding looks/ and lessons/")
     a = ap.parse_args(argv); run = a.run
-    if a.steps < 1 or a.max_calls < 1: ap.error("steps and max-calls must be positive")
+    if a.steps < 1 or a.max_calls < 0 or (a.max_calls < 1 and is_cloud(a.model)): ap.error("steps and max-calls must be positive")
     if "m1" in str(run).lower() and a.steps > 600: ap.error("m1 runs are limited to 600 cumulative steps")
     if run.exists() and not a.resume and (run / "trace.jsonl").exists(): ap.error("run exists; use --resume")
     run.mkdir(parents=True, exist_ok=True); cp = None; boot = not a.resume; notes = []
@@ -173,7 +176,7 @@ def main(argv=None):
             shutil.copytree(cp / "memory", run / "memory", dirs_exist_ok=True)
     elif boot: _boot_reset(run, False)
     invocation_row = append_manifest(run, manifest_record(resume=a.resume, start_checkpoint=cp.name if cp else None, from_step=a.from_step,
-        steps=a.steps, max_calls=a.max_calls, stage=a.stage, stage_b_cap=a.stage_b_cap, model=MODEL, modes={"headless": a.headless},
+        steps=a.steps, max_calls=a.max_calls, stage=a.stage, stage_b_cap=a.stage_b_cap, model=a.model, modes={"headless": a.headless},
         source=source_fingerprint(Path(__file__).resolve().parents[1]), notes=notes))
     (run / "summary.json").unlink(missing_ok=True)  # a copied run dir carries the previous lineage's summary
     try:
@@ -207,16 +210,18 @@ def _play(env, a, run, cp, state, boot, invocation_row, cancelled=None):
         check_cancel()
         n=invocation[0]-logged_requests[0]; logged_requests[0]=invocation[0]
         with (run / "calls.jsonl").open("a", encoding="utf8") as f: f.write(json.dumps({**row, "step": active_step[0], "requests":n})+"\n")
-    model = Ollama(MODEL, cache_dir=Path(".cache/model"), log=log, image_dir=run / "images", cancel_event=cancelled); post = model._post
+    model = Ollama(a.model, cache_dir=Path(".cache/model"), log=log, image_dir=run / "images", cancel_event=cancelled); post = model._post
+    cloud = is_cloud(a.model)
     def guarded(payload):
         check_cancel()
-        stage_cap={"a":180,"b":a.stage_b_cap,"p":30,"q":60,"c":546}.get(a.stage,a.max_calls)
-        cap=min(a.max_calls,stage_cap)
-        if invocation[0] >= cap: raise CallCap("invocation call cap")
-        _ledger(run, a.stage, stage_cap); invocation[0] += 1
+        stage_cap={"a":180,"b":a.stage_b_cap,"p":30,"q":60,"c":546}.get(a.stage,a.max_calls) if cloud else a.max_calls
+        cap=min(a.max_calls,stage_cap) if cloud else a.max_calls   # a local model: --max-calls alone, 0 = no cap
+        if cap and invocation[0] >= cap: raise CallCap("invocation call cap")
+        if cloud: _ledger(run, a.stage, stage_cap)   # local requests are never booked in the cloud ledger
+        invocation[0] += 1
         check_cancel()
         return post(payload)
-    model._post = guarded; loop = Loop(env, model, Memory(run / "memory"), a.game, looks=Path("runs/looks") / f"{a.game}.jsonl", lessons=Path("runs/lessons") / f"{a.game}.jsonl")
+    model._post = guarded; loop = Loop(env, model, Memory(run / "memory"), a.game, looks=a.store / "looks" / f"{a.game}.jsonl", lessons=a.store / "lessons" / f"{a.game}.jsonl")
     if a.quest_steps: loop.quest_steps = loop.notebook.quest_steps = True
     loop.invocation = invocation_row["invocation"]
     if cp:

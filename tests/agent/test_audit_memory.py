@@ -1,6 +1,11 @@
+import importlib
 import json
+import sys
 from collections import Counter, defaultdict
 
+from PIL import Image
+
+import scripts.audit_memory as audit
 from scripts.audit_memory import AuditReplay, score_records
 
 
@@ -188,3 +193,70 @@ def test_looks_copy_lands_in_out_dir_and_leaves_source_unchanged(tmp_path, monke
     assert copy.read_text(encoding="utf-8") == '{"id": "a"}\n'
     copy.write_text('{"id": "a"}\n{"id": "b"}\n', encoding="utf-8")
     assert source.read_text(encoding="utf-8") == '{"id": "a"}\n'
+
+
+def write_tiny_run(root):
+    """A 4-step run: one trace row per step, RAM truth one row ahead, and calls by role."""
+    root.mkdir(parents=True, exist_ok=True)
+    trace = [{"step": s, "screen": "world", "place": "p", "next_place": "p", "tile": [s, 1]} for s in range(1, 5)]
+    truth = [{"step": s, "map": 0, "x": s + 3, "y": 4, "battle": 0, "text_box": False, "screen_text": "", "sprites": []} for s in range(1, 6)]
+    calls = [{"role": "perceiver", "step": 1, "response": '{"screen":"world","text":""}'},
+             {"role": "perceiver", "step": 2, "response": '{"screen":"world","text":""}'},
+             {"role": "act", "step": 1}, {"role": "act", "step": 2}, {"role": "plan", "step": 1}]
+    for name, rows in (("trace.jsonl", trace), ("truth.jsonl", truth), ("calls.jsonl", calls)):
+        (root / name).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return root
+
+
+def test_score_and_parity_run_without_the_loop_modules(tmp_path, monkeypatch):
+    for name in ("agent.loop", "agent.act", "scripts.eval_act"):
+        monkeypatch.setitem(sys.modules, name, None)  # any import of these now raises ImportError
+    monkeypatch.delitem(sys.modules, "scripts.audit_memory", raising=False)
+    fresh = importlib.import_module("scripts.audit_memory")
+    run = write_tiny_run(tmp_path / "tiny")
+    trace, truth = fresh._jsonl(run / "trace.jsonl"), fresh._jsonl(run / "truth.jsonl")
+    assert fresh.score_records(trace, truth, run / "memory")["M2"]["steps"] == 4
+    facts = fresh.parity_facts(run)
+    assert set(facts) == {"position", "place", "exits", "screen_kind", "text", "characters", "calls_per_step", "novel_frames"}
+
+
+def test_parity_is_byte_identical_on_two_runs(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVATAR_RUNS", str(tmp_path / "runs"))
+    write_tiny_run(tmp_path / "runs" / "tiny")
+    monkeypatch.chdir(tmp_path)
+    outputs = [tmp_path / ".tmp" / "audit" / "parity.json", tmp_path / ".tmp" / "audit" / "parity.md"]
+    audit.main(["parity", "tiny"])
+    first = [p.read_bytes() for p in outputs]
+    audit.main(["parity", "tiny"])
+    assert [p.read_bytes() for p in outputs] == first
+
+
+def test_parity_calls_per_step_counts_rows_by_role(tmp_path):
+    facts = audit.parity_facts(write_tiny_run(tmp_path / "tiny"))
+    assert facts["calls_per_step"]["roles"] == {"act": 2, "perceiver": 2, "plan": 1}
+    assert audit._finish(facts["calls_per_step"])["rate"] == 1.25
+
+
+def test_collision_counts_look_answers_against_the_passable_grid(tmp_path):
+    run = tmp_path / "run"
+    (run / "checkpoint" / "000000").mkdir(parents=True)
+    (run / "checkpoint" / "000000" / "pyboy.state").write_bytes(b"")
+    passable = [[True] * 10 for _ in range(9)]
+    passable[0][0] = False  # the one blocked cell the looks get wrong
+
+    class Env:
+        def load(self, path):
+            self.loaded = path
+
+        def screenshot(self):
+            return Image.new("RGB", (160, 144))  # every cell the same look: all answered "passable"
+
+        def close(self):
+            self.closed = True
+
+    class Looks:
+        def outcomes(self, look, direction):
+            return Counter({"moved": 3, "blocked": 1})
+
+    row = audit._collision(run, make_env=Env, world=lambda env: {"passable": passable}, looks=Looks())
+    assert row == {"agree": 89, "total": 90, "cells": 90, "_text": {"agree": 0, "total": 0, "ratio_sum": 0.0}}

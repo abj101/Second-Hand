@@ -18,6 +18,9 @@ class Arm:
     knowledge: bool = False      # tell it the game's name and to use what it knows
     executor: str = "tile"       # "tile": model picks a cell, code walks; "press": model presses buttons itself
     actor: str | None = None     # a second (local) model that turns the planner's instruction into an action
+    oracle: bool = False         # the planner is also told the RAM truth as a text card (scoring only, never the agent)
+    frame: bool = True           # with oracle: False sends no screenshot, text only
+    options: bool = False        # with oracle: the card lists numbered intentions that code carries out (v2's decider)
 
 
 ARMS = {a.name: a for a in [
@@ -32,6 +35,21 @@ ARMS = {a.name: a for a in [
     Arm("a4k", "qwen3-vl:4b-instruct-q4_K_M", knowledge=True),
     Arm("a4q9", "qwen3.5:9b-q4_K_M"),
     Arm("a3m", "minimax-m3:cloud"),
+    Arm("o_q4", "qwen3.5:4b", oracle=True, frame=False),
+    Arm("o_q9", "qwen3.5:9b-q4_K_M", oracle=True, frame=False),
+    Arm("o_g2", "gemma4:e2b", oracle=True, frame=False),
+    Arm("o_g4", "gemma4:e4b-it-q4_K_M", oracle=True, frame=False),
+    Arm("oo_q4", "qwen3.5:4b", oracle=True, frame=False, options=True),
+    Arm("oo_g2", "gemma4:e2b", oracle=True, frame=False, options=True),
+    Arm("oo_g4", "gemma4:e4b-it-q4_K_M", oracle=True, frame=False, options=True),
+    Arm("os", "", oracle=True, frame=False, options=True),   # no model: bench.run.script_pick
+    Arm("oof_q4", "qwen3.5:4b", oracle=True, options=True),
+    Arm("oof_g2", "gemma4:e2b", oracle=True, options=True),
+    Arm("oof_g4", "gemma4:e4b-it-q4_K_M", oracle=True, options=True),
+    Arm("of_q4", "qwen3.5:4b", oracle=True),
+    Arm("of_q9", "qwen3.5:9b-q4_K_M", oracle=True),
+    Arm("of_g2", "gemma4:e2b", oracle=True),
+    Arm("of_g4", "gemma4:e4b-it-q4_K_M", oracle=True),
 ]}
 
 
@@ -51,7 +69,66 @@ def gridded(frame: Image.Image, player=(4, 4)) -> Image.Image:
     return out
 
 
+LEAN_SCHEMA = {"type": "object", "required": ["why", "go", "press"], "properties": {
+    "why": {"type": "string"}, "go": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer"}},
+    "press": {"type": "array", "maxItems": 6, "items": {"type": "string", "enum": BUTTONS}}}}
+
+
+def lean_prompt(arm: Arm, game: str, controls: str) -> str:
+    """Oracle arms: no plan to keep, one action per turn from a text description of the screen."""
+    return "\n".join(filter(None, [
+        f"You play {game} one action at a time. Each turn you get the goal, your recent actions and what is on screen"
+        + (" as text and as a screenshot with a cell grid." if arm.frame else " as text (no screenshot)."),
+        'Reply with only one JSON object: {"why": "one sentence", "go": [column, row], "press": []}.',
+        '"go" is a cell of the grid to walk to (the @ cell is column 4, row 4; give [4, 4] to stay put); walls (#) are not '
+        'valid targets; walking onto a D cell takes that warp. "press" is up to 6 buttons pressed after walking: A advances '
+        "text or talks to what you face, a direction turns you to face it.",
+        "Always move toward the goal. Never repeat an action that just changed nothing; try a different cell or button. "
+        "While a text box is shown, press A.",
+        "Controls and notes: " + controls if controls else ""]))
+
+
+def options_schema() -> dict:
+    from agent.predict import EFFECTS
+    return {"type": "object", "required": ["do", "note", "expect"], "properties": {
+        "do": {"type": "integer"}, "note": {"type": "string"}, "expect": {"enum": list(EFFECTS)},
+        "keys": {"type": "array", "maxItems": 6, "items": {"enum": BUTTONS}}}}
+
+
+def options_prompt(arm: Arm, game: str, controls: str) -> str:
+    from agent.predict import EFFECTS
+    return "\n".join(filter(None, [
+        f"You play {game} one decision at a time. Each turn you get the goal, your recent decisions with what happened, "
+        "and a numbered list of options. Code carries out the option you pick.",
+        'Reply with only one JSON object: {"do": <option number>, "note": "one sentence why", "expect": "<effect>"}; '
+        'for the "press buttons" option add "keys": up to 6 buttons. expect is what you think will happen, one of: ' + ", ".join(EFFECTS) + ".",
+        "Always move toward the goal. Never repeat an option that just changed nothing. While a text box is shown, advance it.",
+        "Controls and notes: " + controls if controls else ""]))
+
+
+def decide_option(arm: Arm, planner, ledger: "Ledger", options: list, card: str, game: str, controls: str, frame=None) -> dict:
+    """One options decision: the reply's `do` must name one of `options`; one retry on a malformed or out-of-range reply,
+    then the decision fails (option None). Returns {"option", "keys", "reply", "calls"}."""
+    from agent.predict import EFFECTS
+    system, shape = options_prompt(arm, game, controls), options_schema()
+    user = "\n".join([f"Goal: {ledger.goal}", "Recent turns: " + ("; ".join(ledger.recent) or "none"),
+                      *([f"Nothing has changed for {ledger.still} turns: change the approach."] if ledger.still >= 3 else []), card])
+    images, reply, calls = [frame] if arm.frame and frame is not None else [], {}, 0
+    for attempt in range(2):
+        data = planner.ask(system, user + ("\nYour last reply was not a JSON object with a valid option number. Reply with only the JSON object." if attempt else ""),
+                           images, shape, role="plan").data
+        calls += 1
+        valid = isinstance(data, dict) and isinstance(data.get("do"), int) and not isinstance(data.get("do"), bool)             and 1 <= data["do"] <= len(options) and data.get("expect") in EFFECTS and isinstance(data.get("note"), str)
+        if valid: reply = data; break
+        reply = data if isinstance(data, dict) else {}
+    else: return {"option": None, "keys": [], "reply": reply, "calls": calls}
+    option = options[reply["do"] - 1]
+    keys = [str(b).upper() for b in reply.get("keys") or [] if str(b).upper() in BUTTONS][:6] if option["kind"] == "buttons" else []
+    return {"option": option, "keys": keys, "reply": reply, "calls": calls}
+
+
 def system_prompt(arm: Arm, game: str, controls: str) -> str:
+    if arm.oracle: return lean_prompt(arm, game, controls)
     lines = ["You play a video game from screenshots and make steady progress toward your goal.",
              f"The screenshot has a grid of {COLS} columns (0-{COLS - 1}, numbered on top) and {ROWS} rows "
              f"(0-{ROWS - 1}, numbered at left); the player stands in the blue-outlined cell.",
@@ -82,6 +159,7 @@ def system_prompt(arm: Arm, game: str, controls: str) -> str:
 
 
 def schema(arm: Arm) -> dict:
+    if arm.oracle: return LEAN_SCHEMA
     props = {"screen": {"type": "string", "enum": ["world", "dialogue", "menu", "battle", "other"]},
              "text": {"type": "string"}, "step_done": {"type": "boolean"},
              "steps": {"type": "array", "maxItems": 6, "items": {"type": "object", "properties": {
@@ -134,16 +212,21 @@ class Ledger:
         return "\n".join(parts)
 
 
-def decide(arm: Arm, planner, actor, ledger: Ledger, frame: Image.Image, game: str, controls: str) -> dict:
-    """One decision: returns {"go": [c, r] | None, "press": [...], "reply": planner reply, "calls": n}."""
-    image = gridded(frame)
+def decide(arm: Arm, planner, actor, ledger: Ledger, frame: Image.Image, game: str, controls: str, card: str = "") -> dict:
+    """One decision: returns {"go": [c, r] | None, "press": [...], "reply": planner reply, "calls": n}.
+    `card` (the oracle's text) is appended to the planner's user prompt; a text-only oracle arm sends no image."""
+    images = [] if arm.oracle and not arm.frame else [gridded(frame)]
     def ask(model, system, user, shape, role):  # one retry when the reply is not a JSON object
-        data = model.ask(system, user, [image], shape, role=role).data
-        if data is None: data = model.ask(system, user + "\nYour last reply was not a JSON object. Reply with only the JSON object.", [image], shape, role=role).data; ask.n += 1
+        data = model.ask(system, user, images, shape, role=role).data
+        if data is None: data = model.ask(system, user + "\nYour last reply was not a JSON object. Reply with only the JSON object.", images, shape, role=role).data; ask.n += 1
         ask.n += 1
         return data or {}
     ask.n = 0
-    reply = ask(planner, system_prompt(arm, game, controls), ledger.render(), schema(arm), "plan")
+    user = ledger.render() + ("\n" + card if card else "")
+    if arm.oracle:  # lean: no plan, just the goal, what just happened and the card
+        user = "\n".join([f"Goal: {ledger.goal}", "Recent turns: " + ("; ".join(ledger.recent) or "none"),
+                          *([f"Nothing has changed for {ledger.still} turns: change the approach."] if ledger.still >= 3 else []), card])
+    reply = ask(planner, system_prompt(arm, game, controls), user, schema(arm), "plan")
     ledger.update(reply)
     act = reply
     if arm.actor:
