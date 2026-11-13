@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from pathlib import Path
 
 
@@ -13,18 +14,55 @@ class Journal:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.entries), encoding="utf-8")
 
-    def open(self, step, option, note, expect):
-        self.entries.append({"n": len(self.entries) + 1, "step": step, "option": option, "note": note, "expect": expect})
+    def open(self, step, option, note):
+        self.entries.append({"n": len(self.entries) + 1, "step": step, "option": option, "note": note})
         self._write()
         return self.entries[-1]["n"]
 
-    def close(self, entry, *, wake, effects, outcome):
-        self.entries[entry - 1].update(wake=wake, effects=effects, outcome=outcome)
+    def close(self, entry, *, wake, effects, outcome, **more):
+        """`more`: key (the option's stable key), new (what the decision added to memory), cont (a standing order's continuation)."""
+        self.entries[entry - 1].update(wake=wake, effects=effects, outcome=outcome, **more)
         self._write()
 
+    def credit(self, entry, new, cells=0, info=""):
+        """What the observation after the decision added too (the screen it led to). `new`: story; `cells`: ground explored, which is not story; `info`: a note for the line that is not story (never resets `dry`)."""
+        e = self.entries[entry - 1]; e["new"] = [*e.get("new", []), *new]; e["cells"] = e.get("cells", 0) + cells
+        if info: e["info"] = info
+        self._write()
+
+    def picks(self, cells=False):
+        """{option key: [what each pick gave (a list of story, empty = nothing new)]}; an order's continuations count for the pick they carry on. `cells`: each pick is (story, cells explored)."""
+        out, last, ground = {}, None, {}
+        for e in self.entries:
+            k = e.get("key")
+            if not k: continue
+            if e.get("cont") and last is not None and last[0] == k: last[1].extend(e.get("new") or []); ground[id(last[1])] += e.get("cells", 0)
+            else: last = (k, list(e.get("new") or [])); out.setdefault(k, []).append(last[1]); ground[id(last[1])] = e.get("cells", 0)
+        return {k: [(p, ground[id(p)]) for p in v] for k, v in out.items()} if cells else out
+
+    def stuck(self):
+        """Keys picked 3 or more times with nothing new in the last 3 picks; and F's floor, whatever was new: a menu row picked twice with the same menu back on screen (`idle`),
+        a world option picked 3 times with the screen unchanged (`nochange`), dropped for the run."""
+        idle, same = (Counter(e["key"] for e in self.entries if e.get("key") and e.get(f) and not e.get("cont")) for f in ("idle", "nochange"))
+        return {k for k, p in self.picks().items() if len(p) >= 3 and not any(p[-3:])} | {k for k, c in idle.items() if c >= 2} | {k for k, c in same.items() if c >= 3}
+
+    def dry(self):
+        """Decisions since the last one that added something new."""
+        return next((i for i, e in enumerate(reversed(self.entries)) if e.get("new")), len(self.entries))
+
     def lines(self, k=6):
-        out = []
-        for e in self.entries[max(0, len(self.entries) - k):]:
-            got = f"{', '.join(e['effects'])} ({e['wake']})." if "wake" in e else "nothing yet."
-            out.append(f"#{e['n']} {e['option'][:90]}. Expected: {e['expect']}. Got: {got}")
-        return out
+        out, times = [], {}
+        for e in self.entries:
+            if e.get("key") and not e.get("cont"): times[e["key"]] = times.get(e["key"], 0) + 1
+            if "wake" not in e: got = "nothing yet."
+            elif "new" not in e: got = f"{', '.join(e['effects'])} ({e['wake']})."  # an entry from before progress was measured
+            else:
+                n, c = times.get(e.get("key"), 1), e.get("cells", 0)
+                ex = [f"explored {c} cells"] if c else []
+                if e["new"]: got = "new " + "; ".join([*e["new"][:2], *ex]) + "."
+                elif e.get("info"): got = e["info"] + "."  # a small screen change (a typed letter) or a text read again: said on the line, not counted as new
+                else:
+                    parts = [*ex, *([f"{n}{'th' if 10 < n % 100 < 14 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')} time"] if n > 1 else [])]
+                    got = "nothing new" + (f" ({', '.join(parts)})" if parts else "") + "."
+            out.append(f"#{e['n']} {e['option'][:90]}. Got: {got}")
+        return out[-k:]

@@ -5,43 +5,69 @@ from player.journal import Journal
 
 def test_open_numbers_entries_from_one_and_returns_the_number(tmp_path):
     j = Journal(tmp_path / "memory" / "journal.jsonl")
-    assert [j.open(step=s, option="walk up", note="", expect="moves") for s in (1, 2, 3)] == [1, 2, 3]
+    assert [j.open(step=s, option="walk up", note="") for s in (1, 2, 3)] == [1, 2, 3]
     rows = [json.loads(l) for l in (tmp_path / "memory" / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [r["n"] for r in rows] == [1, 2, 3] and rows[0] == {"n": 1, "step": 1, "option": "walk up", "note": "", "expect": "moves"}
+    assert [r["n"] for r in rows] == [1, 2, 3] and rows[0] == {"n": 1, "step": 1, "option": "walk up", "note": ""}
 
 
-def test_lines_show_expected_and_got_and_cut_option_to_90_chars(tmp_path):
+def test_lines_show_got_and_cut_option_to_90_chars(tmp_path):
     j = Journal(tmp_path / "j.jsonl")
-    first = j.open(step=1, option="x" * 120, note="", expect="door opens")
+    first = j.open(step=1, option="x" * 120, note="")
     j.close(first, wake="door opened", effects=["moved", "entered"], outcome="ok")
-    j.open(step=2, option="talk to Oak", note="", expect="dialog")
-    assert j.lines() == [f"#1 {'x' * 90}. Expected: door opens. Got: moved, entered (door opened).",
-                         "#2 talk to Oak. Expected: dialog. Got: nothing yet."]
+    j.open(step=2, option="talk to Oak", note="")
+    assert j.lines() == [f"#1 {'x' * 90}. Got: moved, entered (door opened).",
+                         "#2 talk to Oak. Got: nothing yet."]
 
 
 def test_lines_return_only_the_last_k_entries_oldest_first(tmp_path):
     j = Journal(tmp_path / "j.jsonl")
     for s in range(1, 5):
-        j.open(step=s, option=f"opt{s}", note="", expect="e")
+        j.open(step=s, option=f"opt{s}", note="")
     assert [line.split()[0] for line in j.lines(k=2)] == ["#3", "#4"]
 
 
 def test_reload_from_disk_keeps_entries_and_continues_numbering(tmp_path):
     path = tmp_path / "j.jsonl"
     j = Journal(path)
-    n = j.open(step=1, option="a", note="", expect="b")
+    n = j.open(step=1, option="a", note="")
     j.close(n, wake="w", effects=["c"], outcome="ok")
     again = Journal(path)
-    assert again.lines() == ["#1 a. Expected: b. Got: c (w)."]
-    assert again.open(step=2, option="d", note="", expect="e") == 2
+    assert again.lines() == ["#1 a. Got: c (w)."]
+    assert again.open(step=2, option="d", note="") == 2
 
 
 def test_close_sets_wake_effects_and_outcome_on_the_entry_on_disk(tmp_path):
     path = tmp_path / "j.jsonl"
     j = Journal(path)
-    j.open(step=1, option="a", note="", expect="b")
-    n = j.open(step=2, option="c", note="", expect="d")
+    j.open(step=1, option="a", note="")
+    n = j.open(step=2, option="c", note="")
     j.close(n, wake="blocked", effects=[], outcome="no move")
     row = json.loads(path.read_text(encoding="utf-8").splitlines()[1])
     assert (row["wake"], row["effects"], row["outcome"]) == ("blocked", [], "no move")
-    assert j.lines()[1] == "#2 c. Expected: d. Got:  (blocked)."
+    assert j.lines()[1] == "#2 c. Got:  (blocked)."
+
+
+def add(j, option, key, new=(), cont=False):
+    n = j.open(len(j.entries) + 1, option, ""); j.close(n, wake="finished", effects=["no_change"], outcome="", key=key, new=list(new), cont=cont)
+
+
+def test_the_journal_says_what_was_new_and_how_often_nothing_was(tmp_path):
+    j = Journal(tmp_path / "j.jsonl")
+    for i in range(3): add(j, "go north", "k")
+    add(j, "read sign", "s", ["text 'HELLO'"])
+    assert j.lines() == ["#1 go north. Got: nothing new.", "#2 go north. Got: nothing new (2nd time).", "#3 go north. Got: nothing new (3rd time).", "#4 read sign. Got: new text 'HELLO'."]
+
+
+def test_dry_counts_decisions_since_something_new_and_stuck_needs_three_picks_with_nothing_new_in_the_last_three(tmp_path):
+    j = Journal(tmp_path / "j.jsonl")
+    add(j, "a", "a", ["area a2"]); add(j, "b", "b"); add(j, "b", "b"); assert j.dry() == 2 and j.stuck() == set()
+    add(j, "b", "b"); assert j.dry() == 3 and j.stuck() == {"b"}
+    add(j, "a", "a", ["cells"]); assert j.dry() == 0
+    add(j, "b", "b", ["readout changed"]); add(j, "b", "b"); add(j, "b", "b"); assert j.stuck() == set()  # something new in the last 3 picks
+    add(j, "b", "b"); assert j.stuck() == {"b"} and Journal(tmp_path / "j.jsonl").stuck() == {"b"}  # restored from the file
+
+
+def test_an_orders_continuations_count_for_the_pick_they_carry_on(tmp_path):
+    j = Journal(tmp_path / "j.jsonl")
+    add(j, "go to X", "x"); add(j, "continue: go to X", "x", ["area a3"], cont=True); add(j, "continue: go to X", "x", cont=True)
+    assert j.picks() == {"x": [["area a3"]]}

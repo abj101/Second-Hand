@@ -15,7 +15,7 @@ dependencies = [
 dev = ["pytest>=8.3.0", "pytest-xdist>=3.6", "pytest-cov"]
 
 [tool.setuptools.packages.find]
-include = ["agent*"]
+include = ["agent*", "player*", "bench*"]
 
 [tool.setuptools.package-data]
 agent = ["briefs/*.json"]

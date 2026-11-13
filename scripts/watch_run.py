@@ -225,7 +225,8 @@ class Follow:
                 live = read_live_frame(path)
                 marker = (live[0].get("generation"), live[0].get("frame_seq")) if live else None
                 old_trace, old_marker = self.observed.get(key, (None, None))
-                source_time = (wall_now - max(0, mono_now - live[0]["captured_monotonic"])) if live else 0
+                age = mono_now - live[0]["captured_monotonic"] if live else None  # negative: captured before a reboot, the clock restarted
+                source_time = 0 if not live else wall_now - age if age >= 0 else _mtime(path / LIVE_FILE)
                 if key not in self.observed: self.activity[key] = max(trace, source_time)
                 elif trace != old_trace: self.activity[key] = max(self.activity.get(key, 0), trace)
                 if marker and marker != old_marker: self.activity[key] = max(self.activity.get(key, 0), source_time)

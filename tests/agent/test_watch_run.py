@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import time
 from PIL import Image
 import pytest
-from scripts.watch_run import (LIVE_MAX, LIVE_PNG_MAX, Follow, FramePublisher, RunState,
+from scripts.watch_run import (LIVE_FILE, LIVE_MAX, LIVE_PNG_MAX, Follow, FramePublisher, RunState,
                                handler, read_live_frame, stream_writer)
 
 
@@ -120,6 +120,18 @@ def test_follow_detects_live_startup_and_run_state_resets_on_generation_restart(
         publisher.publish(_snapshot(1, (255, 0, 0), "second")); _wait_live(run, 1)
         (run / "trace.jsonl").write_text(json.dumps({"step": 1}) + "\n" + json.dumps({"step": 2}) + "\n", encoding="utf-8")
         assert [r["step"] for r in state.state(8)["rows"]] == [1, 2]
+    finally: publisher.close()
+
+
+def test_follow_ignores_a_live_frame_captured_before_a_reboot(tmp_path):
+    current, stale = tmp_path / "current", tmp_path / "stale"
+    current.mkdir(); stale.mkdir()
+    publisher = FramePublisher(stale)
+    try:
+        publisher.publish(_snapshot(5, (0, 0, 0), "old boot", time.monotonic() + 10 ** 6)); _wait_live(stale, 5)
+        old = time.time() - 3600; os.utime(stale / LIVE_FILE, (old, old))
+        (current / "trace.jsonl").write_text(json.dumps({"step": 1}) + "\n", encoding="utf-8")
+        assert Follow(None, tmp_path).current().run == current
     finally: publisher.close()
 
 

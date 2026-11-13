@@ -1,17 +1,30 @@
-"""Reviewer: keeps long memory short and true. Objectives only from quoted game text, old journal turned into lessons, lessons carried across runs.
-Code decides when it runs (fixed triggers) and checks every quote; the model only proposes.
-  python -m player.review check RUN_FOLDER   ->  .tmp/v2/s6/review.json"""
+"""Reviewer: leads. A lead is an instruction the game gave, quoted verbatim, tied to where it was read and (by shared name words) to a place the player can walk to.
+Code decides when the reviewer runs (a dialogue closed back to the world with text not read before) and checks every quote; the model only proposes.
+  python -m player.review check RUN_FOLDER   ->  .tmp/v3/p3/review.json"""
 import json
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+from player.know import resolve
 from player.teacher import _ask
 
-EVERY, MAX_OPEN, MIN_QUOTE, LESSON_CAP, KEEP = 25, 3, 8, 200, 6  # decisions between reviews; open objectives; shortest quote kept; lesson length; journal lines the card always shows
-SCHEMA = {"type": "object", "required": ["new", "closed"], "properties": {
-    "new": {"type": "array", "maxItems": MAX_OPEN, "items": {"type": "object", "required": ["text", "quote"], "properties": {"text": {"type": "string"}, "quote": {"type": "string"}}}},
-    "closed": {"type": "array", "items": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}, "quote": {"type": "string"}, "fact": {"type": "string"}}}}}}
+MAX_OPEN, MIN_QUOTE, KEEP = 3, 8, 6  # live instructions; shortest quote kept; journal lines the card always shows
+SORTS = ("instruction", "information", "flavour")
+LIVE = ("open", "reached")
+COMPASS_WORDS = {"north": "UP", "south": "DOWN", "east": "RIGHT", "west": "LEFT", "up": "UP", "down": "DOWN"}
+SCHEMA = {"type": "object", "required": ["new"], "properties": {
+    "new": {"type": "array", "maxItems": MAX_OPEN, "items": {"type": "object", "required": ["quote", "target", "sort"], "properties": {
+        "quote": {"type": "string"}, "target": {"type": "string"}, "sort": {"type": "string", "enum": list(SORTS)}}}}}}
+
+PEOPLE = {"type": "string", "enum": ["person", "place", "object"]}
+SCHEMA["properties"].update({"speaker": {"type": "string"}, "goal": {"type": "string"},
+    "facts": {"type": "array", "maxItems": 3, "items": {"type": "object", "required": ["subject", "relation", "object", "quote"], "properties": {
+        "subject": {"type": "string"}, "subject_kind": PEOPLE, "relation": {"type": "string"}, "object": {"type": "string"}, "object_kind": PEOPLE, "quote": {"type": "string"}}}},
+    "guesses": {"type": "array", "maxItems": 2, "items": {"type": "object", "required": ["record", "probably"], "properties": {"record": {"type": "string"}, "probably": {"type": "string"}}}}})
+
+STEP_SCHEMA = {"type": "object", "required": ["stuck_because", "try"], "properties": {"stuck_because": {"type": "string"}, "try": {"type": "array", "maxItems": 3, "items": {"type": "integer"}}}}
 
 
 def _norm(t): return " ".join(str(t).split())
@@ -20,42 +33,53 @@ def _norm(t): return " ".join(str(t).split())
 def _found(quote, texts):
     """Index of the first text holding the quote (whitespace-normalised), or -1."""
     q = _norm(quote)
+    if q.count("?") * 2 > len(q): return -1  # mostly '?': text the letter table could not read, nothing to quote
     return next((i for i, t in enumerate(texts) if len(q) >= MIN_QUOTE and q in _norm(t)), -1)
 
 
-def objectives(model, texts, journal, current=(), facts=(), log=None):
-    """The objective list after one reviewer call. `current`: earlier objectives {id, text, quote, step, status, idx}; `facts`: measured facts that happened ("entered X").
-    A new objective is kept only when its quote is verbatim in `texts`; one closes only on a quote found in a later text or on a named fact from `facts`."""
-    objs, log = [dict(o) for o in current], log or (lambda *a, **k: None)
-    user = "\n".join(["Game text read so far (newest last):", *(f'- "{_norm(t)[:200]}"' for t in texts[-12:]), "Objectives now:",
-                      *(f'{o["id"]} [{o["status"]}] {o["text"]}' for o in objs), "Measured facts: " + "; ".join(facts or ("none",)), "Recent decisions:", *journal])
-    data = _ask(model, "review", ("You keep a game player's objectives. Propose up to 3 open objectives: things the game text itself tells the player to do or find (not questions or menu prompts), each with 'quote': an exact span copied from the game text above. "
-                                  "Close an objective (list its id under 'closed') only with a later game-text 'quote' showing it done, or a 'fact' copied from the measured facts."), user, [], SCHEMA) or {}
-    for c in data.get("closed") or []:
-        o = next((o for o in objs if isinstance(c, dict) and o["id"] == c.get("id") and o["status"] == "open"), None)
-        if not o: continue
-        i = _found(c.get("quote", ""), texts)
-        if i > o["idx"]: o.update(status="closed", closed_by={"quote": _norm(c["quote"])})
-        elif c.get("fact") in facts: o.update(status="closed", closed_by={"fact": c["fact"]})
-        else: log("rejected_close", id=o["id"], quote=c.get("quote"), fact=c.get("fact"))
+def _letters(t): return "".join(c for c in str(t).lower() if c.isalpha())
+def okname(n): return len(_letters(n)) >= 3 and all(c.isalpha() or c in " ." for c in str(n))  # a name: letters, spaces and dots only, 3 or more letters
+
+
+def _words(t): return re.findall(r"[^\W\d_]{3,}", str(t).upper())  # upper case, punctuation dropped, 3+ letters
+
+
+def _again(o, s):
+    """The lead's text was read again after the lead was made (here or by an OCR variant): the thing it points at was already done."""
+    q = _letters(o["quote"])
+    return bool(q) and (any(q in _letters(t) for t in s.texts[o["idx"] + 1:]) or any(q in _letters(t) for n, t in s.reread if n > o["born"]))
+
+
+def _garbled(t): return t.count("?") > 0.4 * max(len(t), 1)  # text the letter table could not read
+
+
+def propose(model, texts, new, current, journal, log=None, records=(), extra=None):
+    """The leads one reviewer call proposes, kept only when the quote is verbatim in `texts`, readable, holds its target and is not a lead already: [{quote, target, sort, idx}].
+    The same call may name the speaker, state facts and guess who an unnamed record is (`records`: its lines); what survives the checks is put in `extra`: speaker, facts (quote found in the
+    text, subject and object inside the quote), guesses."""
+    log = log or (lambda *a, **k: None)
+    user = "\n".join(["New game text (newest last):", *(f'- "{_norm(t)[:200]}"' for t in new[-6:]), "Leads now:", *(f'{o["id"]} [{o["status"]}] {o["quote"]}' for o in current), "Recent decisions:", *journal,
+                      *(["Unnamed records:", *records] if records else [])])
+    data = _ask(model, "review", ("You keep a game player's leads, from the game text only. For the new text propose up to 3 leads, each with 'quote': an exact span copied from the game text; 'target': the name of the person, place or thing "
+                                  "the quote points at, copied from the quote ('' if none); 'sort': 'instruction' (the game tells the player to go somewhere or do something), 'information' (a fact) or 'flavour' (greeting, joke, menu prompt). "
+                                  "Also 'goal': what the game asks the player to do next, as an instruction ('' if this text asks for nothing; a sentence that only reports what happened is not a goal); 'speaker': the name of whoever is talking if the text says it ('' if not); 'facts': up to 3 relations the text states between named people, places or things, each with subject, relation, "
+                                  "object and a quote copied exactly; 'guesses': if an unnamed record is probably a named one, its id and the name."), user, [], SCHEMA) or {}
+    if extra is not None:
+        low = " ".join(_norm(t) for t in texts).lower(); facts = []
+        for f in data.get("facts") or []:
+            if isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k].strip() for k in ("subject", "relation", "object", "quote")) and (i := _found(f["quote"], texts)) >= 0 and not _garbled(f["quote"]) and all(_norm(f[k]).lower() in _norm(texts[i]).lower() for k in ("subject", "object")): facts.append({**f, "relation": _norm(f["relation"])[:30]})
+            else: log("dropped", fact=f)
+        sp, g = data.get("speaker"), data.get("goal")
+        extra.update(goal=_norm(g)[:150] if isinstance(g, str) else "", speaker=sp if isinstance(sp, str) and sp.strip() and _norm(sp).lower() in low else "", facts=facts[:3],
+                     guesses=[g for g in data.get("guesses") or [] if isinstance(g, dict) and isinstance(g.get("record"), str) and isinstance(g.get("probably"), str)][:2])
+    out = []
     for n in data.get("new") or []:
-        if not isinstance(n, dict) or not isinstance(n.get("text"), str) or sum(o["status"] == "open" for o in objs) >= MAX_OPEN: continue
-        i = _found(n.get("quote", ""), texts)
-        if any(o["quote"] == _norm(n.get("quote", "")) for o in objs): continue  # already an objective
-        if i < 0: log("dropped", text=n.get("text"), quote=n.get("quote")); continue
-        objs.append({"id": f"O{len(objs) + 1}", "text": n["text"][:120], "quote": _norm(n["quote"]), "step": len(texts), "status": "open", "idx": i})
-    return objs
-
-
-def compress(model, journal, cap, covered=0):
-    """One lesson line (<= 200 chars) from the journal entries older than the last KEEP that `covered` entries do not already cover, when their lines exceed `cap` characters.
-    Returns (lesson or None, new covered). The journal file is never changed."""
-    old = journal.lines(len(journal.entries))[covered:max(len(journal.entries) - KEEP, covered)]
-    if sum(map(len, old)) <= cap: return None, covered
-    data = _ask(model, "review", "Write one short lesson (a sentence) the player should remember from these past decisions.", "\n".join(old), [],
-                {"type": "object", "required": ["lesson"], "properties": {"lesson": {"type": "string"}}}) or {}
-    text = data.get("lesson")
-    return (_norm(text)[:LESSON_CAP], covered + len(old)) if isinstance(text, str) and text.strip() else (None, covered)
+        if not isinstance(n, dict) or not isinstance(n.get("quote"), str): continue
+        q, t, i = _norm(n["quote"]), _norm(n.get("target") or ""), _found(n["quote"], texts)
+        if i < 0 or _garbled(q) or (t and t.lower() not in q.lower()): log("dropped", quote=n.get("quote"), target=n.get("target")); continue
+        if any(o["quote"] == q for o in [*current, *out]): continue
+        out.append({"quote": q, "target": t, "sort": n.get("sort") if n.get("sort") in SORTS else "flavour", "idx": i})
+    return out
 
 
 def rows(path):
@@ -63,68 +87,101 @@ def rows(path):
     return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()] if p.exists() else []
 
 
-def _live(path):
-    stale = {r["id"] for r in rows(path) if r.get("stale")}
-    return [r for r in rows(path) if "text" in r and r["id"] not in stale]
-
-
-def lessons(path) -> list[str]:
-    """The last 5 lessons of earlier runs that are not marked stale."""
-    return [r["text"] for r in _live(path)[-5:]]
-
-
 class Reviewer:
-    """Run-side state: triggers, objectives, lessons. One reviewer call per decision at most."""
-    def __init__(self, folder, store, run):
-        self.folder, self.store, self.run = Path(folder), Path(store), run
-        self.objs, self.mine, self.covered, self.regions, self.areas, self.facts, self.last = [], [], 0, set(), set(), [], 0
-        self.earlier = _live(self.store)[-5:]
-        self.shown = [{"id": r["id"], "text": r["text"], "earlier": True} for r in self.earlier]
+    """Run-side state: the leads, saved to memory/leads.json every decision. One reviewer call per decision at most."""
+    def __init__(self, folder, run):
+        self.folder, self.run, self.last, self.seen, self.region, self.plans = Path(folder), run, 0, 0, None, []
+        self.file = self.folder / "memory" / "leads.json"; self.records = None  # records: player.records.Records, set by the runner
+        self.goalfile = self.folder / "memory" / "goal.json"; self.goal = json.loads(self.goalfile.read_text(encoding="utf-8"))["goal"] if self.goalfile.exists() else ""  # the last non-empty goal the reviewer gave
+        self.leads = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else []
     def _log(self, kind, **row):
         with (self.folder / "review.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"step": self.last, "kind": kind, **row}, ensure_ascii=False) + "\n")
-    def _append(self, row):
-        self.store.parent.mkdir(parents=True, exist_ok=True)
-        with self.store.open("a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    def trigger(self, s, stalled):
-        """Why the reviewer is due this decision, or None: a measured event only, never anything the model wrote."""
-        region, why = s.map.area and s.map.region(), None
-        if region and region not in self.regions: self.regions.add(region); self.facts.append(f"entered {region}"); why = "new_region"
-        if s.map.area and s.map.area not in self.areas:
-            self.areas.add(s.map.area); why = why or ("new_area" if len(self.areas) > 1 else None)
-        return why or ("stalled" if stalled else "every_25" if s.step % EVERY == 0 else None)
-    def step(self, model, s, stalled=False):
-        """Called once per decision, after the journal closed. Runs the reviewer if due, else compresses the journal when it is long (never both: one call per decision)."""
-        self.last = s.step; why = self.trigger(s, stalled)
-        if why:
-            self.objs = objectives(model, s.texts, s.journal.lines(KEEP), self.objs, self.facts, self._log); self._log("review", why=why)
-        else:
-            text, self.covered = compress(model, s.journal, 1500, self.covered)
-            if text:
-                row = {"id": f"L{self.run}.{s.step}", "text": text, "run": self.run, "step": s.step, "source": "guess"}
-                self.mine.append(row); self._append(row); self.shown.append({"id": row["id"], "text": text, "earlier": False})
-        for line in s.journal.entries[-1:]:  # a lesson cited in a note whose expectation failed is stale
-            if line.get("wake") == "expectation_failed":
-                for l in self.shown:
-                    if re.search(re.escape(l["id"]) + r"(?![\w.])", line.get("note", "")): self.shown.remove(l); self._append({"id": l["id"], "stale": True, "run": self.run, "step": s.step})
-        s.objectives, s.lessons = [o for o in self.objs if o["status"] == "open"], self.shown[-3:]
-    def quests(self): return [{k: o.get(k) for k in ("id", "text", "status", "quote", "closed_by") if k in o} for o in self.objs]
+    def _open(self): return [l for l in self.leads if l["status"] in LIVE and l["sort"] in SORTS[:2]]
+    def live(self):
+        """The leads the card shows: open, an instruction or information, with a name for a target. Flavour and target-less leads stay in the file."""
+        return [l for l in self._open() if okname(l["target"])]
+    def use(self, option, step):
+        """The decider picked (or a standing order carried on) a lead's destination."""
+        for l in self.leads:
+            if l["id"] == getattr(option.target, "lead", None): l["used"] = step
+    def add(self, s, p):
+        live = [l for l in self._open() if l["sort"] == "instruction"]
+        if p["sort"] == "instruction" and len(live) >= MAX_OPEN:  # cannot jam: a reached lead goes first, else the stalest
+            old = min((l for l in live if l["status"] == "reached"), key=lambda l: l["step"], default=None) or min(live, key=lambda l: (l["used"], l["step"]))
+            old.update(status="stale", evidence={"replaced_by": f"L{len(self.leads) + 1}", "step": s.step})
+        q = p["quote"]; w = next(((a, list(pos), f) for t, a, pos, f in reversed(s.text_places) if q in _norm(t)), None)
+        e = w and s.map.edges.get((w[0], tuple(w[1]), w[2]))
+        self.leads.append({"id": f"L{len(self.leads) + 1}", "quote": q, "where": w and {"area": w[0], "pos": w[1], "facing": w[2]}, "step": s.step, "target": p["target"], "sort": p["sort"],
+                           "status": "open", "used": 0, "idx": p["idx"], "born": s.step, "said": e.said if e else ""})
+        if self.records: self.records.lead(self.leads[-1], s.step)
+    def close(self, l, s, **evidence): l.update(status="closed", evidence={**evidence, "step": s.step})
+    def update(self, s):
+        """The measured checks, no call: read again, the source says something else, the region entered, the matched place reached."""
+        region = s.map.area and s.map.region()
+        entered = region if region and region != self.region else None
+        if region: self.region = region
+        for l in self._open():
+            e = l["where"] and s.map.edges.get((l["where"]["area"], tuple(l["where"]["pos"]), l["where"]["facing"]))
+            if _again(l, s): self.close(l, s, again=True)
+            elif e and l["said"] and e.said and _letters(e.said) != _letters(l["said"]): self.close(l, s, said=e.said, was=l["said"])
+            elif entered and l["target"] and set(_words(l["target"])) <= set(_words(entered)): self.close(l, s, entered=entered)
+            elif l["status"] == "open" and (m := resolve(l, s)[0]) and s.map.area == m.area and (m.pos is None or m.steps <= 1):  # the records' target is here, or next to the player
+                l.update(status="reached", reached={"area": m.area, "pos": m.pos, "step": s.step})
+    def step(self, model, s, fought=False):
+        """Called once per decision, after the journal closed. Runs the reviewer when a dialogue closed back to the world with text not read before (battle text is skipped)."""
+        self.last = s.step; fresh = s.texts[self.seen:]
+        battle = fought or s.layouts.get(s.view.layout) == "battle" or any(r.owner == "enemy" for r in s.readings)
+        if battle: self.seen = len(s.texts)  # a battle that ends inside one decision still lets its last lines through; skip by text source if that shows up
+        elif fresh and (s.view.layout == "open" or s.layouts.get(s.view.layout) == "world"):
+            self.seen = len(s.texts)
+            extra = {}
+            for p in propose(model, s.texts, fresh, self.leads, s.journal.lines(KEEP), self._log, self.records.unnamed() if self.records else (), extra): self.add(s, p)
+            if self.records: self.records.learn(s, extra)
+            if extra.get("goal"): self.goal = extra["goal"]; self.goalfile.parent.mkdir(parents=True, exist_ok=True); self.goalfile.write_text(json.dumps({"goal": self.goal}, ensure_ascii=False), encoding="utf-8")
+            self._log("review", why="new_text", leads=len(self.leads))
+        self.update(s)
+        s.objectives, s.story = self.live(), self.goal
+        self.file.parent.mkdir(parents=True, exist_ok=True); self.file.write_text(json.dumps(self.leads, ensure_ascii=False), encoding="utf-8")
+    def stepback(self, model, s, items):
+        """12 decisions with nothing new: one call. `items`: the untested list [(kind, text, target, source)]. The reply is {"stuck_because", "try": [numbers]}; the picked items become
+        s.plan, the first options on the card. Earlier plans and what they gave are shown; items already tried are never on the list."""
+        picks, rows_, self.last = s.journal.picks(), {}, s.step
+        for e in s.journal.entries:
+            if e.get("key"): rows_[e["key"]] = e["option"][:70]
+        tried = [f"{rows_[k]}: {len(p)}x, {sum(bool(x) for x in p)} gave something new" for k, p in sorted(picks.items(), key=lambda kp: -len(kp[1]))[:8]]
+        past = [f'step {p["step"]}: "{p["why"]}" -> ' + "; ".join(f'{x} ' + ("gave something new" if any(picks.get(k, [])) else "nothing new" if k in picks else "not tried") for x, k in p["items"]) for p in self.plans[-2:]]
+        user = "\n".join([f"Where: {(s.map.area and s.map.region()) or s.map.area}", "Open leads:", *([f'{o["id"]} {o["quote"][:100]}' for o in self.live()] or ["none"]),
+                          "Tried (all areas, most picked first):", *(tried or ["nothing"]), *(["Earlier plans:", *past] if past else []),
+                          f"The last {s.journal.dry()} decisions gave nothing new. Untested:", *(f"{i}. {t[1][:150]}" for i, t in enumerate(items, 1))])
+        data = _ask(model, "review", "You advise a game player that is stuck. Say in one sentence why, and choose up to 3 numbers from the untested list to try next, the most promising first.", user, [], STEP_SCHEMA) or {}
+        chosen = [items[i - 1] for i in dict.fromkeys(data.get("try") or []) if isinstance(i, int) and 1 <= i <= len(items)][:3]
+        why = str(data.get("stuck_because") or "")[:200]
+        self._log("stepback", dry=s.journal.dry(), untested=len(items), why=why, chosen=[t[1] for t in chosen])
+        if chosen:
+            from player.card import okey
+            self.plans.append({"step": s.step, "why": why, "items": [(t[1][:60], okey(t[0], t[2], s)) for t in chosen]})
+            s.plan = SimpleNamespace(why=why, items=chosen, where=(s.map.area, s.view.layout))
+    def quests(self): return [{"id": l["id"], "text": l["quote"], "status": l["status"], "sort": l["sort"], "quote": l["quote"], **({"closed_by": l["evidence"]} if "evidence" in l else {})} for l in self.leads]
 
 
-def check(run, out=Path(".tmp/v2/s6/review.json")):
-    """Report on a run folder: biggest card journal section, every objective with its quote check and closing evidence, reviewer calls per decision."""
+def check(run, out=Path(".tmp/v3/p3/review.json")):
+    """Report on a run folder: biggest card journal section, every lead with its quote check and closing evidence, reviewer calls per decision."""
     run = Path(run); texts = [_norm(r) for r in _texts(run)]
     entries = rows(run / "memory" / "journal.jsonl")
     sizes = [sum(len(l[:170]) for l in _lines(entries[:k])) for k in range(1, len(entries) + 1)]
-    quests = json.loads((run / "memory" / "notebook.json").read_text(encoding="utf-8")).get("quests", []) if (run / "memory" / "notebook.json").exists() else []
-    objs = [{**q, "quote_in_texts": any(_norm(q.get("quote", "")) in t for t in texts) and bool(q.get("quote")),
-             "closing_evidence_ok": q.get("status") != "closed" or bool(q.get("closed_by") and (q["closed_by"].get("fact") or any(_norm(q["closed_by"].get("quote", "")) in t for t in texts)))} for q in quests]
+    f = run / "memory" / "leads.json"
+    leads = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    out_leads = [{"id": q["id"], "quote": q["quote"], "sort": q["sort"], "status": q["status"], "target": q["target"], "where": q["where"], "evidence": q.get("evidence"),
+                  "quote_in_texts": bool(q["quote"]) and any(_norm(q["quote"]) in t for t in texts),
+                  "closing_evidence_ok": q["status"] != "closed" or bool(q.get("evidence") and any(k in q["evidence"] for k in ("again", "said", "entered")))} for q in leads]
     calls = rows(run / "calls.jsonl"); decisions = len(rows(run / "trace.jsonl")) or 1
     per_step = {}
     for c in calls:
         if c.get("role") == "review": per_step[c.get("step")] = per_step.get(c.get("step"), 0) + 1
-    report = {"largest_card_journal_chars": max(sizes, default=0), "objectives": objs, "reviewer_calls": sum(per_step.values()), "max_reviewer_calls_in_one_decision": max(per_step.values(), default=0),
-              "reviewer_calls_per_decision": round(sum(per_step.values()) / decisions, 3), "decisions": decisions,
-              "pass": max(sizes, default=0) <= 1500 and all(o["closing_evidence_ok"] for o in objs) and all(o["quote_in_texts"] for o in objs if o.get("status") == "open")}
+    n = sum(per_step.values())
+    report = {"largest_card_journal_chars": max(sizes, default=0), "leads": out_leads, "reviewer_calls": n, "max_reviewer_calls_in_one_decision": max(per_step.values(), default=0),
+              "reviewer_calls_per_decision": round(n / decisions, 3), "decisions": decisions,
+              "pass": max(sizes, default=0) <= 1500 and all(o["closing_evidence_ok"] for o in out_leads) and all(o["quote_in_texts"] for o in out_leads if o["status"] in LIVE) and n / decisions <= 0.10}
     out = Path(out); out.parent.mkdir(parents=True, exist_ok=True); out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     return report
 
@@ -134,7 +191,7 @@ def _lines(entries):
     out = []
     for e in entries[-KEEP:]:
         got = f"{', '.join(e['effects'])} ({e['wake']})." if "wake" in e else "nothing yet."
-        out.append(f"#{e['n']} {e['option'][:90]}. Expected: {e['expect']}. Got: {got}")
+        out.append(f"#{e['n']} {e['option'][:90]}. Got: {got}")
     return out
 
 

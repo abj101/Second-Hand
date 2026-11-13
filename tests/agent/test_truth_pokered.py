@@ -80,3 +80,14 @@ def test_bedroom_checkpoint_has_the_stairs_warp():
         env.close()
     assert got["name"] == "Red's House 2F"
     assert any(warp["to_map"] == 37 for warp in got["warps"])  # the stairs down to Red's House 1F
+
+
+def test_hp_badges_and_money_decode():
+    ram = {0xD16C: 0x01, 0xD16D: 0x2C, 0xD18D: 0x01, 0xD18E: 0x90,  # party mon 1: 300 / 400
+           0xD015: 0x00, 0xD016: 0x14, 0xD023: 0x00, 0xD024: 0x20,  # battle mon: 20 / 32
+           0xCFE6: 0x00, 0xCFE7: 0x0A, 0xCFF4: 0x00, 0xCFF5: 0x0F,
+           0xD356: 0b00000101, 0xD347: 0x12, 0xD348: 0x34, 0xD349: 0x56}
+    got = truth_pokered.read(FakeEnv(ram))
+    assert (got["hp"], got["max_hp"]) == (300, 400) and got["badges"] == 2 and got["money"] == 123456
+    got = truth_pokered.read(FakeEnv({**ram, 0xD057: 1}))
+    assert (got["hp"], got["max_hp"], got["enemy_hp"], got["enemy_max_hp"]) == (20, 32, 10, 15)

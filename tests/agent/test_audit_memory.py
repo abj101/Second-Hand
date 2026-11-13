@@ -1,12 +1,10 @@
-import importlib
 import json
-import sys
-from collections import Counter, defaultdict
+from collections import Counter
 
 from PIL import Image
 
 import scripts.audit_memory as audit
-from scripts.audit_memory import AuditReplay, score_records
+from scripts.audit_memory import score_records
 
 
 def score(tmp_path, trace, truth, *, entities=(), crossings=(), text=()):
@@ -108,93 +106,6 @@ def test_text_filing_uses_place_majority_map(tmp_path):
     assert m["share"] == 1
 
 
-def test_replay_uses_ordered_recorded_perception_without_http(tmp_path, monkeypatch):
-    import scripts.audit_memory as audit
-
-    monkeypatch.setattr(audit.eval_act, "MODEL_CACHE", tmp_path / "cache")
-    audit.eval_act.MODEL_CACHE.mkdir()
-
-    class Model:
-        def _key(self, *args):
-            return "not-cached"
-
-        def ask(self, *args, **kwargs):
-            raise AssertionError("cached response path should be stubbed by Replay")
-
-    replay = object.__new__(AuditReplay)
-    replay.real = Model()
-    replay.step = 7
-    replay.perceptions = defaultdict(list, {7: [
-        {"response": '{"entities":[{"name":"first"}]}'},
-        {"response": '{"entities":[{"name":"second"}]}'},
-    ]})
-    replay.perception_cursor = Counter()
-    replay.perception_fallbacks = replay.misses = 0
-    replay.miss_steps = []
-    replay._post = lambda payload: (_ for _ in ()).throw(AssertionError("HTTP guard called"))
-    monkeypatch.setattr(audit.eval_act.Replay, "ask", lambda self, *args, **kwargs:
-                        type("Cached", (), {"data": {"entities": [{"name": "cached"}]}})())
-    (audit.eval_act.MODEL_CACHE / "not-cached.json").write_text("{}", encoding="utf-8")
-    cached = replay.ask("s", "u", role="perceiver")
-    (audit.eval_act.MODEL_CACHE / "not-cached.json").unlink()
-    fallback = replay.ask("s", "u", role="perceiver")
-    assert cached.data["entities"][0]["name"] == "cached"
-    assert fallback.data["entities"][0]["name"] == "second"
-    assert replay.perception_fallbacks == 1
-    assert replay.miss_steps == [7]
-
-
-def _keys_replay(presses, *, keys=True):
-    replay = object.__new__(AuditReplay)
-    replay.rec = type("Rec", (), {"presses": presses})()
-    replay.step, replay.cases, replay.found, replay.keys_mode = 7, {7}, {}, keys
-    replay._exits_now = lambda perception: []
-    return replay
-
-
-def test_keys_mode_presses_recorded_keys_through_buttons_option():
-    replay = _keys_replay({7: ["UP", "A"]})
-    options = [{"n": 1, "tool": "approach", "label": "talk to Mom"}, {"n": 2, "tool": "buttons", "label": "press buttons"}]
-    act = replay._act(None, {}, "", options, [], [])
-    assert act.action == {"buttons": ["UP", "A"]}
-    assert act.option == 2
-    assert replay.options_now is options
-    assert replay.found[7]["options"] is options
-
-
-def test_keys_mode_without_buttons_option_falls_back_to_option_matching(monkeypatch):
-    import scripts.audit_memory as audit
-
-    monkeypatch.setattr(audit.eval_act.Replay, "_act", lambda self, *args: "parent")
-    replay = _keys_replay({7: ["UP"]})
-    assert replay._act(None, {}, "", [{"n": 1, "tool": "approach"}], [], []) == "parent"
-
-
-def test_choices_mode_keeps_parent_option_matching(monkeypatch):
-    import scripts.audit_memory as audit
-
-    monkeypatch.setattr(audit.eval_act.Replay, "_act", lambda self, *args: "parent")
-    replay = _keys_replay({7: ["UP"]}, keys=False)
-    options = [{"n": 2, "tool": "buttons"}]
-    assert replay._act(None, {}, "", options, [], []) == "parent"
-
-
-def test_looks_copy_lands_in_out_dir_and_leaves_source_unchanged(tmp_path, monkeypatch):
-    import scripts.audit_memory as audit
-
-    source = tmp_path / "runs" / "looks" / "pokemon_red.jsonl"
-    source.parent.mkdir(parents=True)
-    source.write_text('{"id": "a"}\n', encoding="utf-8")
-    monkeypatch.setattr(audit, "LOOKS", source)
-    out = tmp_path / "out"
-    out.mkdir()
-    copy = audit._copy_looks(out)
-    assert copy == out / "looks.jsonl"
-    assert copy.read_text(encoding="utf-8") == '{"id": "a"}\n'
-    copy.write_text('{"id": "a"}\n{"id": "b"}\n', encoding="utf-8")
-    assert source.read_text(encoding="utf-8") == '{"id": "a"}\n'
-
-
 def write_tiny_run(root):
     """A 4-step run: one trace row per step, RAM truth one row ahead, and calls by role."""
     root.mkdir(parents=True, exist_ok=True)
@@ -208,15 +119,11 @@ def write_tiny_run(root):
     return root
 
 
-def test_score_and_parity_run_without_the_loop_modules(tmp_path, monkeypatch):
-    for name in ("agent.loop", "agent.act", "scripts.eval_act"):
-        monkeypatch.setitem(sys.modules, name, None)  # any import of these now raises ImportError
-    monkeypatch.delitem(sys.modules, "scripts.audit_memory", raising=False)
-    fresh = importlib.import_module("scripts.audit_memory")
+def test_score_and_parity_read_a_run_folder_without_an_emulator(tmp_path):
     run = write_tiny_run(tmp_path / "tiny")
-    trace, truth = fresh._jsonl(run / "trace.jsonl"), fresh._jsonl(run / "truth.jsonl")
-    assert fresh.score_records(trace, truth, run / "memory")["M2"]["steps"] == 4
-    facts = fresh.parity_facts(run)
+    trace, truth = audit._jsonl(run / "trace.jsonl"), audit._jsonl(run / "truth.jsonl")
+    assert audit.score_records(trace, truth, run / "memory")["M2"]["steps"] == 4
+    facts = audit.parity_facts(run)
     assert set(facts) == {"position", "place", "exits", "screen_kind", "text", "characters", "calls_per_step", "novel_frames"}
 
 

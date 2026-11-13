@@ -1,6 +1,5 @@
 from types import SimpleNamespace
 
-from agent.predict import EFFECTS
 from player.decide import SYSTEM, Decision, decide
 from tests.agent.fakes import StubModel
 
@@ -10,7 +9,7 @@ def reply(data, ms=5.0):
 
 
 def good(**extra):
-    return {"do": 2, "note": "walk toward the door", "expect": "screen_changes", **extra}
+    return {"do": 2, "note": "walk toward the door", **extra}
 
 
 def test_decide_retries_once_on_an_out_of_range_option_then_gives_up():
@@ -23,14 +22,8 @@ def test_decide_retries_once_on_an_out_of_range_option_then_accepts_the_good_rep
     model = StubModel([reply({**good(), "do": 9}), reply(good())])
     result = decide(model, "card", 3)
     assert isinstance(result, Decision)
-    assert (result.do, result.expect, result.calls) == (2, "screen_changes", 2)
+    assert (result.do, result.calls) == (2, 2)
     assert result.ms == 10.0
-
-
-def test_decide_rejects_an_expectation_outside_the_effect_names():
-    model = StubModel([reply({**good(), "expect": "teleports"}), reply({**good(), "expect": "teleports"})])
-    assert decide(model, "card", 3) is None
-    assert model.calls == 2
 
 
 def test_decide_truncates_a_long_note_and_keeps_at_most_six_valid_keys():
@@ -52,4 +45,4 @@ def test_decide_sends_the_problem_back_in_the_retry_card():
 
 def test_system_prompt_is_short_and_game_neutral():
     assert len(SYSTEM) < 600
-    assert all(name in SYSTEM for name in EFFECTS)
+    assert "expect" not in SYSTEM

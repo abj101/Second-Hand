@@ -281,3 +281,11 @@ def test_secrets_stay_out_of_call_records_and_image_files(tmp_path, monkeypatch)
 
     assert SECRET not in calls.read_text(encoding="utf-8")
     assert all(SECRET.encode() not in path.read_bytes() for path in (tmp_path / "images").iterdir())
+
+
+def test_a_per_call_output_cap_goes_to_the_request_and_the_default_stays_for_other_calls(monkeypatch):
+    sent = []
+    client = Ollama("stub", max_tokens=4096)
+    monkeypatch.setattr(client, "_post", lambda p: sent.append(p) or StubResponse())
+    client.ask("s", "u1", max_tokens=200); client.ask("s", "u2")
+    assert [p["options"]["num_predict"] for p in sent] == [200, 4096]

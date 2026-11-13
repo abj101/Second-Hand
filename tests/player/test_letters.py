@@ -87,3 +87,24 @@ def test_corpus_letters_reach_full_coverage_on_r39():
     missing = seen - set(t.confident().values())  # J and x only appear in other runs; the corpus gate (all 8 runs) is `python -m player.letters score --corpus`
     assert len(missing) <= .1 * len(seen), sorted(missing)
     assert not bad
+
+
+def test_votes_from_the_same_text_line_are_not_agreement_but_two_different_lines_are(tmp_path):
+    t = Letters(tmp_path / "l.jsonl")
+    assert t.vote("a", "A", source="guess", step=1, line="_BC") and not t.vote("a", "A", source="guess", step=2, line="_BC")
+    assert t.char("a") is None  # asked twice about one line: still one vote
+    assert t.vote("a", "A", source="guess", step=3, line="_XY") and t.char("a") == "A"
+    again = Letters(tmp_path / "l.jsonl")
+    assert again.char("a") == "A" and not again.vote("a", "A", source="guess", step=4, line="_BC")  # the lines survive a reload
+    t.vote("p", "'s", source="guess", step=1, line="a"); t.vote("p", "'s", source="guess", step=2, line="b")
+    assert t.char("p") == "'s"  # a 2-character tile is voted as one token
+
+
+def test_blanks_shows_unknown_glyphs_as_underscores_and_flags_a_row_the_blanks_dominate():
+    t = Letters()
+    for c in "HELO ": [t.vote(f"g{c}", c, source="guess", step=s) for s in (1, 2)]
+    row = [f"g{c}" for c in "HELLO"]; row[2] = "gX"
+    fill, hard = t.blanks([row + ["g "] * 15])
+    assert fill == [("HE_LO", ["gX"])] and not hard
+    row2 = ["gX", "gY", "gZ", "gH", "gE"] + ["g "] * 15  # 3 unknown glyphs against 2 known characters
+    assert t.blanks([row2]) == ([], True)

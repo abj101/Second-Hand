@@ -12,10 +12,13 @@ class Scenario:
 
 
 SCENARIOS = [
-    Scenario("s1_bedroom", "m1_r39_boot/checkpoint/000040/pyboy.state",
-             "Leave the house.", {"map": 0}, 25),
+    Scenario("s0_boot", "", "Make progress in the game.", {"map": 38, "map_h_gt": 0}, 30),  # state "": power-on, then run._boot; success: the first world screen (a map is loaded)
+    Scenario("s1_bedroom", "bench_states/first_world.state",  # made by scripts/make_bedroom_state.py from v3_ladder_fixm_s1
+             "Make progress in the game.", {"map": 37}, 50),
     Scenario("s2_house_to_lab", "m1_r38_boot/checkpoint/000095/pyboy.state",
              "Mom said: PROF. OAK, next door, is looking for you.", {"map": 40}, 40),
+    Scenario("s2b_downstairs", "m1_r38_boot/checkpoint/000095/pyboy.state",
+             "Make progress in the game.", {"map": 40}, 60),
     Scenario("s3_town_to_lab", "m1_r39_boot/checkpoint/000060/pyboy.state",
              "Mom said: PROF. OAK, next door, is looking for you.", {"map": 40}, 35),
     Scenario("s4_pick_starter", "m1_r39_boot/checkpoint/000100/pyboy.state",
@@ -37,6 +40,7 @@ BY_ID = {s.id: s for s in SCENARIOS}
 def succeeded(truth: dict, spec: dict) -> bool:
     if "or_map" in spec and truth.get("map") == spec["or_map"]: return True
     if "map" in spec and truth.get("map") != spec["map"]: return False
+    if "map_h_gt" in spec and not truth.get("map_h", 0) > spec["map_h_gt"]: return False
     if "party_gt" in spec and not truth.get("party", 0) > spec["party_gt"]: return False
     if "y_le" in spec and not truth.get("y", 999) <= spec["y_le"]: return False
     if "battle" in spec and truth.get("battle") != spec["battle"]: return False

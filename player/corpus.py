@@ -20,8 +20,7 @@ from scripts.truth_pokered import MAP_NAMES, read, world  # noqa: F401  (MAP_NAM
 RUNS = Path(os.getenv("AVATAR_RUNS", "runs"))
 CORPUS = ("m1_r17_boot", "m1_r29_memory", "m1_r34_route", "m1_r35_heading",
           "m1_r36_boot", "m1_r37_boot", "m1_r38_boot", "m1_r39_boot")
-OUTDOOR = ("m1_r29_memory", "m1_r34_route", "m1_r35_heading", "m1_r39_boot")
-PRESS_FRAMES = 16  # agent.skills.Ctx.move_frames, also stored as "move_frames" in every harness.json
+PRESS_FRAMES = 16  # the old loop's move_frames, also stored as "move_frames" in every harness.json
 
 
 @dataclass

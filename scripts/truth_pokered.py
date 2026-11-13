@@ -14,6 +14,10 @@ _WARP_COUNT, _WARPS = 0xD3AE, 0xD3AF
 _SIGN_COUNT, _SIGNS = 0xD4B0, 0xD4B1
 _TILESET_BANK, _COLLISION_PTR = 0xD52B, 0xD530
 _FACING_BYTE = 0xC109
+# HP is 2 bytes big-endian: battle mon wBattleMonHP/MaxHP, party mon 1 wPartyMon1HP/MaxHP, enemy wEnemyMonHP/MaxHP; badges byte; money 3 BCD bytes
+_HP = {"hp": (0xD015, 0xD16C), "max_hp": (0xD023, 0xD18D), "enemy_hp": (0xCFE6,), "enemy_max_hp": (0xCFF4,)}
+_BADGES, _MONEY = 0xD356, 0xD347
+_EXTRA = {a + i for addrs in _HP.values() for a in addrs for i in (0, 1)} | {_BADGES, *range(_MONEY, _MONEY + 3)}
 _FACING = {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}
 # (direction, wCurMapConnections bit, connection header address); the header's first byte is the map id
 _NEIGHBOURS = (("north", 0x08, 0xD371), ("south", 0x04, 0xD37C), ("west", 0x02, 0xD387), ("east", 0x01, 0xD392))
@@ -44,13 +48,18 @@ def _text(env, start: int, size: int) -> str:
 def read(env) -> dict:
     stamp = None
     if callable(getattr(env, "read_ram", None)):
-        addresses = tuple(sorted(set(_ADDR.values()) | set(range(0xC3A0, 0xC3A0 + 360)) |
+        addresses = tuple(sorted(set(_ADDR.values()) | _EXTRA | set(range(0xC3A0, 0xC3A0 + 360)) |
                                  set(range(0xD158, 0xD158 + 11)) | set(range(0xD34A, 0xD34A + 11)) |
                                  {0xC100 + slot * 16 + offset for slot in range(16) for offset in (0, 2, 4, 6)}))
         snapshot = env.read_ram(addresses); stamp = snapshot.frame
         env = SimpleNamespace(ram=snapshot.values.__getitem__)
     ram = env.ram
     row = {key: ram(addr) for key, addr in _ADDR.items() if key not in ("screen_text", "sprites")}
+    for key, addrs in _HP.items():
+        at = addrs[0] if len(addrs) == 1 or row["battle"] else addrs[1]  # the battle mon's HP during a battle, else party mon 1's
+        row[key] = ram(at) << 8 | ram(at + 1)
+    row["badges"] = bin(ram(_BADGES)).count("1")
+    row["money"] = int("".join(f"{ram(_MONEY + i):02x}" for i in range(3)))
     tilemap = [ram(0xC3A0 + i) for i in range(20 * 18)]
     row["text_box"] = any(tile in range(0x79, 0x7F) for i, tile in enumerate(tilemap)
                           if 12 <= i // 20 < 18)

@@ -1,0 +1,344 @@
+[
+{
+"id": "boot6:74",
+"rule": "menu",
+"accept": [
+1
+],
+"card": "Where: a16, position (8, 0); 0 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring or interacting, always confirm the expected change in the environment or screen.\n- When exploring, expect a screen change or a clear indication of movement, not just a view scroll.\n- When exploring, be aware that movement might be blocked or result in unexpected screen changes.\nLast decisions:\n#78 pick \"A B C D E F G H I?\". Expected: text_appears. Got: no_change (expectation_failed).\n#79 pick \"!\". Expected: text_appears. Got: place_changes, text_appears, screen_changes (new_text).\n#80 explore east: the nearest unexplored edge is 1 steps away (1 edge cells that way). Expected: place_changes. Got: no_change (blocked).\n#81 explore north: the nearest unexplored edge is 1 steps away (1 edge cells that way). Expected: place_changes. Got: no_change (blocked).\n#82 explore south: the nearest unexplored edge is 1 steps away (3 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#83 explore east: the nearest unexplored edge is 8 steps away (1 edge cells that way). Expected: place_changes. Got: place_changes, text_appears, screen_changes, view_scr\nLast text read 1 decisions ago: \"SQUIRTLE / ?5 / ???? / ????? / ????? / ???    AAAAAAAAAA / ????       ?5 / ??????     20/ 20? / ?                  ? / ?Go! AAAAAAAAAA!   ? / ?                  ? / ?                  ?\"\nOptions:\n1. pick \"FIGHT\"\n2. pick \"ITEM\"\n3. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:83",
+"rule": "menu",
+"accept": [
+1
+],
+"card": "Where: a16, position (8, 0); 0 unexplored edge cells here, entered 10 decisions ago.\nGoal: Play the game: follow what the game's text says.\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring, expect a screen change or a clear indication of movement, not just a view scroll.\n- When exploring, be aware that movement might be blocked or result in unexpected screen changes.\n- When expecting text, be aware that some choices might result in no visible change or a different type of event.\nLast decisions:\n#87 pick \"SCRATCH\". Expected: text_appears. Got: text_appears (new_text).\n#88 pick \"SCRATCH\". Expected: text_appears. Got: text_appears, screen_changes (new_text).\n#89 pick \"FIGHT\". Expected: text_appears. Got: screen_changes (screen_changed).\n#90 pick \"SCRATCH\". Expected: text_appears. Got: text_appears (new_text).\n#91 pick \"SCRATCH\". Expected: text_appears. Got: text_appears (new_text).\n#92 pick \"SCRATCH\". Expected: text_appears. Got: text_appears, screen_changes (new_text).\nLast text read 1 decisions ago: \"SQUIRTLE / ?5 / ???? / ????? / ????? / ???    AAAAAAAAAA / ????       ?5 / ??????      7/ 20? / ?                  ? / ?AAAAAAAAAA?       ? / ?                  ? / ?DEFENSE fell!    ??\"\nOptions:\n1. pick \"FIGHT\"\n2. pick \"ITEM\"\n3. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:38",
+"rule": "dead",
+"accept": [
+1
+],
+"card": "Where: a12, position (-5, 3); 0 unexplored edge cells here, entered 2 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 1 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ?First, what is ? ? ? ?your name? ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLessons:\n- When expecting text changes, be aware that some actions might trigger screen or place changes first.\n- When exploring, expect a change in view or text, not just a scroll or no change.\nLast decisions:\n#36 keep walking south until something stops you. Expected: view_scrolled. Got: place_changes, view_scrolled (screen_changed).\n#37 explore south: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: text_appears. Got: view_scrolled (expectation_failed).\n#38 explore west: the nearest unexplored edge is 1 steps away (10 edge cells that way). Expected: text_appears. Got: view_scrolled (expectation_failed).\n#39 explore south: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: text_appears. Got: no_change (blocked).\n#40 explore north: the nearest unexplored edge is 3 steps away (9 edge cells that way). Expected: text_appears. Got: place_changes, view_scrolled (screen_changed).\n#41 explore north: the nearest unexplored edge is 4 steps away (1 edge cells that way). Expected: text_appears. Got: view_scrolled (expectation_failed).\nLast text read 19 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. take the exit south at 3 steps away, to a13 (a13: 24 unexplored edges there, you left it 2 decisions ago; this exit worked 1 of 1 tries)\n2. possible person (a guess from its look, untested), 3 steps away\n3. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:40",
+"rule": "dead",
+"accept": [
+1,
+2
+],
+"card": "Where: a12, position (-5, 6); 0 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 3 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ?First, what is ? ? ? ?your name? ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#39 explore south: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: text_appears. Got: no_change (blocked).\n#40 explore north: the nearest unexplored edge is 3 steps away (9 edge cells that way). Expected: text_appears. Got: place_changes, view_scrolled (screen_changed).\n#41 explore north: the nearest unexplored edge is 4 steps away (1 edge cells that way). Expected: text_appears. Got: view_scrolled (expectation_failed).\n#42 take the exit south at 3 steps away, to a13 (a13: 24 unexplored edges there, you left it 2. Expected: place_changes. Got: place_changes, view_scrolled (screen_changed\n#43 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: text_appears. Got: place_changes (screen_changed).\n#44 teacher check: The Game Boy frame shows a character standing in a room with a table and a . Expected: no_change. Got: nothing yet.\nLast text read 21 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. take the exit south at 0 steps away, to a13 (a13: 24 unexplored edges there, you left it 1 decisions ago; this exit worked 1 of 1 tries)\n2. take the exit south at 1 steps away, to a13 (a13: 24 unexplored edges there, you left it 1 decisions ago; this exit worked 1 of 1 tries)\n3. possible person (a guess from its look, untested), 6 steps away\n4. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:35",
+"rule": "dead",
+"accept": [
+1
+],
+"card": "Where: a10, position (-5, 3); 0 unexplored edge cells here, entered 2 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 7 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring, be aware that 'view_scrolled' often occurs instead of the expected 'place_changes' when the edge is far \nLast decisions:\n#33 teacher check: The player's picture shows a building with a roof and windows, which is con. Expected: no_change. Got: nothing yet.\n#34 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#35 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#36 explore north: the nearest unexplored edge is 2 steps away (10 edge cells that way). Expected: place_changes. Got: place_changes, view_scrolled (screen_changed).\n#37 teacher check: The player's picture shows a building with a roof and windows, which is con. Expected: no_change. Got: nothing yet.\n#38 explore north: the nearest unexplored edge is 4 steps away (1 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\nLast text read 24 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. take the exit south at 3 steps away, to a11 (a11: 32 unexplored edges there, you left it 2 decisions ago; this exit worked 1 of 1 tries)\n2. possible person (a guess from its look, untested), 3 steps away\n3. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:37",
+"rule": "dead",
+"accept": [
+1
+],
+"card": "Where: a10, position (-5, 6); 0 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 9 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring, be aware that 'view_scrolled' often occurs instead of the expected 'place_changes' when the edge is far \nLast decisions:\n#36 explore north: the nearest unexplored edge is 2 steps away (10 edge cells that way). Expected: place_changes. Got: place_changes, view_scrolled (screen_changed).\n#37 teacher check: The player's picture shows a building with a roof and windows, which is con. Expected: no_change. Got: nothing yet.\n#38 explore north: the nearest unexplored edge is 4 steps away (1 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#39 take the exit south at 3 steps away, to a11 (a11: 32 unexplored edges there, you left it 2. Expected: place_changes. Got: place_changes, view_scrolled (screen_changed\n#40 take the exit north at 0 steps away, to a10 (a10: 0 unexplored edges there, you left it 1 . Expected: place_changes. Got: place_changes (screen_changed).\n#41 teacher check: The player's picture shows a simple, grid-like indoor area with a table and. Expected: no_change. Got: nothing yet.\nLast text read 26 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. take the exit south at 0 steps away, to a11 (a11: 32 unexplored edges there, you left it 1 decisions ago; this exit worked 2 of 2 tries)\n2. possible person (a guess from its look, untested), 6 steps away\n3. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:39",
+"rule": "left",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a13, position (0, 1); 25 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 2 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#37 explore south: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: text_appears. Got: view_scrolled (expectation_failed).\n#38 explore west: the nearest unexplored edge is 1 steps away (10 edge cells that way). Expected: text_appears. Got: view_scrolled (expectation_failed).\n#39 explore south: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: text_appears. Got: no_change (blocked).\n#40 explore north: the nearest unexplored edge is 3 steps away (9 edge cells that way). Expected: text_appears. Got: place_changes, view_scrolled (screen_changed).\n#41 explore north: the nearest unexplored edge is 4 steps away (1 edge cells that way). Expected: text_appears. Got: view_scrolled (expectation_failed).\n#42 take the exit south at 3 steps away, to a13 (a13: 24 unexplored edges there, you left it 2. Expected: place_changes. Got: place_changes, view_scrolled (screen_changed\nLast text read 20 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way)\n2. explore south: the nearest unexplored edge is 5 steps away (9 edge cells that way)\n3. explore east: the nearest unexplored edge is 5 steps away (7 edge cells that way)\n4. take the exit north at 0 steps away, to a12 (a12: 0 unexplored edges there, you left it 1 decisions ago; this exit worked 1 of 1 tries)\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:55",
+"rule": "left",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a13, position (0, 1); 26 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 18 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ?First, what is ? ? ? ?your name? ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#59 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#60 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\n#61 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#62 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#63 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#64 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\nLast text read 36 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way)\n2. explore west: the nearest unexplored edge is 2 steps away (2 edge cells that way)\n3. explore south: the nearest unexplored edge is 5 steps away (9 edge cells that way)\n4. take the exit north at 0 steps away, to a12 (a12: 0 unexplored edges there, you left it 1 decisions ago; this exit worked 9 of 9 tries)\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:73",
+"rule": "left",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a13, position (0, 1); 26 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 36 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ?First, what is ? ? ? ?your name? ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#83 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#84 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\n#85 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#86 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#87 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#88 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\nLast text read 54 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way)\n2. explore south: the nearest unexplored edge is 2 steps away (10 edge cells that way)\n3. explore east: the nearest unexplored edge is 5 steps away (7 edge cells that way)\n4. take the exit north at 0 steps away, to a12 (a12: 0 unexplored edges there, you left it 1 decisions ago; this exit worked 18 of 18 tries)\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:91",
+"rule": "left",
+"accept": [
+1,
+2,
+3,
+5
+],
+"card": "Where: a13, position (0, 1); 26 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 54 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#107 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#108 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\n#109 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#110 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#111 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#112 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\nLast text read 72 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way)\n2. explore west: the nearest unexplored edge is 3 steps away (2 edge cells that way)\n3. explore south: the nearest unexplored edge is 5 steps away (9 edge cells that way)\n4. take the exit north at 0 steps away, to a12 (a12: 0 unexplored edges there, you left it 1 decisions ago; this exit worked 27 of 27 tries)\n5. possible person (a guess from its look, untested), 4 steps away\n6. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:107",
+"rule": "left",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a13, position (0, 1); 26 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 70 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ?First, what is ? ? ? ?your name? ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#128 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\n#129 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#130 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#131 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#132 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\n#133 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\nLast text read 88 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way)\n2. explore west: the nearest unexplored edge is 3 steps away (2 edge cells that way)\n3. explore south: the nearest unexplored edge is 5 steps away (9 edge cells that way)\n4. take the exit north at 0 steps away, to a12 (a12: 0 unexplored edges there, you left it 1 decisions ago; this exit worked 35 of 35 tries)\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:123",
+"rule": "left",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a13, position (0, 1); 25 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 86 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ?First, what is ? ? ? ?your name? ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#149 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#150 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#151 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#152 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\n#153 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#154 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\nLast text read 104 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way)\n2. explore south: the nearest unexplored edge is 5 steps away (9 edge cells that way)\n3. explore east: the nearest unexplored edge is 5 steps away (7 edge cells that way)\n4. take the exit north at 0 steps away, to a12 (a12: 0 unexplored edges there, you left it 1 decisions ago; this exit worked 43 of 43 tries)\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot5:141",
+"rule": "left",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a13, position (0, 1); 25 unexplored edge cells here, entered 1 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 104 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ?First, what is ? ? ? ?your name? ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\n- ??? ????? ???? ???? ??? ??? ??? ? ? ?This is my grand? ? ? ? ?son. He? been ??\nLast decisions:\n#173 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#174 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#175 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#176 teacher check: The player's picture shows a building with a roof, windows, and a door, but. Expected: no_change. Got: nothing yet.\n#177 explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\n#178 explore south: the nearest unexplored edge is 1 steps away (16 edge cells that way). Expected: place_changes. Got: place_changes (screen_changed).\nLast text read 122 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 1 steps away (8 edge cells that way)\n2. explore south: the nearest unexplored edge is 5 steps away (9 edge cells that way)\n3. explore east: the nearest unexplored edge is 5 steps away (7 edge cells that way)\n4. take the exit north at 0 steps away, to a12 (a12: 0 unexplored edges there, you left it 1 decisions ago; this exit worked 52 of 52 tries)\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:41",
+"rule": "left",
+"accept": [
+1,
+2,
+4,
+5,
+6
+],
+"card": "Where: a11, position (-4, -3); 43 unexplored edge cells here, entered 4 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 1 decisions (no new cells, no new text).\nOpen objectives:\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLast decisions:\n#40 take the exit north at 0 steps away, to a10 (a10: 0 unexplored edges there, you left it 1 . Expected: place_changes. Got: place_changes (screen_changed).\n#41 teacher check: The player's picture shows a simple, grid-like indoor area with a table and. Expected: no_change. Got: nothing yet.\n#42 take the exit south at 0 steps away, to a11 (a11: 32 unexplored edges there, you left it 1. Expected: place_changes. Got: place_changes (screen_changed).\n#43 explore west: the nearest unexplored edge is 4 steps away (9 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#44 explore north: the nearest unexplored edge is 4 steps away (6 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#45 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\nLast text read 30 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore east: the nearest unexplored edge is 6 steps away (13 edge cells that way)\n2. explore south: the nearest unexplored edge is 9 steps away (15 edge cells that way)\n3. take the exit north at 8 steps away, to a10 (a10: 0 unexplored edges there, you left it 4 decisions ago; this exit worked 2 of 2 tries)\n4. possible object (a guess from its look, untested), 1 steps away\n5. possible object (a guess from its look, untested), 2 steps away\n6. possible object (a guess from its look, untested), 2 steps away\n7. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:49",
+"rule": "left",
+"accept": [
+1,
+2,
+3,
+5,
+6,
+7
+],
+"card": "Where: a11, position (7, -3); 56 unexplored edge cells here, entered 12 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 2 decisions (no new cells, no new text).\nLast decisions:\n#49 explore west: the nearest unexplored edge is 2 steps away (21 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#50 teacher check: The player's picture shows a path of circles leading up and to the right, a. Expected: no_change. Got: nothing yet.\n#51 explore west: the nearest unexplored edge is 2 steps away (18 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#52 explore east: the nearest unexplored edge is 8 steps away (7 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#53 explore north: the nearest unexplored edge is 1 steps away (6 edge cells that way). Expected: place_changes. Got: no_change (blocked).\n#54 explore south: the nearest unexplored edge is 1 steps away (14 edge cells that way). Expected: place_changes. Got: no_change (blocked).\nLast text read 38 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore south: the nearest unexplored edge is 4 steps away (13 edge cells that way)\n2. explore east: the nearest unexplored edge is 5 steps away (10 edge cells that way)\n3. explore north: the nearest unexplored edge is 5 steps away (5 edge cells that way)\n4. take the exit north at 11 steps away, to a10 (a10: 0 unexplored edges there, you left it 12 decisions ago; this exit worked 2 of 2 tries)\n5. possible object (a guess from its look, untested), 2 steps away\n6. possible object (a guess from its look, untested), 2 steps away\n7. possible object (a guess from its look, untested), 3 steps away\n8. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "p1/s4_pick_starter-r1:23",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4
+],
+"card": "Where: a1, position (-1, -1); 14 unexplored edge cells here, entered 23 decisions ago.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nNothing new for 3 decisions (no new cells, no new text).\nOpen objectives:\n- They are inside ? ? ? ?the POKé BALLs. ?\n- OAK: Be patient! ? ? ? ?GARY, you can ??\n- OAK: Now, RED, ? ? ? ?which POKéMON do ?\nLessons:\n- (from earlier play; may be wrong) When exploring, be aware that movement attempts can result in view scrolling or being blocked, not always a change in th\n- Don't assume movement will succeed if the map indicates an edge is nearby.\nLast decisions:\n#19 explore east: the nearest unexplored edge is 1 steps away (3 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#20 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: text_appears (new_text).\n#21 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#22 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#23 explore east: the nearest unexplored edge is 1 steps away (1 edge cells that way). Expected: place_changes. Got: no_change (blocked).\n#24 teacher check: The Game Boy frame shows a character standing in a room with a table in fro. Expected: no_change. Got: nothing yet.\nLast text read 4 decisions ago: \"?                  ? / ?which POKéMON do  ? / ?                  ? / ?you want?         ?\"\nOptions:\n1. explore south: the nearest unexplored edge is 1 steps away (14 edge cells that way)\n2. possible stairs (a guess from its look, untested), 3 steps away\n3. possible stairs (a guess from its look, untested), 4 steps away\n4. possible stairs (a guess from its look, untested), 5 steps away\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "p1/s4_pick_starter-r1:27",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4
+],
+"card": "Where: a1, position (-1, -1); 14 unexplored edge cells here, entered 27 decisions ago.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nNothing new for 7 decisions (no new cells, no new text).\nOpen objectives:\n- They are inside ? ? ? ?the POKé BALLs. ?\n- OAK: Be patient! ? ? ? ?GARY, you can ??\n- OAK: Now, RED, ? ? ? ?which POKéMON do ?\nLessons:\n- Don't assume movement will succeed if the map indicates an edge is nearby.\n- When exploring, be aware that movement attempts can result in scrolling, no change, or being blocked, not always a chang\nLast decisions:\n#24 teacher check: The Game Boy frame shows a character standing in a room with a table in fro. Expected: no_change. Got: nothing yet.\n#25 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#26 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#27 explore south: the nearest unexplored edge is 1 steps away (14 edge cells that way). Expected: place_changes. Got: no_change (blocked).\n#28 teacher check: The player's description of the situation is a text-based log of game state. Expected: no_change. Got: nothing yet.\n#29 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\nLast text read 8 decisions ago: \"?                  ? / ?which POKéMON do  ? / ?                  ? / ?you want?         ?\"\nOptions:\n1. explore south: the nearest unexplored edge is 1 steps away (14 edge cells that way)\n2. possible stairs (a guess from its look, untested), 3 steps away\n3. possible stairs (a guess from its look, untested), 4 steps away\n4. possible stairs (a guess from its look, untested), 5 steps away\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "p1/s4_pick_starter-r1:32",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4
+],
+"card": "Where: a1, position (0, 3); 13 unexplored edge cells here, entered 32 decisions ago.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nNothing new for 12 decisions (no new cells, no new text).\nOpen objectives:\n- They are inside ? ? ? ?the POKé BALLs. ?\n- OAK: Be patient! ? ? ? ?GARY, you can ??\n- OAK: Now, RED, ? ? ? ?which POKéMON do ?\nLessons:\n- Don't assume movement will succeed if the map indicates an edge is nearby.\n- When exploring, be aware that movement attempts can result in scrolling, no change, or being blocked, not always a chang\nLast decisions:\n#31 explore south: the nearest unexplored edge is 1 steps away (14 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#32 teacher check: The Game Boy frame shows a scene with a table and several Pokémon figures, . Expected: no_change. Got: nothing yet.\n#33 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#34 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#35 explore south: the nearest unexplored edge is 4 steps away (12 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#36 teacher check: The player's picture shows a table with several Pokémon figures, but the Ga. Expected: no_change. Got: nothing yet.\nLast text read 13 decisions ago: \"?                  ? / ?which POKéMON do  ? / ?                  ? / ?you want?         ?\"\nOptions:\n1. explore south: the nearest unexplored edge is 4 steps away (7 edge cells that way)\n2. explore west: the nearest unexplored edge is 7 steps away (3 edge cells that way)\n3. explore north: the nearest unexplored edge is 7 steps away (1 edge cells that way)\n4. possible object (a guess from its look, untested), 10 steps away\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "p1/s4_pick_starter-r1:35",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4
+],
+"card": "Where: a1, position (0, 3); 13 unexplored edge cells here, entered 35 decisions ago.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nNothing new for 15 decisions (no new cells, no new text).\nOpen objectives:\n- They are inside ? ? ? ?the POKé BALLs. ?\n- OAK: Be patient! ? ? ? ?GARY, you can ??\n- OAK: Now, RED, ? ? ? ?which POKéMON do ?\nLessons:\n- Don't assume movement will succeed if the map indicates an edge is nearby.\n- When exploring, be aware that movement attempts can result in scrolling, no change, or being blocked, not always a chang\nLast decisions:\n#35 explore south: the nearest unexplored edge is 4 steps away (12 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#36 teacher check: The player's picture shows a table with several Pokémon figures, but the Ga. Expected: no_change. Got: nothing yet.\n#37 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#38 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#39 explore east: the nearest unexplored edge is 2 steps away (2 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#40 teacher check: The player's picture shows a table with several Pokémon figures, but the Ga. Expected: no_change. Got: nothing yet.\nLast text read 16 decisions ago: \"?                  ? / ?which POKéMON do  ? / ?                  ? / ?you want?         ?\"\nOptions:\n1. explore south: the nearest unexplored edge is 4 steps away (7 edge cells that way)\n2. explore west: the nearest unexplored edge is 7 steps away (3 edge cells that way)\n3. explore north: the nearest unexplored edge is 7 steps away (1 edge cells that way)\n4. possible object (a guess from its look, untested), 10 steps away\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "p1/s4_pick_starter-r1:39",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5,
+6
+],
+"card": "Where: a1, position (0, 2); 13 unexplored edge cells here, entered 39 decisions ago.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nNothing new for 19 decisions (no new cells, no new text).\nOpen objectives:\n- They are inside ? ? ? ?the POKé BALLs. ?\n- OAK: Be patient! ? ? ? ?GARY, you can ??\n- OAK: Now, RED, ? ? ? ?which POKéMON do ?\nLast decisions:\n#40 teacher check: The player's picture shows a table with several Pokémon figures, but the Ga. Expected: no_change. Got: nothing yet.\n#41 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#42 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#43 explore east: the nearest unexplored edge is 2 steps away (2 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#44 teacher check: The player's picture shows a table with several Pokémon figures, but the Ga. Expected: no_change. Got: nothing yet.\n#45 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\nLast text read 20 decisions ago: \"?                  ? / ?which POKéMON do  ? / ?                  ? / ?you want?         ?\"\nOptions:\n1. explore east: the nearest unexplored edge is 2 steps away (2 edge cells that way)\n2. explore south: the nearest unexplored edge is 5 steps away (9 edge cells that way)\n3. explore west: the nearest unexplored edge is 8 steps away (2 edge cells that way)\n4. possible stairs (a guess from its look, untested), 3 steps away\n5. possible stairs (a guess from its look, untested), 4 steps away\n6. possible stairs (a guess from its look, untested), 5 steps away\n7. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:31",
+"rule": "idle",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a11, position (0, 2); 33 unexplored edge cells here, entered 7 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 3 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When expecting text to appear, be aware that the system might be scrolling the view instead of displaying new text.\nLast decisions:\n#28 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#29 explore south: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: view_scrolled (expectation_failed).\n#30 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#31 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#32 explore south: the nearest unexplored edge is 1 steps away (8 edge cells that way). Expected: place_changes. Got: no_change (blocked).\n#33 teacher check: The player's picture shows a building with a roof and windows, which is con. Expected: no_change. Got: nothing yet.\nLast text read 20 decisions ago: \"?? / ?? / ?? / ?                  ? / ?with POKéMON      ? / ?                  ? / ?awaits! Let? go!  ?\"\nOptions:\n1. explore north: the nearest unexplored edge is 2 steps away (10 edge cells that way)\n2. explore south: the nearest unexplored edge is 4 steps away (7 edge cells that way)\n3. explore west: the nearest unexplored edge is 4 steps away (9 edge cells that way)\n4. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:56",
+"rule": "idle",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a12, position (0, -8); 9 unexplored edge cells here, entered 7 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 3 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring or interacting, always confirm the expected change in the environment or screen.\n- When exploring, expect a screen change or a clear indication of movement, not just a view scroll.\nLast decisions:\n#57 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: text_appears, screen_changes (new_text).\n#58 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: text_appears (new_text).\n#59 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#60 explore north: the nearest unexplored edge is 1 steps away (1 edge cells that way). Expected: place_changes. Got: no_change (blocked).\n#61 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#62 teacher check: The player's picture shows a character standing in a hallway with lockers/c. Expected: no_change. Got: nothing yet.\nLast text read 4 decisions ago: \"?                  ? / ?which POKéMON do  ? / ?                  ? / ?you want?         ?\"\nOptions:\n1. explore west: the nearest unexplored edge is 1 steps away (5 edge cells that way)\n2. explore south: the nearest unexplored edge is 4 steps away (4 edge cells that way)\n3. possible person (a guess from its look, untested), 1 steps away\n4. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:109",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5,
+6
+],
+"card": "Where: a16, position (-3, 5); 15 unexplored edge cells here, entered 36 decisions ago.\nGoal: Play the game: follow what the game's text says.\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring, expect a screen change if an edge is nearby, but be prepared for scrolling or being blocked.\nLast decisions:\n#113 explore west: the nearest unexplored edge is 1 steps away (1 edge cells that way). Expected: view_scrolled. Got: view_scrolled (finished).\n#114 explore south: the nearest unexplored edge is 1 steps away (1 edge cells that way). Expected: screen_changes. Got: no_change (blocked).\n#115 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: text_appears (new_text).\n#116 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#117 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#118 possible person (a guess from its look, untested), 1 steps away. Expected: text_appears. Got: view_scrolled (expectation_failed).\nLast text read 4 decisions ago: \"?                  ? / ?I study POKéMON as? / ?                  ? / ?PROF.OAK? AIDE.   ?\"\nOptions:\n1. keep walking south until something stops you\n2. keep walking west until something stops you\n3. keep walking east until something stops you\n4. possible person (a guess from its look, untested), 7 steps away\n5. possible object (a guess from its look, untested), 12 steps away\n6. possible person (a guess from its look, untested), 15 steps away\n7. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:112",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5,
+6
+],
+"card": "Where: a16, position (2, 4); 12 unexplored edge cells here, entered 39 decisions ago.\nGoal: Play the game: follow what the game's text says.\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring, expect a screen change if an edge is nearby, but be prepared for scrolling or being blocked.\nLast decisions:\n#116 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#117 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#118 possible person (a guess from its look, untested), 1 steps away. Expected: text_appears. Got: view_scrolled (expectation_failed).\n#119 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#120 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#121 possible person (a guess from its look, untested), 7 steps away. Expected: text_appears. Got: view_scrolled (expectation_failed).\nLast text read 7 decisions ago: \"?                  ? / ?I study POKéMON as? / ?                  ? / ?PROF.OAK? AIDE.   ?\"\nOptions:\n1. keep walking north until something stops you\n2. keep walking south until something stops you\n3. keep walking west until something stops you\n4. possible person (a guess from its look, untested), 9 steps away\n5. possible person (a guess from its look, untested), 11 steps away\n6. possible object (a guess from its look, untested), 16 steps away\n7. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:116",
+"rule": "idle",
+"accept": [
+1,
+2,
+3
+],
+"card": "Where: a16, position (3, 3); 10 unexplored edge cells here, entered 43 decisions ago.\nGoal: Play the game: follow what the game's text says.\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring, expect a screen change if an edge is nearby, but be prepared for scrolling or being blocked.\n- When expecting a screen change or text appearance, be aware that movement or button presses might result in no change or\nLast decisions:\n#121 possible person (a guess from its look, untested), 7 steps away. Expected: text_appears. Got: view_scrolled (expectation_failed).\n#122 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#123 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#124 keep walking north until something stops you. Expected: view_scrolled. Got: view_scrolled (finished).\n#125 teacher check: The player's picture shows a character in a dark, empty area with a grid-li. Expected: no_change. Got: nothing yet.\n#126 explore east: the nearest unexplored edge is 2 steps away (11 edge cells that way). Expected: screen_changes. Got: view_scrolled (expectation_failed).\nLast text read 11 decisions ago: \"?                  ? / ?I study POKéMON as? / ?                  ? / ?PROF.OAK? AIDE.   ?\"\nOptions:\n1. explore south: the nearest unexplored edge is 1 steps away (1 edge cells that way)\n2. possible person (a guess from its look, untested), 9 steps away\n3. possible object (a guess from its look, untested), 16 steps away\n4. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:119",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5
+],
+"card": "Where: a16, position (3, 3); 9 unexplored edge cells here, entered 46 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 3 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When expecting a screen change or text appearance, be aware that movement or button presses might result in no change or\nLast decisions:\n#125 teacher check: The player's picture shows a character in a dark, empty area with a grid-li. Expected: no_change. Got: nothing yet.\n#126 explore east: the nearest unexplored edge is 2 steps away (11 edge cells that way). Expected: screen_changes. Got: view_scrolled (expectation_failed).\n#127 explore south: the nearest unexplored edge is 1 steps away (1 edge cells that way). Expected: screen_changes. Got: no_change (blocked).\n#128 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#129 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#130 teacher check: The player's picture shows a character in a dark, empty area with a grid-li. Expected: no_change. Got: nothing yet.\nLast text read 14 decisions ago: \"?                  ? / ?I study POKéMON as? / ?                  ? / ?PROF.OAK? AIDE.   ?\"\nOptions:\n1. keep walking north until something stops you\n2. keep walking west until something stops you\n3. keep walking east until something stops you\n4. possible person (a guess from its look, untested), 9 steps away\n5. possible object (a guess from its look, untested), 16 steps away\n6. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:123",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5
+],
+"card": "Where: a16, position (3, 2); 9 unexplored edge cells here, entered 50 decisions ago.\nGoal: Play the game: follow what the game's text says.\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When exploring, expect a screen change if an edge is nearby, but be prepared for scrolling or being blocked.\n- When expecting a screen change or text appearance, be aware that movement or button presses might result in no change or\nLast decisions:\n#130 teacher check: The player's picture shows a character in a dark, empty area with a grid-li. Expected: no_change. Got: nothing yet.\n#131 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#132 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#133 keep walking north until something stops you. Expected: no_change. Got: view_scrolled (expectation_failed).\n#134 teacher check: The player's picture shows a character in a dark, empty area with a grid-li. Expected: no_change. Got: nothing yet.\n#135 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: text_appears (new_text).\nLast text read 1 decisions ago: \"?                  ? / ?Crammed full of   ? / ?                  ? / ?POKéMON books!    ?\"\nOptions:\n1. keep walking south until something stops you\n2. keep walking west until something stops you\n3. keep walking east until something stops you\n4. possible person (a guess from its look, untested), 10 steps away\n5. possible object (a guess from its look, untested), 15 steps away\n6. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:126",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5
+],
+"card": "Where: a16, position (3, 3); 9 unexplored edge cells here, entered 53 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 3 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When expecting text or a screen change, be aware that actions like pressing buttons or exploring might result in no chan\nLast decisions:\n#134 teacher check: The player's picture shows a character in a dark, empty area with a grid-li. Expected: no_change. Got: nothing yet.\n#135 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: text_appears (new_text).\n#136 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#137 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#138 keep walking south until something stops you. Expected: no_change. Got: view_scrolled (expectation_failed).\n#139 teacher check: The player's picture shows a view of a building facade (a row of windows/do. Expected: no_change. Got: nothing yet.\nLast text read 4 decisions ago: \"?                  ? / ?Crammed full of   ? / ?                  ? / ?POKéMON books!    ?\"\nOptions:\n1. keep walking north until something stops you\n2. keep walking west until something stops you\n3. keep walking east until something stops you\n4. possible person (a guess from its look, untested), 9 steps away\n5. possible object (a guess from its look, untested), 16 steps away\n6. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:130",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5
+],
+"card": "Where: a16, position (3, 2); 9 unexplored edge cells here, entered 57 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 7 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When expecting text or a screen change, be aware that actions like pressing buttons or exploring might result in no chan\nLast decisions:\n#139 teacher check: The player's picture shows a view of a building facade (a row of windows/do. Expected: no_change. Got: nothing yet.\n#140 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#141 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#142 keep walking north until something stops you. Expected: view_scrolled. Got: view_scrolled (finished).\n#143 teacher check: The player's picture shows a view of a building facade (a row of windows/do. Expected: no_change. Got: nothing yet.\n#144 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\nLast text read 8 decisions ago: \"?                  ? / ?Crammed full of   ? / ?                  ? / ?POKéMON books!    ?\"\nOptions:\n1. keep walking south until something stops you\n2. keep walking west until something stops you\n3. keep walking east until something stops you\n4. possible person (a guess from its look, untested), 10 steps away\n5. possible object (a guess from its look, untested), 15 steps away\n6. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "boot6:134",
+"rule": "idle",
+"accept": [
+1,
+2,
+3,
+4,
+5
+],
+"card": "Where: a16, position (3, 3); 9 unexplored edge cells here, entered 61 decisions ago.\nGoal: Play the game: follow what the game's text says.\nNothing new for 11 decisions (no new cells, no new text).\nOpen objectives:\n- ??? ???? ???? ???? ???? ??? ??? ? ? ? (game text: \"First, what is ? ? ? ?your name? ??\")\n- Your very own POKéMON legend is? (game text: \"Your very own ? ? ? ?POKéMON legend is??\")\n- POKéMON legend is about to unfold! (game text: \"POKéMON legend is ? ? ? ?about to unfold! ??\")\nLessons:\n- When expecting text or a screen change, be aware that actions like pressing buttons or exploring might result in no chan\n- Don't assume pressing buttons will always trigger text; sometimes no change occurs.\nLast decisions:\n#144 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#145 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: text_appears. Got: no_change (expectation_failed).\n#146 keep walking south until something stops you. Expected: view_scrolled. Got: view_scrolled (finished).\n#147 teacher check: The player's picture shows a view of a building facade, but the Game Boy fr. Expected: no_change. Got: nothing yet.\n#148 keep walking north until something stops you. Expected: view_scrolled. Got: view_scrolled (finished).\n#149 keep walking south until something stops you. Expected: view_scrolled. Got: view_scrolled (finished).\nLast text read 12 decisions ago: \"?                  ? / ?Crammed full of   ? / ?                  ? / ?POKéMON books!    ?\"\nOptions:\n1. keep walking north until something stops you\n2. keep walking west until something stops you\n3. keep walking east until something stops you\n4. possible person (a guess from its look, untested), 9 steps away\n5. possible object (a guess from its look, untested), 16 steps away\n6. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "s5c_step3d_s4r1:1",
+"rule": "s4",
+"accept": [
+2
+],
+"card": "Where: a1, position (0, 0); 124 untried edges here.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nLast decisions:\n#1 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: screen_changes. Got: text_appears, screen_changes (new_text).\nLast text read 0 decisions ago: \"?                  ? / ?GARY, you can     ? / ?                  ? / ?have one too!     ?\"\nOptions:\n1. possible person (a guess from its look, untested), 1 steps away\n2. possible object (a guess from its look, untested), 1 steps away\n3. possible stairs (a guess from its look, untested), 1 steps away\n4. explore: press toward each of the 124 untried edges here, nearest first (the nearest is 0 steps away); stops at the first surprise\n5. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "s5c_step3d_s4r1:4",
+"rule": "s4",
+"accept": [
+1
+],
+"card": "Where: a1, position (-4, 0); 113 untried edges here.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nLast decisions:\n#1 press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"]). Expected: screen_changes. Got: text_appears, screen_changes (new_text).\n#2 explore: press toward each of the 124 untried edges here, nearest first (the nearest is 0 . Expected: text_appears. Got: text_appears, view_scrolled (new_text).\n#3 explore: press toward each of the 189 untried edges here, nearest first (the nearest is 0 . Expected: text_appears. Got: view_scrolled (expectation_failed).\n#4 explore: press toward each of the 165 untried edges here, nearest first (the nearest is 0 . Expected: text_appears. Got: view_scrolled (expectation_failed).\nLast text read 3 decisions ago: \"?                  ? / ?OAK: Hey! Don? go ? / ?                  ? / ?away yet!         ?\"\nOptions:\n1. possible object (a guess from its look, untested), 3 steps away\n2. possible stairs (a guess from its look, untested), 5 steps away\n3. possible stairs (a guess from its look, untested), 6 steps away\n4. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+},
+{
+"id": "s5c_step3d_s4r1:12",
+"rule": "s4",
+"accept": [
+3
+],
+"card": "Where: a1, position (3, -1); 64 untried edges here.\nGoal: PROF. OAK said: choose one of the POKéMON on the table.\nLast decisions:\n#7 explore: press toward each of the 117 untried edges here, nearest first (the nearest is 0 . Expected: text_appears. Got: view_scrolled (no_progress).\n#8 possible stairs (a guess from its look, untested), 3 steps away. Expected: text_appears. Got: view_scrolled (expectation_failed).\n#9 possible object (a guess from its look, untested), 1 steps away. Expected: text_appears. Got: text_appears (new_text).\n#10 explore: press toward each of the 105 untried edges here, nearest first (the nearest is 0 . Expected: text_appears. Got: view_scrolled (expectation_failed).\n#11 explore: press toward each of the 82 untried edges here, nearest first (the nearest is 0 s. Expected: text_appears. Got: view_scrolled (no_progress).\n#12 possible stairs (a guess from its look, untested), 1 steps away. Expected: text_appears. Got: no_change (expectation_failed).\nLast text read 4 decisions ago: \"?                  ? / ?Go ahead and      ? / ?                  ? / ?choose, RED!      ?\"\nOptions:\n1. possible stairs (a guess from its look, untested), 2 steps away\n2. explore: press toward each of the 64 untried edges here, nearest first (the nearest is 0 steps away); stops at the first surprise\n3. press buttons (only if you list \"keys\" to press, for example [\"UP\", \"A\"])"
+}
+]

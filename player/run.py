@@ -1,6 +1,7 @@
 """The runner: observe, decide, act, journal, one decision at a time, writing the files the live viewer reads.
   python -m player.run --state PATH | --boot --run NAME [--decisions N] [--model TAG] [--live] [--goal TEXT]"""
 import argparse
+import difflib
 import json
 import os
 import shutil
@@ -14,13 +15,17 @@ from agent.model import Ollama
 from agent.observer import wait_settled
 from player import act, card, decide, teacher
 from player.journal import Journal
-from player.letters import Letters
+from player.letters import CURSORS, TOKENS, Letters
 from player.looks import LookTable
 from player.map import Map
-from player.review import Reviewer
+from player.records import Records
+from player.review import Reviewer, _garbled, _letters
 from player.senses import Senses
+from player.watch import Watchers, health
 
-MODEL, GPU_LIMIT_MB, STALLS, NONES = "gemma4:e4b-it-q4_K_M", 1536, 3, 3  # STALLS: wakes in a row before the teacher checks the card; NONES: invalid replies in a row that end the run
+MODEL, GPU_LIMIT_MB, NONES = "gemma4:e4b-it-q4_K_M", 1536, 3  # NONES: invalid replies in a row that end the run
+CAPTION_CELLS, ORDER_CAP = 20, 25  # cells an area needs before the teacher captions it; decisions one order may continue without the decider
+ORDER_ENDS = ("arrived", "surprise", "route_failed", "blocked", "no_progress", "low_health")  # the wakes that end a standing order (new text ends it outside a battle)
 
 
 @dataclass
@@ -28,8 +33,14 @@ class Sensed:
     env: object; senses: object; view: object; map: object; looks: object; letters: object; journal: object
     layouts: dict; texts: list; goal: str; step: int
     frame: object = None; asked: set = field(default_factory=set); unread: list = field(default_factory=list)
-    objectives: list = field(default_factory=list); lessons: list = field(default_factory=list)  # the reviewer's open objectives and shown lessons (the card reads them)
-    tried: set = field(default_factory=set)  # (area, cell) of guesses and talk targets already walked to once: not offered again
+    objectives: list = field(default_factory=list)  # the reviewer's live instruction leads (the card reads them)
+    reread: list = field(default_factory=list); fruitless: set = field(default_factory=set)  # (step, text) read again; unknown-glyph sets a read_text call taught nothing about
+    text_at: int = 0  # the decision the last text was read
+    confirms: dict = field(default_factory=dict)  # layout -> Counter of the confirm that changed a text-entry screen (START | last), the one tried first next time
+    text_places: list = field(default_factory=list)  # (text, area, cell, facing) of every new text read
+    order: object = None  # the standing order: a chosen destination carried on across decisions (card.Order)
+    records: object = None  # player.records.Records: the linked memory the card and the reviewer read
+    watch: object = None; readings: list = field(default_factory=list); status: str = ""  # the named readouts of the layout, and what they read on this frame
 
 
 def runs_dir(): return Path(os.getenv("AVATAR_RUNS", "runs"))
@@ -54,9 +65,17 @@ def open_model(tag, folder):
     return model
 
 
-def gpu_used_mb():
+MODEL_MB = 4900  # measured 2026-11-12 (5983 MB warm vs 1095 MB unloaded); re-measure if the model or context changes
+
+
+def gpu_used_mb(model=MODEL):
+    """GPU memory in use, not counting our own model kept warm by Ollama (reused by every run, so not 'busy')."""
     out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30).stdout
-    return max((int(x) for x in out.split()), default=0)
+    used = max((int(x) for x in out.split()), default=0)
+    try: loaded = subprocess.run(["ollama", "ps"], capture_output=True, text=True, timeout=30).stdout.splitlines()[1:]
+    except (OSError, subprocess.SubprocessError): loaded = []
+    names = [line.split()[0] for line in loaded if line.strip()]
+    return max(0, used - MODEL_MB) if names == [model] else used
 
 
 def _observe(s):
@@ -78,65 +97,131 @@ def _label(s, model):
     for look, kind in teacher.label_looks(model, tiles).items(): s.looks.set_label(look, kind, "guess", step=s.step)
 
 
-def _teach(s, model, wake, stalled):
-    """The teacher's turns after a wake: label new looks, read an unreadable text, check the card after three stalled wakes. Returns the checker's note or None."""
-    note = None
-    if s.unread:
-        frame, glyphs = s.unread[-1]; s.unread.clear()
-        said = teacher.read_text(model, frame)
+def _teach(s, model):
+    """The teacher's turn after a wake: the blanks of an unreadable text line are filled in from its text alone (a letter needs two agreeing votes from two different lines);
+    a line with as many unknown glyphs as known characters goes out as an image to read_text."""
+    if not s.unread: return
+    frame, glyphs, miss = s.unread[-1]; s.unread.clear()
+    fill, hard = s.letters.blanks(glyphs)
+    for line, unknown in fill:
+        if all(line in s.letters.lines[g] for g in unknown): continue  # this very line already voted
+        said = {}
+        for g, c in zip(unknown, teacher.fill_blank(model, line, len(unknown))): said.setdefault(g, set()).add(c)
+        for g, cs in said.items():
+            c = next(iter(cs))
+            if len(cs) == 1 and c not in CURSORS and (len(c) == 1 or c in TOKENS): s.letters.vote(g, c, source="guess", step=s.step, line=line)
+    if hard and miss not in s.fruitless:  # the same unknown glyphs already taught nothing: do not ask again
+        known, said = len(s.letters.confident()), teacher.read_text(model, frame)
         if said: s.letters.learn(glyphs, said, step=s.step, source="guess")
-    if stalled >= STALLS:
-        verdict = teacher.check(model, s.frame, card.card(s, card.options(s)))
-        if not verdict["agree"] and verdict["wrong"]: note = verdict["wrong"]
-    return note
+        if len(s.letters.confident()) <= known: s.fruitless.add(miss)
 
 
-def play(env, model, folder, *, goal, decisions, on_decision=None):
+def _caption(s, model):
+    """One teacher call per area with enough open-layout cells, kept as a guess on the area ('' when unanswered, so never asked twice)."""
+    area = s.map.areas.get(s.map.area)
+    if area and area.caption is None and len(area.cells) >= CAPTION_CELLS: area.caption = teacher.caption(model, s.frame)
+
+
+def _order(s, option, wake, order):
+    """The standing order after one decision: a destination option makes it (or renews it) unless the wake ends it; a menu pick or a repeat leaves it paused; anything else drops it."""
+    if option.kind in card.DEST:
+        ends = wake.kind in ORDER_ENDS or (wake.kind == "new_text" and health(s.readings, "enemy") is None)
+        return None if ends else order if order and order.option is option else card.Order(option, s.step)
+    return s.order if option.kind in ("pick", "repeat") else None
+
+
+STEP_BACK = 12  # decisions with nothing new before the reviewer is asked to step back (and every STEP_BACK after)
+
+
+def _snap(s, rv):
+    """What memory holds now, to tell what a decision added."""
+    return {"cells": sum(len(a.cells) for a in s.map.areas.values()), "areas": set(s.map.areas), "texts": len(s.texts), "closed": sum(l["status"] == "closed" and not l.get("evidence", {}).get("again") for l in rv.leads), "again": sum(bool(l.get("evidence", {}).get("again")) for l in rv.leads),
+            "readings": sorted(f"{r.owner} {r.label} {r.value}" for r in s.readings if r.kind in ("bar", "number")),
+            "named": sum(len(r.names) for r in rv.records.recs.values()), "said": sum(l["relation"] == "said" for l in rv.records.links.values())}
+
+
+TEXT_NEAR = .7  # difflib ratio of the letters; a garbled re-read of a box heard before scores above it, a different box below. Tune on a corpus if it misfires.
+
+
+def _near(l, heard): return any(l in h or h in l or difflib.SequenceMatcher(None, l, h).ratio() >= TEXT_NEAR for h in heard if isinstance(h, str))
+
+
+def _cells(a, b): return max(0, b["cells"] - a["cells"])  # ground explored: counted beside the story, never as it
+
+
+def _new(a, b, s, heard):
+    """The story `b` holds that `a` did not, and only what is reliable: an area, a text unlike any heard (a garbled re-read is a match), a bar or number readout state not seen before, a lead closed,
+    a name given to a record, a said link. New cells and records or links born from sight are ground, not story (`_cells`). On a menu screen only an area is story."""
+    out = [f"area {x}" for x in sorted(b["areas"] - a["areas"])]
+    menu = card.kind(s) == "menu"
+    for t in [] if menu else s.texts[a["texts"]:b["texts"]]:
+        l = _letters(t)
+        if not _garbled(t) and l and not _near(l, heard): heard.add(l); out.append(f"text '{' '.join(t.split())[:40]}'")
+    r = tuple(b["readings"]); fresh = not menu and r != tuple(a["readings"]) and ("readout", r) not in heard; heard.add(("readout", r))
+    return out + (["readout changed"] if fresh else []) + (["lead closed"] if b["closed"] > a["closed"] else []) + (["name given"] if b.get("named", 0) > a.get("named", 0) else []) + (["said link"] if b.get("said", 0) > a.get("said", 0) else [])
+
+
+def play(env, model, folder, *, goal, decisions, on_decision=None, cells=False, progress="", atlas=None):
+    """`atlas`: an atlas folder (player.atlas.rebuild); its records load as guesses. `progress` prefixes the per-decision progress line on stderr (the bench and ladder put their episode or seed there)."""
     folder = Path(folder); mem = folder / "memory"; (folder / "frames").mkdir(parents=True, exist_ok=True); mem.mkdir(exist_ok=True)
-    looks = LookTable(folder / "looks.jsonl", folder.name); rv = Reviewer(folder, runs_dir() / "lessons" / "player.jsonl", folder.name); wrote = 0
-    s = Sensed(env, Senses(), None, Map(mem, looks), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0)
-    s.lessons = rv.shown[-3:]
+    looks = LookTable(folder / "looks.jsonl", folder.name); rv = Reviewer(folder, folder.name); wrote = 0
+    rv.records = Records(mem, looks, atlas and Path(atlas) / "records.json")
+    s = Sensed(env, Senses(), None, Map(mem, looks), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0, watch=Watchers(folder, folder.name), records=rv.records)
     env.listen(s.senses.listen); s.senses.listen(env.screenshot(), 0)
     press, pressed = env.press, []
     def logged(key, *a, **k): pressed.append(key); return press(key, *a, **k)
     env.press = logged
-    stalled = False
-    out, nones, stalls, stop = {"decisions": 0, "stop": "decisions"}, 0, 0, None
+    out, nones, stop = {"decisions": 0, "stop": "decisions"}, 0, None
+    heard, late = set(), None  # texts read before (letters only); late: (journal entry, snapshot at its end) still waiting for the observation its action led to
     try:
         for n in range(1, decisions + 1):
-            s.step, model.step, calls, pressed[:], stalled = n, n, getattr(model, "seq", 0), [], False
+            s.step, model.step, calls, pressed[:] = n, n, getattr(model, "seq", 0), []
+            seen = (sum(len(a.cells) for a in s.map.areas.values()), len(s.texts))
             _observe(s)
-            if s.view.layout != "open" and s.view.layout not in s.layouts: s.layouts[s.view.layout] = teacher.label_layout(model, s.frame)  # a guess, by the first sight of a layout
-            if act.settle_text(env, s): _observe(s)
-            if s.view.layout == "open": _label(s, model)
-            opts = card.options(s); text = card.card(s, opts)
+            s.watch.see(s, model)  # the first sight of a layout (its kind, a guess) and its readouts named: one call; later frames are read by code
+            if act.settle_text(env, s): _observe(s); s.watch.see(s, model)
+            if len(s.texts) > seen[1]: s.text_at = n
+            if s.view.layout == "open": _label(s, model); _caption(s, model)
+            rv.records.see(s, model)
+            now = _snap(s, rv)
+            if late: s.journal.credit(late[0], _new(late[1], now, s, heard), _cells(late[1], now), "read again, nothing new" if now.get("again", 0) > late[1].get("again", 0) else "")  # the screen the last decision led to is part of what it gave
+            if s.journal.dry() and s.journal.dry() % STEP_BACK == 0 and (items := card.untested(s)): rv.stepback(model, s, items)
+            order = s.order if s.order and s.order.n < ORDER_CAP and card.kind(s) == "world" else None  # a standing order goes on without asking the decider
+            opts = [] if order else card.options(s, cells); text = "" if order else card.card(s, opts)
             s.frame.save(folder / "frames" / f"{n:06d}.png")
-            d = decide.decide(model, text, len(opts))
+            fought = health(s.readings, "enemy") is not None  # a battle is on screen or was fought in this decision: its text is not a lead
+            d = None if order else decide.decide(model, text, len(opts), [card.grid(s.frame)] if cells and s.view.layout == "open" else ())
             row = {"step": n, "screen": card.kind(s), "place": (s.map.area and s.map.region()) or s.map.area, "tile": list(s.map.pos), "frame": f"frames/{n:06d}.png"}
-            if d is None:
-                nones += 1; entry = s.journal.open(n, "no valid reply", "", "no_change")
+            late = None
+            if d is None and not order:
+                nones += 1; entry = s.journal.open(n, "no valid reply", "")
                 s.journal.close(entry, wake="no_progress", effects=["no_change"], outcome="no valid reply")
                 row.update(choice={"verb": "none", "target": None, "why": "", "text": "no valid reply"}, outcome={"effects": [], "wake": "no_valid_reply"})
                 if nones >= NONES: stop = "3 invalid replies in a row"
             else:
-                nones, option = 0, opts[d.do - 1]
-                entry = s.journal.open(n, option.text, d.note, d.expect)
-                wake = act.carry_out(env, s, option, d.keys or (["A"] if option.kind == "buttons" else []))
-                if wake.kind == "finished" and d.expect not in wake.effects: wake.kind = "expectation_failed"
-                s.journal.close(entry, wake=wake.kind, effects=wake.effects, outcome=wake.detail)
-                stalls = stalls + 1 if wake.kind in ("no_progress", "expectation_failed") else 0; stalled = stalls >= STALLS
-                note = _teach(s, model, wake, stalls)
-                if stalls >= STALLS: stalls = 0
-                if note: s.journal.open(n, "teacher check: " + note[:80], "", "no_change")
-                row.update(choice={"verb": option.kind, "target": str(option.target), "why": d.note, "text": option.text}, outcome={"effects": wake.effects, "wake": wake.kind})
-            rv.step(model, s, stalled)
+                nones, option = 0, order.option if order else opts[d.do - 1]
+                note = "continue" if order else d.note
+                entry = s.journal.open(n, ("continue: " if order else "") + option.text, note)
+                target, key, before = card.target(option, s), card.okey(option.kind, option.target, s), card.screen(s)
+                rv.use(option, n)
+                wake = act.carry_out(env, s, option, d.keys or (["A"] if option.kind == "buttons" else []) if d else [])
+                fought |= wake.kind == "battle_end"
+                end = _snap(s, rv); late = (entry, end)
+                s.journal.close(entry, wake=wake.kind, effects=wake.effects, outcome=wake.detail, key=key, cont=bool(order), info=wake.typed, new=_new(now, end, s, heard), cells=_cells(now, end), idle=before is not None and card.screen(s) == before, nochange=wake.effects == ["no_change"] and card.kind(s) == "world")
+                if len(s.texts) > seen[1]: s.text_at = n
+                _teach(s, model)
+                if order: order.n += 1
+                s.order = _order(s, option, wake, order or s.order)
+                row.update(choice={"verb": "continue" if order else option.kind, "target": target, "why": note, "text": option.text}, outcome={"effects": wake.effects, "wake": wake.kind})
+            rv.records.hear(s); rv.step(model, s, fought)
             row.update(calls=getattr(model, "seq", 0) - calls, ms=round(d.ms) if d else 0)
             with (folder / "trace.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
             with (folder / "presses.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"step": n, "keys": list(pressed)}) + "\n")
             (mem / "notebook.json").write_text(json.dumps({"quests": rv.quests(), "focus": row["choice"]["text"], "notes": s.journal.lines(6)}, ensure_ascii=False), encoding="utf-8")
             with (mem / "texts.jsonl").open("a", encoding="utf-8") as f: f.writelines(json.dumps({"step": n, "text": x}, ensure_ascii=False) + "\n" for x in s.texts[wrote:])
-            wrote = len(s.texts); s.map.save()
+            wrote = len(s.texts); s.map.save(); rv.records.save()
             out["decisions"] = n
+            print(f"progress {progress}decision {n}/{decisions} ({100 * n // decisions}%)", file=sys.stderr, flush=True)
             if stop: out["stop"] = stop; break
             if on_decision and on_decision(n, row): out["stop"] = "stopped by on_decision"; break
     finally:
@@ -167,7 +252,8 @@ def run_continuous(host, publisher, work):
     return result[0] if result else {}
 
 
-def main(argv=None):
+def main(argv=None, on_decision=None):
+    """on_decision(env, folder, n, row), if given, runs after every decision and may return True to stop."""
     ap = argparse.ArgumentParser()
     where = ap.add_mutually_exclusive_group(required=True)
     where.add_argument("--state", type=Path); where.add_argument("--boot", action="store_true")
@@ -183,7 +269,7 @@ def main(argv=None):
     model, state = open_model(a.model, folder), str(a.state) if a.state else None
     def work(env):
         if a.boot: _boot(env)
-        result = play(env, model, folder, goal=a.goal, decisions=a.decisions)
+        result = play(env, model, folder, goal=a.goal, decisions=a.decisions, on_decision=on_decision and (lambda n, row: on_decision(env, folder, n, row)))
         print(json.dumps(result), flush=True)
         return result
     if a.live:

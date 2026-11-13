@@ -1,3 +1,4 @@
+import json
 """Map keeps one frame per area: exits only at measured cuts, sprites never overwrite tiles, names only from game text."""
 from bench.executor import DELTA
 from player.map import Map
@@ -8,7 +9,7 @@ class Looks:
     """Stub look table: every look is passable ground; some looks are labelled person or sign."""
     def __init__(self, people=(), signs=()): self.people, self.signs = set(people), set(signs)
     def label(self, look): return ("person", "measured") if look in self.people else ("sign", "measured") if look in self.signs else None
-    def expect(self, look, direction): return ("moved", 1.0, 10)
+    def expect(self, look, direction, under=None, pair_only=False): return ("moved", 1.0, 10)
 
 
 def view_at(at, tag="A", cut=False, override=None):
@@ -53,7 +54,7 @@ def test_sprite_cells_do_not_overwrite_the_tile_look(tmp_path):
     assert [(t.id, t.pos) for t in m.things()] == [("npc", (2, 0))]
 
 
-def test_route_goes_around_a_bumped_edge_and_ends_on_a_frontier_cell(tmp_path):
+def test_route_goes_around_a_bumped_edge_and_may_end_on_an_unseen_cell(tmp_path):
     m = Map(tmp_path, looks=Looks())
     m.see(view_at((0, 0)), 0)
     for step, x in enumerate(range(1, 7), 1): m.moved("RIGHT", "moved", view_at((x, 0)), step)
@@ -67,7 +68,6 @@ def test_route_goes_around_a_bumped_edge_and_ends_on_a_frontier_cell(tmp_path):
         at = (at[0] + DELTA[d][0], at[1] + DELTA[d][1])
     assert at == (12, 0)
     assert ((6, 0), "RIGHT") not in walked
-    assert walked[-1][0] in m.frontier()
 
 
 def test_sign_text_names_cells_first_seen_afterwards_and_not_earlier_ones(tmp_path):
@@ -156,3 +156,152 @@ def test_a_cut_never_lands_in_the_area_it_left_even_when_the_rooms_look_alike(tm
     m.see(view_at((0, 0)), 0)
     m.moved("UP", "cut", view_at((0, 0), cut=True), 1)  # stairs to a room that looks exactly the same (shared floor looks)
     assert m.area == "a2" and set(m.areas) == {"a1", "a2"}
+
+
+def test_every_press_tallies_its_own_edge_and_an_exit_is_an_edge_that_cut(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    for step, y in enumerate(range(1, 4), 1): m.moved("DOWN", "moved", view_at((0, y)), step)
+    m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 4)  # the press from (0,3) cut: that edge is the exit
+    m.moved("UP", "cut", view_at((0, 4)), 5)  # back at the mat, a cell further on
+    m.moved("DOWN", "moved", view_at((0, 5)), 6)  # pressed down on the mat and nothing cut: its own edge, not the exit's
+    assert [(e.pos, e.dir, e.n, e.tries) for e in m.exits("a1")] == [((0, 3), "DOWN", 1, 1)]
+    assert m.edges[("a1", (0, 4), "DOWN")].tally == {"moved": 1}
+
+
+class WallLooks(Looks):
+    """Every cell south of the player is a wall look seen blocked `south` of the time; every other cell is a wall blocked for certain."""
+    def __init__(self, south): super().__init__(); self.south = south
+    def expect(self, look, direction, under=None, pair_only=False): return ("blocked", self.south if look.endswith(",1") else 1.0, 20)
+
+
+def test_an_edge_the_look_table_does_not_settle_is_untried_until_pressed(tmp_path):
+    m = Map(tmp_path / "a", WallLooks(0.78)); m.see(view_at((0, 0)), 0)
+    m.areas["a1"].walked.add((0, 0)); m.areas["a1"].cells[(0, 0)] = "floor"
+    assert any(at == (0, 0) and d == "DOWN" for _, at, d in m.untried("a1"))  # the wall below was blocked 0.78 of the time: press it once
+    m.moved("DOWN", "blocked", view_at((0, 0)), 1)
+    assert any(at == (0, 0) and d == "DOWN" for _, at, d in m.untried("a1"))  # it bumped: the interact button is still to be pressed there
+    m.edge("a1", (0, 0), "DOWN").asked["none"] += 1
+    assert not any(at == (0, 0) and d == "DOWN" for _, at, d in m.untried("a1"))
+    assert m.shut("a1", (0, 0), "DOWN")
+
+
+def test_an_edge_the_tally_says_cuts_is_pressed_after_the_plain_ones(tmp_path):
+    class CutBelow(Looks):
+        def expect(self, look, direction, under=None, pair_only=False): return ("cut", .8, 9) if look == "A0,1" else None
+    m = Map(tmp_path / "c", CutBelow()); m.see(view_at((0, 0)), 0)
+    dirs = [d for _, at, d in m.untried("a1")]
+    assert sorted(dirs) == ["DOWN", "LEFT", "RIGHT", "UP"] and dirs[-1] == "DOWN"  # DOWN sorts first by name: only its predicted cut sends it last
+
+
+def test_an_edge_beside_a_wall_blocked_every_time_is_not_untried(tmp_path):
+    m = Map(tmp_path / "b", WallLooks(1.0)); m.see(view_at((0, 0)), 0)
+    assert not any(at == (0, 0) and d == "DOWN" for _, at, d in m.untried("a1"))
+
+
+def test_an_edge_is_settled_by_its_own_pair_not_by_the_look_ahead_alone(tmp_path):
+    from player.looks import LookTable
+    looks = LookTable(tmp_path / "l.jsonl", "r", min_trials=1)
+    for _ in range(3): looks.record("wall", "DOWN", "blocked", place="p", cell=(0, 0), step=0, under="floor")  # wall bumps from floor everywhere
+    assert looks.expect("wall", "DOWN", under="mat")[:2] == ("blocked", 1.0)  # ahead-only: all it knows
+    assert looks.expect("wall", "DOWN", under="mat", pair_only=True) is None  # but nothing says a press from a mat bumps
+    assert looks.expect("wall", "DOWN", under="floor", pair_only=True)[:2] == ("blocked", 1.0)
+
+
+def test_a_route_may_end_on_a_goal_whose_edges_were_all_bumped(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0)
+    m.areas["a1"].walked.update({(0, 0), (0, 1)}); m.moved("DOWN", "moved", view_at((0, 1)), 1)
+    m.moved("DOWN", "blocked", view_at((0, 1)), 2)  # bumped into the thing at (0,2) from (0,1)
+    assert m.route((0, 2)) == ["DOWN"]
+
+
+def box_view(layout="battle"): return View(view_at((0, 0)).cells, [], layout, (0, 0), True)
+
+
+def test_a_cut_into_a_box_keeps_the_area_and_a_return_to_the_same_cells_mints_nothing(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", box_view(), 1)
+    assert (m.area, m.pos, set(m.areas), m.exits()) == ("a1", (0, 0), {"a1"}, [])
+    m.moved("A", "cut", view_at((0, 0), cut=True), 2)  # the battle ends on the same ground
+    assert (m.area, set(m.areas), m.exits()) == ("a1", {"a1"}, [])
+
+
+def test_a_cut_into_a_box_that_ends_on_other_ground_was_an_exit_after_all(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", box_view("dialogue"), 1)
+    m.moved("A", "cut", view_at((0, 0), tag="B", cut=True), 2)
+    assert (m.area, set(m.areas)) == ("a2", {"a1", "a2"}) and [(e.area, e.dir, e.to_area) for e in m.exits()] == [("a1", "DOWN", "a2")]
+
+
+def chain(tmp_path):
+    """a1 -DOWN-> a2 -DOWN-> a3, walked and then walked back to a1."""
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 1); m.moved("DOWN", "cut", view_at((0, 0), tag="C", cut=True), 2)
+    m.moved("UP", "cut", view_at((0, 0), tag="B"), 3); m.moved("UP", "cut", view_at((0, 0)), 4)
+    return m
+
+
+def test_the_frontier_groups_untried_edges_by_compass_direction_from_the_player(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    for step, x in enumerate(range(1, 4), 1): m.moved("RIGHT", "moved", view_at((x, 0)), step)
+    front = m.frontier()
+    assert sum(len(g) for g in front.values()) == len(m.untried()) and set(front) == {"UP", "DOWN", "LEFT", "RIGHT"}
+    assert [(at, d) for _, at, d in front["RIGHT"]] == [((3, 0), "RIGHT")] and all(g[0][0] <= g[-1][0] for g in front.values())  # nearest first
+
+
+def test_a_trip_crosses_two_areas_by_recorded_exits_and_returns_its_legs(tmp_path):
+    m = chain(tmp_path)
+    assert (m.area, m.trip("a1")) == ("a1", (0, [])) and m.trip("a3") == (0, [("a1", (0, 0), "DOWN"), ("a2", (0, 0), "DOWN")])
+    m.fail("a2", (0, 0), "DOWN"); m.fail("a2", (0, 0), "DOWN")  # failed more often than it cut: not a way any more
+    assert m.trip("a3") is None and m.trip("a2") == (0, [("a1", (0, 0), "DOWN")])
+
+
+def test_save_keeps_every_edge_with_its_tally_and_the_area_extras(tmp_path):
+    m = chain(tmp_path)
+    m.edge("a1", (0, 0), "UP").asked["text"] += 1; m.fail("a2", (0, 0), "DOWN"); m.areas["a1"].caption = "a small room"; m.save()
+    doc = json.loads((tmp_path / "map.json").read_text(encoding="utf-8"))
+    edges = {(e["area"], e["dir"]): e for e in doc["edges"]}
+    assert edges[("a1", "DOWN")]["tally"] == {"cut": 1} and edges[("a2", "DOWN")]["failed"] == 1 and edges[("a1", "UP")]["asked"] == {"text": 1}
+    assert doc["areas"][0]["caption"] == "a small room" and doc["areas"][0]["votes"] and doc["left"]["a1"] == 1
+
+
+def saved_chain(tmp_path):
+    m = chain(tmp_path); m.edge("a1", (0, 0), "UP").asked["text"] += 1; m.edge("a1", (0, 0), "UP").said = "hello"; m.areas["a1"].name = "ROOM"; m.save(); return m
+
+
+def test_restore_gives_back_the_exact_state_and_the_first_view_only_sets_the_origin(tmp_path):
+    a = saved_chain(tmp_path); b = Map.load(tmp_path, "restore", folder=tmp_path / "again")
+    assert (b.area, b.pos, b.left) == (a.area, a.pos, a.left) and {k: (e.to_area, e.to_pos, e.asked, e.said) for k, e in b.edges.items()} == {k: (e.to_area, e.to_pos, e.asked, e.said) for k, e in a.edges.items()}
+    assert {i: (x.cells, x.walked, x.name) for i, x in b.areas.items()} == {i: (x.cells, x.walked, x.name) for i, x in a.areas.items()}
+    here = b.area; box = View([["x"] * COLS for _ in range(ROWS)], [], "box", (0, 0), False)  # a box on the first screen must not make it forget where it is
+    b.see(box, 5); assert (b.area, b.pos) == (here, a.pos)
+
+
+def test_atlas_mode_keeps_geometry_and_exits_and_leaves_asked_and_said_out(tmp_path):
+    saved_chain(tmp_path); doc = json.loads((tmp_path / "map.json").read_text(encoding="utf-8"))
+    doc["exits"] = [{"area": "a1", "pos": [0, 0], "dir": "DOWN", "to_area": "a2", "to_pos": [0, 0], "n": 2}]  # an atlas file lists only its routable exits
+    (tmp_path / "map.json").write_text(json.dumps(doc), encoding="utf-8")
+    m = Map.load(tmp_path, "atlas", folder=tmp_path / "mem")
+    assert m.area is None and set(m.areas) == {"a1", "a2", "a3"} and all(a.atlas for a in m.areas.values()) and m.areas["a1"].name == "ROOM"
+    assert [(e.dir, e.source, bool(e.asked), bool(e.said)) for e in m.edges.values()] == [("DOWN", "atlas", False, False)]
+    m.see(view_at((0, 0)), 1); assert (m.area, m.pos) == ("a1", (0, 0))
+
+
+def test_stray_moves_and_bumps_do_not_outvote_the_majority_of_presses(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0)
+    e = m.edge(m.area, (0, 0), "UP"); e.tally.update(blocked=800, moved=1)
+    f = m.edge(m.area, (0, 0), "DOWN"); f.tally.update(moved=800, blocked=1)
+    assert m.shut(m.area, (0, 0), "UP") and not m.shut(m.area, (0, 0), "DOWN")
+    assert (0, 0) not in [u[1:] for u in m.untried() if u[2] == "DOWN"]  # many moves, one bump: tried, not waiting for A
+
+
+def test_a_cell_stood_on_once_does_not_outvote_a_look_table_that_says_wall(tmp_path):
+    class Wall(Looks):
+        def expect(self, look, direction, under=None, pair_only=False): return ("blocked", 1.0, 20)
+    m = Map(tmp_path, Wall()); m.see(view_at((0, 0)), 0); a = m.areas[m.area]
+    a.walked.add((3, 3)); a.stood[(3, 3)] = 1; a.walked.add((4, 3)); a.stood[(4, 3)] = 5
+    assert not m.passable(m.area, (3, 3), "UP") and m.passable(m.area, (4, 3), "UP")

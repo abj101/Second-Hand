@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 
 BRIEF_DIR = Path(__file__).parent / "briefs"
-GENERAL = "Read all on-screen text, try common UI conventions, and explore before committing. In top-down views, the way out of an enclosed room is often a distinct floor patch or opening at its edge; name that patch or opening as the exit."
+
+
 def _load(game_id: str) -> dict:
     path = BRIEF_DIR / f"{game_id}.json"
     if not path.is_file() or path.stat().st_size > 8192:

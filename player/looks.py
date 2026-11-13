@@ -27,6 +27,7 @@ class LookTable(Looks):
     def __init__(self, path, run, *, min_trials=3, skip_run=None, crops=None):
         self.path, self.run, self.min_trials, self.skip_run = Path(path), run, min_trials, skip_run
         self.rows, self.by_run, self.kinds = {}, {}, {}  # by_run[(look, action)][run] -> Counter of outcomes; kinds[look] -> label rows in file order
+        self.pairs = {}  # pairs[(look stood on, look ahead, action)][run] -> Counter: the same press counted by the cell it was made from
         self.crop_dir = Path(crops) if crops else self.path.parent / (self.path.stem + ".crops")
         self._crops = None
         if self.path.exists():
@@ -43,7 +44,8 @@ class LookTable(Looks):
         head, sep, outcome = label.partition(":")
         old = self.rows.get(row["id"]); self.rows[row["id"]] = row
         if head in ACTIONS and sep:  # direction rows: last wins, so the count moves by the n difference
-            by = self.by_run.setdefault((row["look"], head), {}).setdefault(row.get("run", ""), Counter())
+            table, key = (self.pairs, (row["under"], row["look"], head)) if "under" in row else (self.by_run, (row["look"], head))
+            by = table.setdefault(key, {}).setdefault(row.get("run", ""), Counter())
             by[outcome] += row.get("n", 1) - (old.get("n", 1) if old else 0)
         elif head == "kind" and outcome in KINDS or label in KINDS:  # a bare floor/wall is an old fact row, written from walking and bumping
             if old is None: self.kinds.setdefault(row["look"], []).append(row)
@@ -64,26 +66,35 @@ class LookTable(Looks):
         return self.record(look, action, outcome, place=place, cell=cell, step=step) if action in ACTIONS else None
 
     # ---- outcomes ----
-    def record(self, look, action, outcome, *, place, cell, step, tile=None):
-        """One press toward `look`. `tile` (the 16 x 16 gray picture) is optional and only used to keep the look's crop."""
+    def record(self, look, action, outcome, *, place, cell, step, tile=None, under=None):
+        """One press toward `look`, counted for the look alone and, when the look stood on (`under`) is known, for the pair. `tile` (the 16 x 16 gray picture) is optional and only used to keep the look's crop."""
         if action not in ACTIONS: raise ValueError(f"unknown action {action!r}")
         if tile is not None: self._crop(look, tile)
-        label = f"{action}:{outcome}"; ident = f"{look}|{self.run}|{label}"; prev = self.rows.get(ident)
-        n = prev.get("n", 1) if prev else 0
-        if n >= OUTCOME_CAP: return prev
-        return self._append({"id": ident, "look": look, "label": label, "run": self.run, "place": place, "cell": list(cell), "step": step, "n": n + 1, "source": "measured"})
+        label, row = f"{action}:{outcome}", None
+        for extra in ({}, *([{"under": under}] if under else [])):
+            ident = f"{under}>{look}|{self.run}|{label}" if extra else f"{look}|{self.run}|{label}"; row = prev = self.rows.get(ident)
+            n = prev.get("n", 1) if prev else 0
+            if n < OUTCOME_CAP:
+                row = self._append({"id": ident, "look": look, **extra, "label": label, "run": self.run, "place": place, "cell": list(cell), "step": step, "n": n + 1, "source": "measured"})
+        return row
 
-    def _pooled(self, look, action):
-        return sum((c for c in self.by_run.get((look, action), {}).values()), Counter())
+    def _by(self, look, action, under): return self.pairs.get((under, look, action), {}) if under else self.by_run.get((look, action), {})
 
-    def counts(self, look, action):
+    def _pooled(self, look, action, under=None):
+        return sum(self._by(look, action, under).values(), Counter())
+
+    def counts(self, look, action, under=None):
         """This run's outcomes once they total min_trials; until then everything every run recorded."""
-        mine = +self.by_run.get((look, action), {}).get(self.run, Counter())
-        return mine if sum(mine.values()) >= self.min_trials else +self._pooled(look, action)
+        mine = +self._by(look, action, under).get(self.run, Counter())
+        return mine if sum(mine.values()) >= self.min_trials else +self._pooled(look, action, under)
 
-    def expect(self, look, action):
-        counts = self.counts(look, action)
-        return _majority(counts) if sum(counts.values()) >= self.min_trials else None
+    def expect(self, look, action, under=None, pair_only=False):
+        """(majority outcome, its share, trials) once min_trials presses are counted: for the pair (look stood on, look) first, else for the look alone
+        (`pair_only`: not for the look alone, which averages a mat's cuts into every wall bump)."""
+        for u in ((under,) if under and pair_only else (under, None) if under else (None,)):
+            counts = self.counts(look, action, u)
+            if sum(counts.values()) >= self.min_trials: return _majority(counts)
+        return None
 
     # ---- labels ----
     def set_label(self, look, kind, source, *, step):
@@ -125,6 +136,13 @@ class LookTable(Looks):
             score = float((crop == pic).mean())
             if score > best[1]: best = (look, score)
         return best if best[1] >= NEAR_MIN else None
+
+    def similar(self, a, b):
+        """Share of identical pixels between the stored crops of looks `a` and `b` (1.0 for the same look), 0.0 below NEAR_MIN or when a crop is missing."""
+        if a == b: return 1.0
+        x, y = self._load_crops().get(a), self._load_crops().get(b)
+        score = float((x == y).mean()) if x is not None and y is not None and x.shape == y.shape else 0.0
+        return score if score >= NEAR_MIN else 0.0
 
     def unknown(self, looks):
         """The looks nothing is known about (no counts, no label, no near crop), in input order, each once."""

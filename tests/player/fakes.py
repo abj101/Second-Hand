@@ -1,4 +1,4 @@
-"""Fakes for tests/player: no agent.world. FakeEnv is a RAM-driven emulator stand-in, StubModel returns queued replies."""
+"""Fakes for tests/player: FakeEnv is a RAM-driven emulator stand-in, StubModel returns queued replies."""
 from collections import deque
 from typing import Any
 

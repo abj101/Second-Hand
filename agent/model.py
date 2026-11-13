@@ -35,14 +35,15 @@ class Ollama:
     def _check_cancel(self) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set(): raise ModelCancelled("model request cancelled")
     def ask(self, system: str, user: str, images: list[Image.Image] = (), schema: dict | None = None,
-            *, role: str = "") -> Reply:
+            *, role: str = "", max_tokens: int | None = None) -> Reply:
         self._check_cancel()
         started, posted = time.perf_counter(), self._posted
         self.seq += 1
-        key = self._key(system, user, images, schema)
+        options = {**self.options, **({"num_predict": max_tokens} if max_tokens else {})}  # a per-call output cap
+        key = self._key(system, user, images, schema) + (f"-{max_tokens}" if max_tokens else "")
         cache = self.cache_dir / f"{key}.json" if self.cache_dir else None
         call = {"call": self.seq, "role": role, "key": key, "system": system, "user": user, "schema": schema,
-                "params": {**self.options, "format": "json" if schema is None else "schema", "think": False, "keep_alive": "10m"},
+                "params": {**options, "format": "json" if schema is None else "schema", "think": False, "keep_alive": "10m"},
                 "cache": "none" if cache is None else "miss", "images": images}
         if cache and cache.is_file():
             try: reply = Reply(**json.loads(cache.read_text(encoding="utf-8")))
@@ -54,7 +55,7 @@ class Ollama:
         payload = {"model": self.model, "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user, "images": [_b64(i) for i in images]}],
-            "stream": False, "think": False, "format": schema or "json", "keep_alive": "10m", "options": self.options}
+            "stream": False, "think": False, "format": schema or "json", "keep_alive": "10m", "options": options}
         retries = 0
         try:
             response, retries = self._retry(payload)

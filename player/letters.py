@@ -23,15 +23,23 @@ class Reading:
 
 class Letters:
     def __init__(self, path=None):
-        self.path, self.votes, self.seen, self.edge = Path(path) if path else None, defaultdict(list), Counter(), Counter()
+        self.path, self.votes, self.seen, self.edge, self.lines = Path(path) if path else None, defaultdict(list), Counter(), Counter(), defaultdict(set)
         if self.path and self.path.exists():
-            for line in self.path.open(encoding="utf-8"): row = json.loads(line); self.votes[row["glyph"]].append(row["char"])
+            for line in self.path.open(encoding="utf-8"):
+                row = json.loads(line); self.votes[row["glyph"]].append(row["char"])
+                if row.get("line"): self.lines[row["glyph"]].add(row["line"])
 
-    def vote(self, glyph, char, *, source, step, run=""):
+    def vote(self, glyph, char, *, source, step, run="", line=None):
+        """One vote for a glyph. A vote that names its text `line` counts once per line: the same line asked twice is not agreement (returns False)."""
+        if line is not None:
+            if line in self.lines[glyph]: return False
+            self.lines[glyph].add(line)
         self.votes[glyph].append(char)
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as f: f.write(json.dumps({"glyph": glyph, "char": char, "source": source, "run": run, "step": step}, ensure_ascii=False) + "\n")
+            row = {"glyph": glyph, "char": char, "source": source, "run": run, "step": step, **({"line": line} if line is not None else {})}
+            with self.path.open("a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return True
 
     def char(self, glyph):
         v = self.votes.get(glyph)
@@ -96,6 +104,18 @@ class Letters:
         cast = [(g, c) for g, c in dict.fromkeys(cast) if c not in CURSORS]  # one vote per (glyph, char) per frame
         for g, c in cast: self.vote(g, c, source=source, step=step, run=run)
         return len(cast)
+
+    def blanks(self, grid):
+        """([(line with `_` for every unknown glyph, [those glyphs])], hard): the lines of rows the table mostly reads that still hold unknown glyphs, blanks
+        a minority of their characters; `hard`: some such row has as many unknown glyphs as known characters (a fill-in-the-blank cannot carry it)."""
+        fill, hard = [], False
+        for row in grid:
+            if sum(self.char(g) is not None for g in row) < KNOWN_SHARE * len(row): continue
+            span = self._span(row); unknown = [g for g in span if self.char(g) is None]
+            if not unknown: continue
+            if len(unknown) < sum(self.char(g) not in (None, " ") for g in span): fill.append(("".join(self.char(g) or "_" for g in span), unknown))
+            else: hard = True
+        return fill, hard
 
     def read(self, grid):
         out, unknown = [], []

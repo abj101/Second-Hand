@@ -20,4 +20,4 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[dev]"
       # No ROM or runs/ data in CI: those tests skip themselves (see docs/testing.md).
-      - run: python -m pytest --cov=agent --cov-report=term
+      - run: python -m pytest --cov=agent --cov=player --cov=bench --cov-report=term

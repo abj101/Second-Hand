@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -17,7 +16,122 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent.memory import Looks, _actor, _is_exit
-from scripts.eval_run import _entity_duplicates, _tile_metrics, map_id
+
+
+def map_id(value):
+    if isinstance(value, int):
+        return f"0x{value:02x}"
+    try:
+        return f"0x{int(str(value), 0):02x}"
+    except ValueError:
+        return str(value).casefold()
+
+
+def rate(n, d):
+    return n / d if d else None
+
+
+def _position(row):
+    try:
+        return int(row["x"]), int(row["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _tile_metrics(trace, truth):
+    visits, visit_no, prior = {}, Counter(), None
+    for row in trace:
+        after_place = row.get("next_place") or row.get("place")
+        actual = truth.get((row.get("step") or 0) + 1, {})
+        mid = map_id(actual["map"]) if actual.get("map") is not None else None
+        key = (after_place, mid)
+        if key != prior:
+            visit_no[key] += 1
+        prior = key
+        if row.get("screen") != "world" or mid is None:
+            continue
+        tpos = _position(actual)
+        tile = row.get("tile")
+        visit = (after_place, mid, visit_no[key])
+        samples = visits.setdefault(visit, [])
+        if tpos is None or not (isinstance(tile, (list, tuple)) and len(tile) == 2):
+            samples.append((row.get("step", 0), None))
+            continue
+        try:
+            tile = (int(tile[0]), int(tile[1]))
+        except (TypeError, ValueError):
+            samples.append((row.get("step", 0), None))
+            continue
+        samples.append((row.get("step", 0), (tile, tpos)))
+
+    rows = []
+    for (place, mid, number), samples in visits.items():
+        measured = [(step, sample) for step, sample in samples if sample is not None]
+        offset = ([measured[0][1][1][0] - measured[0][1][0][0],
+                   measured[0][1][1][1] - measured[0][1][0][1]] if measured else None)
+
+        def score(selected):
+            valid = [sample for _, sample in selected if sample is not None]
+            correct = sum((tile[0] + offset[0], tile[1] + offset[1]) == actual
+                          for tile, actual in valid) if offset else 0
+            return {"correct": correct, "total": len(selected) if valid else 0,
+                    "measured": len(valid),
+                    "world_steps": len(selected), "unmeasured": len(selected) - len(valid),
+                    "accuracy": rate(correct, len(selected)) if valid else None}
+
+        all_steps = score(samples)
+        resumed = score([(step, sample) for step, sample in samples if step > 54])
+        rows.append({"place": place, "map": mid, "visit": number, **all_steps,
+                     "post_resume": resumed, "offset": offset})
+
+    def totals(selected):
+        correct = sum(r[selected]["correct"] if selected else r["correct"] for r in rows)
+        total = sum(r[selected]["total"] if selected else r["total"] for r in rows)
+        measured = sum(r[selected]["measured"] if selected else r["measured"] for r in rows)
+        world_steps = sum(r[selected]["world_steps"] if selected else r["world_steps"] for r in rows)
+        unmeasured = sum(r[selected]["unmeasured"] if selected else r["unmeasured"] for r in rows)
+        return {"accuracy": rate(correct, total), "correct": correct, "total": total,
+                "measured": measured, "world_steps": world_steps, "unmeasured": unmeasured}
+
+    rates = [r["accuracy"] for r in rows if r["accuracy"] is not None]
+    return {**totals(None), "visits": rows,
+            "visits_measured": sum(r["measured"] > 0 for r in rows),
+            "worst_visit_accuracy": min(rates, default=None),
+            "post_resume": totals("post_resume")}
+
+
+def replay_rows(rows):
+    return list({r.get("id"): r for r in rows if r.get("id")}.values())
+
+
+def _entity_duplicates(rows):
+    entities = replay_rows(rows)
+    recurring = {"menu_item", "move", "item", "option"}
+    groups = []
+    for row in entities:
+        name = re.sub(r"(?:#\d+)+$", "", str(row.get("name", "")).casefold()).strip()
+        if not name or str(row.get("kind", "")).casefold() == "player":
+            continue
+        kind = str(row.get("kind", "")).casefold()
+        tile = row.get("tile")
+        if kind in recurring:
+            identity = ("global", kind, name)
+        else:
+            identity = (row.get("place"), name)
+        matched = False
+        for group in groups:
+            if group[0] != identity:
+                continue
+            old_tile = group[1]
+            if kind in recurring or (isinstance(tile, (list, tuple)) and len(tile) == 2 and
+                    isinstance(old_tile, (list, tuple)) and len(old_tile) == 2 and
+                    max(abs(int(tile[i]) - int(old_tile[i])) for i in (0, 1)) <= 1):
+                group[2].append(row)
+                matched = True
+                break
+        if not matched:
+            groups.append([identity, tile, [row]])
+    return sum(len(group[2]) - 1 for group in groups), entities
 
 
 def _runs_root():
@@ -304,174 +418,6 @@ def score_run(name, root):
     return result
 
 
-def _load_replay():
-    """The replay engine. It needs agent.loop, agent.act and scripts.eval_act, so it is built on first use: score and parity never import them."""
-    if "replay_run" in globals():
-        return
-    from agent.act import Act
-    from agent.loop import Loop
-    from agent.model import Reply, parse_json
-    from scripts import eval_act
-
-    class AuditReplay(eval_act.Replay):
-        """eval_act replay with recorded perception fallback and a hard HTTP guard."""
-
-        def __init__(self, recording, out, *, calls, last, counter, keys=True):
-            self.perceptions = defaultdict(list)
-            self.perception_cursor = Counter()
-            for row in calls:
-                if row.get("role") == "perceiver":
-                    self.perceptions[row.get("step")].append(row)
-            self.perception_fallbacks = self.extra_looks = 0
-            self.resyncs = []
-            self._recorded_truth = {r["step"]: r for r in _jsonl(recording.copy / "truth.jsonl") if isinstance(r.get("step"), int)}
-            self.audit_truth, self.audit_presses = [], []
-            super().__init__(recording, out, cases=range(1, last + 1), counter=counter)
-            self.by_option, self.keys_mode = True, keys
-            self.stop_when = lambda step, row: self.drift["presses"] == step
-
-        def _post(self, payload):
-            self.counter["requests"] += 1
-            raise eval_act.OmAbort("HTTP blocked by memory audit")
-
-        def ask(self, system, user, images=(), schema=None, *, role=""):
-            if role == "perceiver":
-                step = self.step
-                index = self.perception_cursor[step]
-                self.perception_cursor[step] += 1
-                key = self.real._key(system, user, images, schema)
-                if not (eval_act.MODEL_CACHE / f"{key}.json").is_file():
-                    rows = self.perceptions.get(step, [])
-                    if index >= len(rows):  # today's code looked once more than the recording: the next recorded look shows the same screen
-                        rows, index = self.perceptions.get(step + 1, []) or rows, 0 if self.perceptions.get(step + 1) else len(rows) - 1
-                        self.extra_looks += 1
-                    if not rows:
-                        raise eval_act.OmAbort(f"no recorded perceiver response at step {step}")
-                    raw = rows[index].get("response")
-                    data = raw if isinstance(raw, dict) else parse_json(str(raw or ""))
-                    if not isinstance(data, dict):  # the recording got a broken reply here too; the loop retries and the cursor serves the retry
-                        data = None
-                    self.perception_fallbacks += 1
-                    self.misses += 1
-                    self.miss_steps.append(step)
-                    return Reply(str(raw or json.dumps(data)), data, 0.0, None, None)  # data None: the loop asks again
-            return super().ask(system, user, images, schema, role=role)
-
-        def _act(self, model, perception, focus, options, buttons, controls):
-            """Keys mode: press the recorded keys through the free-buttons option, so memory folds the real moves.
-            Exit "via" attribution then comes from those free-button presses. Otherwise the parent's option matching."""
-            keys = self.rec.presses.get(self.step, [])
-            option = next((o for o in options if o.get("tool") == "buttons"), None)
-            if not self.keys_mode or not keys or option is None:
-                return super()._act(model, perception, focus, options, buttons, controls)
-            self.options_now = options
-            if self.step in self.cases:
-                self.found[self.step] = {"options": options, "perception": perception, "act": None, "prompt": "", "exits": self._exits_now(perception)}
-            return Act(action={"buttons": list(keys)}, text=None, why="audit replay: recorded keys", option=option["n"])
-
-        def _env(self):
-            env = super()._env()
-            self.audit_truth.append({"step": 1, **eval_act.truth_read(env)})
-            return env
-
-        def _check(self, step, row, keys, mem):
-            super()._check(step, row, keys, mem)
-            truth = eval_act.truth_read(self.env)
-            state = self.rec.copy / "checkpoint" / f"{step:06d}" / "pyboy.state"
-            recorded = self._recorded_truth.get(step + 1)
-            # a live run's timing is not reproducible; snap the game back to the recording at its next checkpoint once it drifts
-            if recorded and state.is_file() and (truth["map"], truth["x"], truth["y"]) != (recorded["map"], recorded["x"], recorded["y"]):
-                self.env.load(str(state)); self.resyncs.append(step); truth = eval_act.truth_read(self.env)
-            self.audit_truth.append({"step": step + 1, **truth})
-            self.audit_presses.append({"step": step, "keys": list(keys)})
-
-
-    def _loop_with_looks(out):
-        """eval_act builds Loop without looks; run_agent passes them, and option matching needs them."""
-        return lambda env, model, mem, game: Loop(env, model, mem, game, looks=_copy_looks(out))
-
-
-    def replay_run(name, to=None, choices=False):
-        recording = eval_act.stage(name)
-        trace_rows = _jsonl(recording.copy / "trace.jsonl")
-        recorded_steps = sorted(r["step"] for r in trace_rows if isinstance(r.get("step"), int))
-        last = min(to, max(recorded_steps, default=0)) if to is not None else max(recorded_steps, default=0)
-        calls = _jsonl(recording.copy / "calls.jsonl")
-        out = Path(".tmp/audit/replay") / name
-        counter, budget_before = {"requests": 0}, eval_act._budget()
-        replay = AuditReplay(recording, out, calls=calls, last=last, counter=counter, keys=not choices)
-        import agent.loop as loop_mod
-        real_loop, eval_act.Loop = eval_act.Loop, _loop_with_looks(out)
-        real_seq, loop_mod.press_seq = loop_mod.press_seq, (loop_mod.press_seq if choices else _press_all)
-        stopped = None
-        try:
-            replay.run(last)
-        except eval_act.OmAbort as error:  # the replay ends here; what ran is still scored
-            stopped = str(error)
-        finally:
-            eval_act.Loop, loop_mod.press_seq = real_loop, real_seq
-        trace = _jsonl(out / "trace.jsonl")
-        truth = replay.audit_truth
-        (out / "truth.jsonl").write_text("".join(json.dumps(r) + "\n" for r in truth), encoding="utf-8")
-        (out / "presses.jsonl").write_text("".join(json.dumps(r) + "\n" for r in replay.audit_presses), encoding="utf-8")
-        try:
-            notebook = json.loads((out / "memory" / "notebook.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            notebook = {}
-        result = score_records(trace, truth, out / "memory", notebook)
-        result["run"] = name
-        baseline = score_run(name, Path(".tmp/audit"))
-        metric_names = {"M1": "purity", "M2": "drift_rate", "M3": "ghost_chosen", "M4": "headline",
-                        "M5": "headline", "M6": "share"}
-        differences = {metric: (result[metric][key] - baseline[metric][key]
-                                if isinstance(result[metric][key], (int, float)) and
-                                isinstance(baseline[metric][key], (int, float)) else None)
-                       for metric, key in metric_names.items()}
-        denominator = sum(step <= last for step in recorded_steps)
-        summary = {"run": name, "mode": "choices" if choices else "keys", "coverage": len(replay.rows) / denominator if denominator else None,
-                   "replayed_steps": len(replay.rows), "recorded_steps": denominator,
-                   "perception_fallbacks": replay.perception_fallbacks, "extra_looks": replay.extra_looks, "resyncs": replay.resyncs, "stopped": stopped, "requests": counter["requests"],
-                   "press_divergence": replay.drift["presses"], "headline_differences": differences,
-                   "ledger_unchanged": budget_before == eval_act._budget(), "scores": result}
-        (out / "score.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"{name}: mode={summary['mode']} coverage={summary['coverage']} perception_fallbacks={summary['perception_fallbacks']} "
-              f"press_divergence={summary['press_divergence']} headline_differences={differences} "
-              f"requests={summary['requests']} ledger_unchanged={summary['ledger_unchanged']}")
-        return summary
-
-
-    globals().update(AuditReplay=AuditReplay, eval_act=eval_act, replay_run=replay_run)
-
-
-_REPLAY_NAMES = {"AuditReplay", "eval_act", "replay_run"}
-
-
-def __getattr__(name):  # PEP 562: the replay names load on first access
-    if name in _REPLAY_NAMES:
-        _load_replay()
-        return globals()[name]
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _copy_looks(out):
-    """The recorded looks store copied under out. Looks appends, so the source is only ever read."""
-    dst = out / "looks.jsonl"
-    if LOOKS.is_file():
-        shutil.copyfile(LOOKS, dst)
-    return dst
-
-
-def _press_all(ctx, keys):
-    """skills.press_seq without its 8-key cap and early stop: recorded routes ran longer and kept going past bumps."""
-    from agent.skills import _result, press
-    if not keys: frame = ctx.env.screenshot(); return _result("failed", "no keys", 0, 0, frame, frame)
-    results, moves, crossed = [press(ctx, key) for key in keys], [], False
-    for r in results:
-        moves.extend({**m, "after_cut": True} if crossed and isinstance(m, dict) else m for m in r.moves); crossed |= r.blank_seen
-    first, last = results[0], results[-1]
-    return _result(last.status, last.reason, sum(r.inputs for r in results), sum(r.calls for r in results), first.before, last.after,
-                   blank=any(r.blank_seen for r in results), moves=moves, arrival_frame=next((r.arrival_frame for r in results if r.arrival_frame is not None), None))
-
 
 PARITY_FACTS = ("position", "collision", "exits", "place", "text", "screen_kind", "characters", "calls_per_step", "novel_frames")
 DEFINITIONS = {
@@ -705,10 +651,6 @@ def main(argv=None):
     parity = sub.add_parser("parity")
     parity.add_argument("runs", nargs="*")
     parity.add_argument("--corpus", action="store_true")
-    replay = sub.add_parser("replay")
-    replay.add_argument("run")
-    replay.add_argument("--to", type=int)
-    replay.add_argument("--choices", action="store_true", help="match recorded options instead of pressing recorded keys")
     args = parser.parse_args(argv)
     if args.mode == "parity":
         names = sorted(set(args.runs) | (set(CORPUS) if args.corpus else set()))
@@ -728,9 +670,6 @@ def main(argv=None):
             lines.append("| mean | " + " | ".join(str(sum(r[k][v] or 0 for r in rows) / len(rows)) for k, v in headlines.items()) + " |")
             root.mkdir(parents=True, exist_ok=True)
             (root / "corpus.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    elif args.mode == "replay":
-        _load_replay()
-        replay_run(args.run, args.to, args.choices)
 
 
 if __name__ == "__main__":
