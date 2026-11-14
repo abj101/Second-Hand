@@ -21,7 +21,7 @@ def test_the_where_line_names_the_place_with_how_sure_and_never_shows_coordinate
     s, rec, _ = world(tmp_path); here = rec.of_area("a1")
     assert "position" not in card.card(s, card.options(s))
     rec.name(here, "PALLET HOUSE", "sign", step=1)  # a name just confirmed: sure, said by name
-    assert know.where(s) == "PALLET HOUSE" and card.card(s, []).startswith("Where: PALLET HOUSE")
+    assert know.where(s) == "PALLET HOUSE" and card.card(s, []).splitlines()[:2] == ["You are the player.", "Where: PALLET HOUSE."]
     here.confirmed = -10 ** 6; here.names.clear(); here.caption = "a small room"
     assert know.where(s) == 'probably the place that looks like "a small room"'  # nothing confirmed it: a guess, by caption
     b = rec.new("place", 1, area="a9", caption="a small hall"); s.map._mint()  # a second place looks as much like the screen

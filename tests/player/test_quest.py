@@ -1,104 +1,131 @@
-"""Quests: one op per event, every quote checked against the event's own text, the focus on the card."""
+"""Quests: a line with no quote marks of ours, the wants the words back, the closes the words show, and the focus and targets code measures."""
 from types import SimpleNamespace
 
 from player import card
 from player.quest import Quests
-from tests.player.screens import sensed, view
+from tests.player.screens import sensed
 
 
 def qs(tmp_path, goal="Leave the lab."):
     return Quests(tmp_path / "memory", goal=goal)
 
 
-def texts(s, *lines):
-    s.texts.extend(lines)
+def ev(said=("OAK: choose one of them!",), **more):
+    return {"said": [{"text": t, "opened_by": "facing", "faced": "person", "speaker": "OAK" if t.startswith("OAK:") else "",
+                      "area": "a1", "pos": [0, 0], "faced_cell": []} for t in said],
+            "did": "press A", "then": "moved on", "arrived": None, "refused": [], "dead": 0, "stuck": False, **more}
 
 
-def reply(kind="none", objective="", quote="", qid="", focus="", do=1):
-    return {"understood": "something happened", "op": {"kind": kind, "id": qid, "objective": objective, "quote": quote}, "focus": focus, "do": do, "note": "x"}
+def want(quote, objective="do it"): return {"quote": quote, "objective": objective}
 
 
-def test_the_bench_goal_is_quest_zero_and_can_be_closed_like_any_other(tmp_path):
-    q = qs(tmp_path, goal="Choose one of the POKéMON on the table.")
-    assert [(x["id"], x["status"], x["quote"]) for x in q.quests] == [("Q0", "active", "told at start")]
-    _, why, _ = q.apply(reply("close", qid="Q0", quote="told at start"), {"texts": ["told at start"]}, sensed(tmp_path), [])
-    assert q.quests[0]["status"] == "done" and q.focus() is None
+def wants(*w): return {"understood": "something was asked", "wants": list(w)}
 
 
-def test_an_add_needs_a_quote_from_this_event_and_a_close_can_use_the_place_name(tmp_path):
-    s = sensed(tmp_path)
-    q = qs(tmp_path)
-    q.apply(reply("add", objective="choose one of the balls", quote="choose one of them"), {"texts": ["OAK: choose one of them!"]}, s, [])
-    assert [x["objective"] for x in q.active()] == ["Leave the lab.", "choose one of the balls"]
-    q.apply(reply("add", objective="go shopping", quote="buy a potion"), {"texts": ["OAK: choose one of them!"]}, s, [])
-    assert len(q.active()) == 2  # rejected: the quote is not in what the event showed
+def done(**per): return per
+
+
+def test_a_quest_line_says_heard_and_keeps_no_quote_marks_around_our_own_words(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
+    assert q.line(q.quests[0]) == "Q0 [active] Leave the lab. (given at start)"
+    q.apply_wants(wants(want("go north to the road", "go north")), ev(("Go north to the road.",)), s)
+    assert q.line(q.quests[-1]) == "Q1 [active] go north (heard: go north to the road)"
+    assert '"' not in q.line(q.quests[-1])
+
+
+def test_a_goal_that_names_nothing_to_do_starts_no_quest(tmp_path):
+    assert qs(tmp_path, goal="").quests == []
+    assert [q["id"] for q in qs(tmp_path, goal="Leave the lab.").quests] == ["Q0"]
+
+
+def test_a_want_from_outside_the_text_is_rejected_and_one_that_repeats_a_quest_adds_evidence(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
+    added, evidence, rejected = q.apply_wants(wants(want("buy a potion"), want("choose one of them!")), ev(), s)
+    assert added == ["Q1"] and evidence == [] and [r["why"] for r in rejected] == ["not in what the game said"]
+    added, evidence, _ = q.apply_wants(wants(want("choose one!")), ev(("OAK: choose one of them!",)), s)
+    assert added == [] and evidence == ["Q1"] and len(q.quests) == 2  # the newer quote is the newest evidence
+    assert q.quests[-1]["words"] == "choose one!" and q.quests[-1]["step"] == s.step
+
+
+def test_a_want_that_is_the_players_own_action_is_rejected_but_a_vocative_one_passes(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
+    s.name = "RED"
+    _, _, rejected, = q.apply_wants(wants(want("RED turned on the PC.")), ev(("RED turned on the PC.",)), s)
+    assert [r["why"] for r in rejected] == ["the player's own action"]
+    assert q.apply_wants(wants(want("RED, raise your young monster by making it fight!")), ev(("RED, raise your young monster by making it fight!",)), s)[0] == ["Q1"]
+
+
+def test_done_closes_on_the_quote_it_shows_in_the_text_or_the_arrival_name_and_on_nothing_else(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
+    assert q.apply_done(done(Q0={"happened": True, "quote": "told at start"}), ev(("You got it!",)), s) == []
+    assert q.apply_done(done(Q0={"happened": True, "quote": "you got it"}), ev(("You got it!",)), s) == ["Q0"]
+    assert q.quests[0]["status"] == "done"
+    other = qs(tmp_path / "b")
+    assert other.apply_done(done(Q0={"happened": True, "quote": "put back where you started"}),
+                            ev((), then="put back where you started", refused=["walk south"]), sensed(tmp_path / "b")) == []
+    assert other.apply_done(done(Q0={"happened": False, "quote": "OAK'S LAB"}), ev((), arrived="a1"), sensed(tmp_path / "b")) == []
+
+
+def test_an_arrival_closes_a_quest_whose_quote_differs_only_in_punctuation(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
     s.map.areas[s.map.area].name = "OAK'S LAB"
-    q.apply(reply("close", qid="Q1", quote="OAK'S LAB"), {"texts": []}, s, [])
-    assert next(x for x in q.quests if x["id"] == "Q1")["status"] == "done"
+    assert q.apply_done(done(Q0={"happened": True, "quote": "OAKS LAB"}), ev((), arrived=s.map.area), s) == ["Q0"]
 
 
-def test_no_op_changes_nothing_and_the_focus_moves_the_named_quest_first(tmp_path):
-    s = sensed(tmp_path)
-    q = qs(tmp_path)
-    before = list(q.quests)
-    assert q.apply(reply("none"), {"texts": ["Push START to open the MENU!"]}, s, [])[0] == "none"
-    assert q.quests == before
-    q.apply(reply("add", objective="find OAK", quote="look for me"), {"texts": ["MOM: look for me"]}, s, [])
-    q.apply(reply("none", focus="Q1"), {"texts": []}, s, [])
-    assert q.focus()["id"] == "Q1"
+def test_focus_is_the_active_quest_with_the_newest_evidence_and_a_tie_goes_to_the_newest_quest(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
+    q.apply_wants(wants(want("go north to the road", "go north")), ev(("Go north to the road.",)), s)
+    assert q.focus()["id"] == "Q1" and q.focus_line().startswith("Q1 [active] go north")
+    s.step = 5
+    q.apply_wants(wants(want("wait here", "wait")), ev(("Wait here.",)), s)
+    assert q.focus()["id"] == "Q2" and q.others_line() == "Other quests: Leave the lab. (Q0); go north (Q1)"
+    s.step = 9
+    q.apply_wants(wants(want("go north to the road", "go north")), ev(("Go north to the road.",)), s)
+    assert q.focus()["id"] == "Q1" and q.quests[-1]["status"] == "active"  # the newest evidence wins, wherever the quest was born
+    s.step = 9
+    q.apply_wants(wants(want("wait here", "wait")), ev(("Wait here.",)), s)
+    assert q.focus()["id"] == "Q2"  # the same step: the quest that was added last is the newest
 
 
-def test_a_sixth_active_quest_drops_the_oldest_one_that_is_not_the_focus(tmp_path):
-    s = sensed(tmp_path)
-    q = qs(tmp_path)
-    for i in range(5):
-        q.apply(reply("add", objective=f"goal {i}", quote="look for me"), {"texts": ["MOM: look for me"]}, s, [])
-    assert len(q.active()) == 5
-    q.apply(reply("add", objective="the sixth", quote="look for me"), {"texts": ["MOM: look for me"]}, s, [])
-    assert len(q.active()) == 5 and "the sixth" in [x["objective"] for x in q.active()]
+def test_a_record_opened_by_facing_gives_its_quest_the_option_at_the_faced_cell(tmp_path):
+    s, q = sensed(tmp_path), qs(tmp_path)
+    box = card.Option(1, "thing", "check the box, 2 steps east (not checked yet)", card.Dest("thing", s.map.area, (2, 0)), "measured")
+    held = want("shut tight", "open it")
+    record = {"text": "The box is shut tight.", "opened_by": "facing", "faced": "thing", "speaker": "", "area": s.map.area, "pos": [0, 0], "faced_cell": [2, 0]}
+    q.apply_wants(wants(held), {"said": [record], "then": "moved on"}, s, [box])
+    assert q.quests[-1]["target"] == card.okey(box.kind, box.target, s) != ""
+    s.goal_key = q.goal_key()
+    assert q.goal_key() == q.quests[-1]["target"]
 
 
-def test_the_card_shows_the_focus_quest_and_one_line_for_the_rest(tmp_path):
-    s = sensed(tmp_path)
-    q = qs(tmp_path, goal="Leave the lab.")
-    q.quests.append({"id": "Q1", "objective": "find OAK", "quote": "look for me", "status": "active", "born": 1})
-    s.story, s.quest_line = q.focus_line(), q.others_line()
-    text = card.card(s, card.options(s))
-    assert 'Goal: Leave the lab. — because "told at start"' in text
-    assert "Other quests: find OAK (Q1)" in text
+def test_a_speaker_record_gives_the_option_where_that_record_was_last_seen(tmp_path):
+    s, q = sensed(tmp_path), qs(tmp_path)
+    box = card.Option(1, "thing", "check the person, 3 steps east", card.Dest("thing", s.map.area, (3, 0)), "measured")
+    s.records = SimpleNamespace(by_name=lambda n: SimpleNamespace(spot=[s.map.area, 3, 0], where_of=lambda: (s.map.area, (3, 0))))
+    record = {"text": "MOM: PROF.OAK is looking for you.", "opened_by": "walking", "faced": "", "speaker": "MOM", "area": s.map.area,
+              "pos": [0, 0], "faced_cell": []}  # a text that came up on its own, from the person the records know as MOM
+    q.apply_wants(wants(want("is looking for you", "find PROF.OAK")), {"said": [record], "then": "moved on"}, s, [box])
+    assert q.quests[-1]["target"] == card.okey(box.kind, box.target, s)
 
 
-def test_the_packet_names_the_event_the_quest_log_and_the_options(tmp_path):
-    s = sensed(tmp_path)
-    q = qs(tmp_path)
-    packet = q.packet(s, {"kind": "text"}, card.options(s), did="press A", keys=["A"],
-                      shown=[("OAK: choose one of them!", "a person you faced")], then="moved on")
-    assert 'You did: press A (keys: A)' in packet and "a person you faced" in packet
-    assert "Then: moved on" in packet and "Where:" in packet and "Quests:" in packet and "Options:" in packet
+def test_a_want_no_record_points_at_stores_no_target(tmp_path):
+    s, q = sensed(tmp_path), qs(tmp_path)
+    box = card.Option(1, "thing", "check the box", card.Dest("thing", s.map.area, (2, 0)), "measured")
+    q.apply_wants(wants(want("choose one of them!")), ev(), s, [box])
+    assert q.quests[-1]["target"] == "" and q.goal_key() == ""
 
 
-def test_the_event_is_one_of_the_five_kinds_and_prefers_the_last_thing_that_happened(tmp_path):
-    s = sensed(tmp_path)
-    q = qs(tmp_path)
-    assert q.event(s, heard=["a new line"], area="a1")["kind"] == "text"
-    assert q.event(s, heard=[], area="a1", refused=["explore a1"])["kind"] == "refused"
-    assert q.event(s, heard=[], area="a1", dead=2)["kind"] == "dead"
-    assert q.event(s, heard=[], area="a1", stuck=True)["kind"] == "stuck"
-    assert q.event(s, heard=[], area="a1") is None
+def test_the_packet_says_who_the_player_is_what_was_said_and_the_quests_and_nothing_else(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
+    packet = q.packet(s, ev())
+    assert packet.startswith("You are the player.\nThe game said:\n- [OAK] \"OAK: choose one of them!\"\nYour quests:\n- Q0 [active] Leave the lab. (given at start)")
+    assert "Known here" not in packet and "Options:" not in packet and "You did:" not in packet
+    s.name = "RED"
+    assert q.packet(s, {"said": [], "arrived": "a1"}).startswith("You are RED.\nThe game said: nothing new\nArrived: ")
 
 
-class Thinky:
-    """A model that accepts `think` and records it."""
-
-    def __init__(self): self.seen = []
-
-    def ask(self, system, user, tools, schema, role=None, think=None):
-        self.seen.append(think)
-        return SimpleNamespace(data=reply("none"))
-
-
-def test_the_offline_set_turns_thinking_off_on_the_same_call(tmp_path):
-    m, q = Thinky(), qs(tmp_path)
-    q.ask(m, "packet", think=False)
-    q.ask(m, "packet")
-    assert m.seen == [False, True]  # the live call thinks; the think-off arm spends nothing on it
+def test_the_packet_lists_the_five_active_quests_with_the_newest_evidence_first(tmp_path):
+    q, s = qs(tmp_path), sensed(tmp_path)
+    q.quests += [{"id": f"Q{i}", "objective": f"goal {i}", "words": f"words {i}", "status": "active", "step": i} for i in range(1, 7)]
+    packet = q.packet(s, ev())
+    assert [l for l in packet.splitlines() if l.startswith("- Q")] == [f"- Q{i} [active] goal {i} (heard: words {i})" for i in (6, 5, 4, 3, 2)]

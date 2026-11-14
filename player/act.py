@@ -1,6 +1,9 @@
 """Carrying out one chosen option. Reflexes, and only these: run the intention, advance a text box that offers no choice, stop on a wake."""
+import json
+import re
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from PIL import ImageChops
 
@@ -14,6 +17,7 @@ from player.watch import LOW, health
 UNKNOWN, NO_PROGRESS, SEEN_TEXTS, ADVANCE, WALK, BATCH = 6, 8, 20, 30, 30, 100  # BATCH: untried edges one explore pressed at most (fixm_s1: a room held 84 untried edges, the old cap of 20 ended every sweep before the cut-predicted stairs, which go last)
 TYPED = 3  # A presses on a text-entry screen
 NOTHING = 3  # move presses in a row that change no pixel end the walk (fix-s 4: a frontier walk pressed DOWN 24 times on a dead screen)
+SAME = 8  # cells of the 81-cell screen that may differ and the screen still be the same place: the sprites that moved; one cell of scroll moves 9 ground cells
 LEGS, FRONT_IDLE, SEEN = 6, 3, ("door", "stairs", "person", "sign")  # a trip: exits crossed at most, edges in a row on a bearing that bring no new cell, the kinds that are worth stopping for when first seen
 ROUNDS, NO_EFFECT, FIGHT = 20, 2, "FIGHT"  # a repeat: rounds at most, rounds in a row without an enemy drop that end it, the main battle menu's entry that opens the moves (Pokemon Red's)
 
@@ -23,16 +27,41 @@ class Wake:
     kind: str; effects: list = field(default_factory=list); presses: list = field(default_factory=list); detail: str = ""; typed: str = ""  # typed: 'text field changed: now "AB"' when a small part of a screen changed (a typed letter)
 
 
+SPEAKER = re.compile(r"^([A-Z][A-Z .]{1,18}?):\s")  # a leading NAME: in capitals: the speaker, not a game word
+THENS = ("a choice opened", "put back where you started", "the screen changed to a new place", "nothing changed", "moved on")
+
+
 def clean(text):
     """A text without its box frame: per line the leading and trailing '?' (frame glyphs the letter table cannot read) and spaces stripped, empty lines dropped. # a real '?' at a line end is lost; fix in the reader if it matters."""
     return "\n".join(l for l in (l.strip(" ?") for l in str(text).split("\n")) if l)
+
+
+def _extends(last, first):
+    """`last` with `first` merged into it when the page caught the same line mid-way (a tail of one is the head of the next), else None."""
+    for n in range(min(len(last), len(first)), 2, -1):
+        if last.endswith(first[:n]): return last + first[n:]
+    return None
+
+
+def stitch(pages):
+    """Join the pages of one box run: a page's leading lines already at the end of the run are dropped, a first line that continues the last line (the typewriter caught mid-line) is merged into it, and the lines are joined with a space."""
+    out = []
+    for page in pages:
+        lines = [l for l in str(page).split("\n") if l.strip()]
+        if not lines: continue
+        if out and (merged := _extends(out[-1], lines[0])) is not None:
+            out[-1] = merged; lines = lines[1:]
+        for n in range(min(len(lines), len(out)), 0, -1):  # the longest run of whole lines this page repeats
+            if lines[:n] == out[-n:]: lines = lines[n:]; break
+        out += lines
+    return " ".join(out)
 
 
 class _Act:
     def __init__(self, env, s):
         self.env, self.s, self.keys, self.cells = env, s, [], {(s.map.area, tuple(s.map.pos))}
         self.layout, self.stall, self.moved, self.cut, self.new_text = s.view.layout, 0, False, False, False
-        self.stop, self.read = "", []  # stop: the edge and reason an explore ended on; read: texts read since this decision began
+        self.stop, self.read, self.reread = "", [], []  # stop: the edge and reason an explore ended on; read: texts read since this decision began; reread: ones the run had already read
         self.alarm, self.battle, self.low = "", False, health(s.readings, "you")  # alarm: battle_end | low_health, set by the readouts after a press; battle: an enemy health was read
         self.battle, self.low = health(s.readings, "enemy") is not None, self.low is not None and self.low < LOW
         self.asked, self.seen, self.heard = None, 0, 0  # the edge the interact button was last pressed on (what it showed and the menu it opened are stored on it), and the texts and re-reads counted so far
@@ -114,7 +143,7 @@ class _Act:
         s.looks.record(ahead, "A", out, place=s.map.area, cell=at, step=s.step, under=under)
         e = s.map.edge(s.map.area, at, d); e.asked[out] += 1
         self.asked, self.seen, self.heard = e, seen, len(s.reread)
-        if advance: self.advance()  # a sweep leaves the box open: it stops at it and wakes the decider (carry_out calls `note` once the box is closed)
+        if advance: self.advance(opened_by="facing")  # a sweep leaves the box open: it stops at it and wakes the decider (carry_out calls `note` once the box is closed)
         self.note()
         return out
 
@@ -128,19 +157,21 @@ class _Act:
         self.seen, self.heard = len(s.texts), len(s.reread)
         if kind(s) == "menu": e.opens = list(dict.fromkeys(m[2].rstrip("? ") for m in menu(s)[1]))[:6]
 
-    def advance(self):
-        """Press A through a box with no choice until it closes, a choice appears, or the cap; every new page is read into s.texts."""
-        s = self.s
+    def advance(self, opened_by="", tail=False):
+        """Press A through a box with no choice until it closes, a choice appears, or the cap; every new page is read into s.texts and the run becomes one conversation record."""
+        s, pages = self.s, []
         for _ in range(ADVANCE):
-            if kind(s) != "text" or self.stalled(): return
+            if kind(s) != "text" or self.stalled(): break
             reading = s.letters.read(s.view.glyphs); text = clean(reading.text)
             if text and text not in s.texts[-SEEN_TEXTS:]:
-                s.texts.append(text); self.read.append(text); self.new_text = True; s.map.name_here(text, s.step)
+                s.texts.append(text); self.read.append(text); self.new_text = True; s.map.name_here(text, s.step); pages.append(text)
                 if s.map.area: s.text_places.append((text, s.map.area, tuple(s.map.pos), s.map.facing))
                 if reading.unknown: s.unread.append((s.frame, s.view.glyphs, frozenset(s.view.glyphs[r][c] for r, c in reading.unknown)))
                 _cleared(s)
-            elif text: s.reread.append((s.step, text))  # a text read again: an objective quoting it was already carried out
+            elif text: s.reread.append((s.step, text)); self.reread.append(text)  # a text read again: an objective quoting it was already carried out
             self.press("A")
+        if pages: _said(s, pages, opened_by or ("walking" if self.tried else "by itself"), tail)
+        if pages: s.said_tail = kind(s) == "text"  # the box was left up: its tail belongs to this record
 
     def turned(self):
         """After the box closed: the move press that opened a text left the player where it started or behind (the odometer saw the walk back): the edge remembers it, with the text."""
@@ -276,6 +307,48 @@ class _Act:
         return "no_such_option"
 
 
+def then(s, wake, area):
+    """The outcome of one decision, the first that holds, from signals already measured: a choice on screen, a refusal, a new place, no change, else moved on."""
+    if kind(s) == "menu": return THENS[0]
+    if getattr(s, "refused_now", False): return THENS[1]
+    if s.map.area != area: return THENS[2]
+    if wake is not None and wake.effects == ["no_change"]: return THENS[3]
+    return THENS[4]
+
+
+def _face(s):
+    """The cell the player faces, or None."""
+    d = DELTA.get(s.map.facing)
+    return (s.map.pos[0] + d[0], s.map.pos[1] + d[1]) if d else None
+
+
+def _faced(s):
+    """What stands in the cell the player faces: a track is a person, anything else a thing."""
+    cell = _face(s)
+    if cell is None: return ""
+    return "person" if any(thing.area == s.map.area and tuple(thing.pos) == cell for thing, _ in s.map.tracked.values()) else "thing"
+
+
+def _said(s, pages, opened_by, tail):
+    """One conversation record: the pages of this box run stitched, how the box opened, who or what was faced, the speaker a leading NAME: gives.
+    A box already up when the decision started continues the record it belongs to (its tail), keeping that record's `opened_by`."""
+    text = stitch(pages)
+    if not text: return
+    if tail and getattr(s, "said_tail", False) and s.said:
+        s.said[-1]["text"] = stitch([s.said[-1]["text"], text]); return
+    m = SPEAKER.match(pages[0].split("\n")[0])
+    cell = _face(s) if opened_by == "facing" else None
+    s.said.append({"step": s.step, "at": s.step, "text": text, "opened_by": opened_by, "faced": _faced(s) if opened_by == "facing" else "",
+                   "faced_cell": list(cell) if cell else [], "speaker": m.group(1).strip() if m else "", "area": s.map.area, "pos": list(s.map.pos), "then": ""})
+
+
+def save_said(s):
+    """Write the run's conversation records (with their outcome) to memory/said.jsonl."""
+    folder = Path(s.map.folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "said.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in s.said), encoding="utf-8")
+
+
 def _cleared(s):
     """A text read from another place or person answers a refusal: its mark goes (it is not the same refusal any more)."""
     here, marks = (s.map.area, tuple(s.map.pos), s.map.facing), getattr(s, "refused", None)
@@ -283,14 +356,35 @@ def _cleared(s):
         if r["where"] != here: del marks[k]
 
 
+def _sight(cells):
+    """The screen's cells with the player's own cell blanked: the player's sprite and its facing are not a place to stand, and they differ between
+    two visits to the same cell (the game turns the player as it walks it back)."""
+    return tuple(tuple("" if (c, r) == PLAYER else look for c, look in enumerate(row)) for r, row in enumerate(cells))
+
+
+def put_back(frame0, cells0, s):
+    """The option ends where it started: no pixel differs, or the 9x9 cells look as they did (the odometer was fooled in s4 and thought the player had walked).
+    A sprite that moved between the two visits is not a place: a cell of scroll moves a whole row or column of ground, a walk-back moves only the people."""
+    if frame0 is not None and s.frame is not None and hasattr(frame0, "convert"):
+        if ImageChops.difference(frame0.convert("RGB"), s.frame.convert("RGB")).getbbox() is None: return True
+    if cells0 is None: return False
+    return sum(x != y for before, after in zip(_sight(cells0), _sight(s.view.cells)) for x, y in zip(before, after)) <= SAME
+
+
 def carry_out(env, sensed, option, keys=(), cell=None):
     s, act = sensed, _Act(env, sensed)
     area, start = s.map.area, tuple(s.view.pos)  # the option's own place: a refusal is measured against it, not the odometer (fooled in s4)
+    frame0, cells0 = s.frame, s.view.cells  # the option's own screen: a walk the game walked back ends on it
     before = rows(s) if s.view.layout != "open" else None
     status = act.run(option, keys, cell)
     act.advance(); act.note(); act.turned()
-    if act.read and kind(s) == "world" and tuple(s.view.pos) == start:  # a text opened and the player stood where the option started: the game refused it
-        getattr(s, "refused", {}).setdefault((okey(option.kind, option.target, s), area), {"said": act.read[0].split("\n")[0][:70], "where": (area, start, s.map.facing)})
+    # a text opened and the player stood where the option started (a walk: on the same screen again): the game refused it. A text read again is the game saying it
+    # again, so a refusal repeated counts. A walk is measured on its screen: the view's position is the option's own start position when the odometer is blind
+    # (s4's cutscene), so it cannot say the player came back; a menu has no screen of its own to compare, and keeps the position.
+    said = act.read or act.reread
+    walked_back = option.kind in DEST and put_back(frame0, cells0, s)
+    s.refused_now = bool(said and kind(s) == "world" and (walked_back if option.kind in DEST else tuple(s.view.pos) == start))
+    if s.refused_now: getattr(s, "refused", {}).setdefault((okey(option.kind, option.target, s), area), {"said": said[0].split("\n")[0][:70], "where": (area, start, s.map.facing)})
     fld = typed(before, rows(s)) if before and s.view.layout == act.layout else ""  # fixm_s1: a typed letter changed 1 glyph row and no effect measured it
     effects = [e for e, on in (("place_changes", act.cut), ("text_appears", act.new_text), ("screen_changes", s.view.layout != act.layout),
                                ("view_scrolled", act.moved), ("text_field_changed", fld)) if on] or ["no_change"]
@@ -312,6 +406,6 @@ def carry_out(env, sensed, option, keys=(), cell=None):
 
 
 def settle_text(env, sensed):
-    """The reflex at the start of a decision: advance a choiceless text box (battle text included) before the decider is asked."""
-    act = _Act(env, sensed); act.advance()
+    """The reflex at the start of a decision: advance a choiceless text box (battle text included) before the decider is asked. Its tail joins the record of the box it belongs to."""
+    act = _Act(env, sensed); act.advance(opened_by="by itself", tail=True)
     return act.keys

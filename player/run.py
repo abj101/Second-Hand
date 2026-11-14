@@ -48,9 +48,36 @@ class Sensed:
     watch: object = None; readings: list = field(default_factory=list); status: str = ""  # the named readouts of the layout, and what they read on this frame
     eyes: object = None  # player.eyes.Eyes: the learned walkable chance that ranks untested cells and costs unknown ground
     refused: dict = field(default_factory=dict)  # (option key, area) -> {"said", "where"}: where the game stopped this option and why (A4)
+    said: list = field(default_factory=list); said_tail: bool = False  # the conversations read, one stitched record each; whether the last box was left up
+    quests: bool = False; refused_now: bool = False  # quests on: the card's one directive source; the last carry_out was refused by the game
+    name: str = ""  # who the player is: typed at name entry or given at start (memory/self.json)
+    goal_key: str = ""  # the card key of what the focus quest points at (the option it tags)
 
 
 def runs_dir(): return Path(os.getenv("AVATAR_RUNS", "runs"))
+
+
+SELF = "self.json"
+
+
+def read_name(mem):
+    """(name, from) from memory/self.json, else ('', ''). Loaded on start and on resume."""
+    try: data = json.loads((Path(mem) / SELF).read_text(encoding="utf-8"))
+    except (OSError, ValueError): return "", ""
+    name = data.get("name") if isinstance(data, dict) else None
+    return (str(name), str(data.get("from") or "")) if isinstance(name, str) and name.strip() else ("", "")
+
+
+def write_name(mem, name, source):
+    """`{"name": str, "from": "typed" | "start"}`: who the player is, kept across decisions and resumes."""
+    mem = Path(mem); mem.mkdir(parents=True, exist_ok=True)
+    (mem / SELF).write_text(json.dumps({"name": name, "from": source}, ensure_ascii=False), encoding="utf-8")
+
+
+def named(s, name):
+    """Give the player its name: it goes in the packet and on the card, and its words are never a lead target."""
+    s.name = name
+    if name: s.typed |= {x for x in re.split(r"\W+", name.upper()) if len(x) >= 3}
 
 
 def seed_stores(folder, root=None):
@@ -166,24 +193,29 @@ def _new(a, b, s, heard):
     return out + (["readout changed"] if fresh else []) + (["lead closed"] if b["closed"] > a["closed"] else []) + (["name given"] if b.get("named", 0) > a.get("named", 0) else []) + (["said link"] if b.get("said", 0) > a.get("said", 0) else [])
 
 
-def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", atlas=None, quests=False):
-    """`atlas`: an atlas folder (player.atlas.rebuild); its records load as guesses. `progress` prefixes the per-decision progress line on stderr (the bench and ladder put their episode or seed there)."""
+def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", atlas=None, quests=False, name=""):
+    """`atlas`: an atlas folder (player.atlas.rebuild); its records load as guesses. `progress` prefixes the per-decision progress line on stderr (the bench and ladder put their episode or seed there).
+    `name`: who the player is, given at start (bench states start after naming); without it the name typed at name entry is loaded from memory/self.json."""
     folder = Path(folder); mem = folder / "memory"; (folder / "frames").mkdir(parents=True, exist_ok=True); mem.mkdir(exist_ok=True)
     looks = LookTable(folder / "looks.jsonl", folder.name); rv = Reviewer(folder, folder.name); wrote = 0
     rv.records = Records(mem, looks, atlas and Path(atlas) / "records.json")
     eye = eyemod.Eyes(folder)
     s = Sensed(env, Senses(), None, Map(mem, looks, eye), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0, watch=Watchers(folder, folder.name), records=rv.records, eyes=eye)
-    q = Quests(mem, goal=goal, log=rv._log) if quests else None  # the quest log and its one call; None: the old goal and lead paths, unchanged
-    texts_seen, last_area, dead_run, seen_refused, pending, said = 0, None, 0, set(), None, ("", (), "")
+    q = Quests(mem, goal=goal) if quests else None  # the quest log and its two calls; None: the old goal and lead paths, unchanged
+    s.quests = bool(q)
+    if name: write_name(mem, name, "start")
+    named(s, name or read_name(mem)[0])
+    last_area, dead_run = None, 0
     env.listen(s.senses.listen); s.senses.listen(env.screenshot(), 0)
     press, pressed = env.press, []
     def logged(key, *a, **k): pressed.append(key); return press(key, *a, **k)
     env.press = logged
-    out, nones, stop = {"decisions": 0, "stop": "decisions"}, 0, None
+    out, nones, stop = {"decisions": 0, "stop": "decisions", "name": ""}, 0, None
     heard, late, last = set(), None, None  # texts read before (letters only); late: (journal entry, snapshot at its end) still waiting for the observation its action led to
     try:
         for n in range(1, decisions + 1):
             s.step, model.step, calls, pressed[:] = n, n, getattr(model, "seq", 0), []
+            s.refused_now = False
             seen = (sum(len(a.cells) for a in s.map.areas.values()), len(s.texts))
             _observe(s)
             s.watch.see(s, model)  # the first sight of a layout (its kind, a guess) and its readouts named: one call; later frames are read by code
@@ -202,11 +234,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             s.frame.save(folder / "frames" / f"{n:06d}.png")
             fought = health(s.readings, "enemy") is not None  # a battle is on screen or was fought in this decision: its text is not a lead
             pick = next((o.n for o in opts if o.kind == "cell"), None)  # the gridded picture goes out only on a decision that offers the grid option
-            ev, d = (pending if q and not order else None), None
-            if ev:  # an event step: the quest call is the decision and the decider is not asked
-                do, _, secs = q.step(model, s, ev, opts, q.packet(s, ev, opts, did=said[0], keys=said[1]))
-                d = decide.Decision(do, "quest", [], 1, secs * 1000) if do else None
-            if not order and d is None: d = decide.decide(model, text, len(opts), [card.grid(s.frame)] if pick else (), pick)
+            d = None if order else decide.decide(model, text, len(opts), [card.grid(s.frame)] if pick else (), pick)
             row = {"step": n, "screen": card.kind(s), "place": (s.map.area and s.map.region()) or s.map.area, "tile": list(s.map.pos), "frame": f"frames/{n:06d}.png"}
             late = None; wake = None
             if d is None and not order:
@@ -218,29 +246,43 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
                 nones, option = 0, order.option if order else opts[d.do - 1]
                 note = "continue" if order else d.note
                 entry = s.journal.open(n, ("continue: " if order else "") + option.text, note)
-                target, key, before = card.target(option, s), card.okey(option.kind, option.target, s), card.screen(s)
+                target, key, before, area0 = card.target(option, s), card.okey(option.kind, option.target, s), card.screen(s), s.map.area
                 rv.use(option, n)
                 shown = s.frame
                 wake = act.carry_out(env, s, option, d.keys or (["A"] if option.kind == "buttons" else []) if d else [], d.cell if d else None)
                 fought |= wake.kind == "battle_end"
                 end = _snap(s, rv); late = (entry, end)
                 s.journal.close(entry, wake=wake.kind, effects=wake.effects, outcome=wake.detail, key=key, cont=bool(order), info=wake.typed, new=_new(now, end, s, heard), cells=_cells(now, end), idle=before is not None and card.screen(s) == before, nochange=wake.effects == ["no_change"] and card.kind(s) == "world", still=ImageChops.difference(shown.convert("RGB"), s.frame.convert("RGB")).getbbox() is None, keys=list(wake.presses)[:12])
-                if wake.typed and (m := re.search(r'now "([^"]*)"', wake.typed)): s.typed |= {x for x in re.split(r"\W+", m.group(1).upper()) if len(x) >= 3}
+                if wake.typed and (m := re.search(r'now "([^"]*)"', wake.typed)):
+                    s.typed |= {x for x in re.split(r"\W+", m.group(1).upper()) if len(x) >= 3}
+                    if typed_name := " ".join(m.group(1).split()): write_name(mem, typed_name, "typed"); named(s, typed_name)  # the name entry: the last value before it closed
                 if len(s.texts) > seen[1]: s.text_at = n
+                act.save_said(s)
                 _teach(s, model)
                 if order: order.n += 1
                 s.order = _order(s, option, wake, order or s.order)
                 row.update(choice={"verb": "continue" if order else option.kind, "target": target, "why": note, "text": option.text}, outcome={"effects": wake.effects, "wake": wake.kind})
             rv.records.hear(s); rv.step(model, s, fought)
-            if q:  # the event this decision leaves behind, and the card's quest lines for the next one
-                fresh = [t for t in s.texts[texts_seen:] if not _garbled(t)]
-                arrival = bool(last_area and s.map.area and s.map.area != last_area)
-                dead_run = dead_run + 1 if (wake and wake.kind == "blocked" and wake.typed == "nothing moved") else 0
-                refused_new = sorted(set(s.refused) - seen_refused)
-                texts_seen, last_area, seen_refused = len(s.texts), s.map.area, set(s.refused)
-                pending = ({"kind": "arrival", "texts": [], "area": s.map.area, "refused": [], "dead": 0} if arrival
-                           else q.event(s, heard=fresh, area=s.map.area, refused=refused_new, dead=dead_run, stuck=stuck))
-                s.story, s.quest_line = q.focus_line() or s.story, q.others_line()
+            then = act.then(s, wake, area0) if d or order else "moved on"  # the outcome of the option this decision carried out
+            for rec in s.said:
+                if rec.get("at") == n and not rec.get("then"): rec["then"] = then
+            if s.said: act.save_said(s)
+            # the one event this decision leaves behind, with the options it was chosen from: written even with quests off (Part C cuts its cases from it)
+            fresh = [r for r in s.said if r.get("at") == n]
+            arrived = s.map.area if last_area and s.map.area and s.map.area != last_area else None
+            dead_run = dead_run + 1 if (wake and wake.kind == "blocked" and wake.typed == "nothing moved") else 0
+            new = bool(fresh or arrived or s.refused_now or dead_run >= 2 or stuck)
+            ev = {"step": n, "said": fresh, "did": row["choice"]["text"], "then": then, "arrived": arrived,
+                  "refused": [row["choice"]["text"]] if s.refused_now else [], "dead": dead_run, "stuck": bool(stuck),
+                  "area": s.map.area, "pos": list(s.map.pos)}
+            if new:
+                with (mem / "events.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"step": n, "run": folder.name, "event": ev, "options": [{"n": o.n, "text": o.text, "kind": o.kind} for o in opts],
+                                        "journal": s.journal.lines(6), "places": {a.id: a.name or a.caption for a in s.map.areas.values() if a.name or a.caption}},
+                                       ensure_ascii=False) + "\n")
+            last_area = s.map.area
+            if q and not order and new: q.step(model, s, ev, opts)  # this decision's event, asked now: the next card is built from the answer, and no quest call picks an option
+            if q: s.story, s.quest_line, s.goal_key = q.focus_line(), q.others_line(), q.goal_key()
             row.update(calls=getattr(model, "seq", 0) - calls, ms=round(d.ms) if d else 0)
             with (folder / "trace.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
             with (folder / "presses.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"step": n, "keys": list(pressed)}) + "\n")
@@ -254,6 +296,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             if on_decision and on_decision(n, row): out["stop"] = "stopped by on_decision"; break
     finally:
         env.press = press
+    out["name"] = s.name
     return out
 
 

@@ -146,7 +146,8 @@ class Reviewer:
             if extra.get("goal"): self.goal = extra["goal"]; self.goalfile.parent.mkdir(parents=True, exist_ok=True); self.goalfile.write_text(json.dumps({"goal": self.goal}, ensure_ascii=False), encoding="utf-8")
             self._log("review", why="new_text", leads=len(self.leads))
         self.update(s)
-        s.objectives, s.story = self.live(getattr(s, "typed", ())), self.goal
+        if getattr(s, "quests", False): s.objectives, s.story = [], ""  # one directive source when quests are on: the quest log, not the reviewer (Part B5)
+        else: s.objectives, s.story = self.live(getattr(s, "typed", ())), self.goal
         self.file.parent.mkdir(parents=True, exist_ok=True); self.file.write_text(json.dumps(self.leads, ensure_ascii=False), encoding="utf-8")
     def stepback(self, model, s, items):
         """12 decisions with nothing new: one call. `items`: the untested list [(kind, text, target, source)]. The reply is {"stuck_because", "try": [numbers]}; the picked items become

@@ -217,3 +217,31 @@ def test_the_floor_drops_a_menu_row_idle_twice_and_a_world_option_unchanged_thre
     assert j.stuck() == set()
     put("pick box 0,0", idle=True); put("world a1", nochange=True)
     assert j.stuck() == {"pick box 0,0", "world a1"}  # both had something new every time: the tallies alone would never drop them
+
+
+def test_a_name_given_at_start_is_kept_in_memory_self_with_its_source(tmp_path, monkeypatch):
+    env = fake(monkeypatch)
+    model = StubModel([reply(kinds=["floor"]), reply(caption="a room"), reply(do=1, note="go", expect="view_scrolled")]); model.step = 0
+    out = run.play(env, model, tmp_path / "v3_n", goal="g", decisions=1, name="RED")
+    self_file = tmp_path / "v3_n" / "memory" / "self.json"
+    assert json.loads(self_file.read_text(encoding="utf-8")) == {"name": "RED", "from": "start"} and out["name"] == "RED"
+
+
+def test_a_name_typed_at_name_entry_is_kept_and_loaded_on_resume(tmp_path, monkeypatch):
+    env = fake(monkeypatch)
+    typed = run.act.Wake("screen_changed", ["screen_changes"], ["A"], typed='text field changed: now "ABC"')
+    monkeypatch.setattr(run.act, "carry_out", lambda *a, **k: typed)
+    model = StubModel([reply(kinds=["floor"]), reply(caption="a room"), reply(do=1, note="go", expect="view_scrolled")]); model.step = 0
+    run.play(env, model, tmp_path / "v3_t", goal="g", decisions=1)
+    assert json.loads((tmp_path / "v3_t" / "memory" / "self.json").read_text(encoding="utf-8")) == {"name": "ABC", "from": "typed"}
+    resume = StubModel([reply(kinds=["floor"]), reply(caption="a room"), reply(do=1, note="go", expect="view_scrolled")]); resume.step = 0
+    assert run.play(fake(monkeypatch), resume, tmp_path / "v3_t", goal="g", decisions=1)["name"] == "ABC"  # the resume knows who it is
+
+
+def test_without_a_name_the_player_is_unnamed_and_its_words_are_still_never_a_target(tmp_path):
+    assert run.read_name(tmp_path / "nowhere") == ("", "")
+    s = SimpleNamespace(typed=set())
+    run.named(s, "AJSSS")
+    assert s.name == "AJSSS" and s.typed == {"AJSSS"}
+    run.named(s, "")
+    assert s.name == "" and s.typed == {"AJSSS"}

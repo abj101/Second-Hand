@@ -91,7 +91,7 @@ def test_the_card_keeps_the_status_line_under_the_cap(tmp_path):
     s.objectives = [{"id": "L1", "status": "open", "quote": "y" * 60}] * 3
     s.journal.entries[:] = [{"n": i, "step": i, "option": "o" * 160, "note": "n"} for i in range(1, 7)]
     text = card.card(s, card.options(s))
-    assert len(text) <= card.CARD_CAP and s.status in text and text.splitlines()[1] == s.status
+    assert len(text) <= card.CARD_CAP and s.status in text and text.splitlines()[2] == s.status  # the name, where, then the status
 
 
 # ---- repeat until ----

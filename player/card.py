@@ -267,6 +267,8 @@ def options(s, wide=False):
         d = 0
         for i, t in enumerate(items):  # handles follow the listing
             if isinstance(t[2], Dest) and t[2].handle: d += 1; t[2].handle = f"D{d}"; items[i] = (t[0], re.sub(r"^D\d+: ", f"D{d}: ", t[1]), *t[2:])
+        goal = getattr(s, "goal_key", "")  # the option that reaches what the focus quest points at says so
+        if goal: items = [(t[0], f"{t[1]} (for your goal)", *t[2:]) if okey(t[0], t[2], s) == goal else t for t in items]
     u = getattr(s, "unreached", None)
     if u and u[0] == s.map.area and u[1] == tuple(s.map.pos):  # the picks that did not work from here
         items = [(o[0], o[1] + f" ({', '.join(u[2])} cannot be reached)", *o[2:]) if o[0] == "cell" else o for o in items]
@@ -329,7 +331,7 @@ def card(s, options):
         order_line = f"Standing order: to {goal.name or goal.kind}, {len(trip[1]) if trip else 0} legs left"
     while True:
         n = plan and sum(okey(o.kind, o.target, s) in {okey(x[0], x[2], s) for x in plan.items} for o in options)
-        head = [*([f"The screen has not changed for {FROZEN} decisions. The game may be frozen."] if options and frozen(s) else []), f"Where: {where}.", *([s.status] if s.status and (kind(s) != "menu" or s.layouts.get(s.view.layout) == "battle") else []), f"Goal: {(getattr(s, 'story', '') or s.goal)[:150]}", *([s.quest_line] if getattr(s, "quest_line", "") else []), *([order_line] if order else [])]
+        head = [f"You are {getattr(s, 'name', '') or 'the player'}.", *([f"The screen has not changed for {FROZEN} decisions. The game may be frozen."] if options and frozen(s) else []), f"Where: {where}.", *([s.status] if s.status and (kind(s) != "menu" or s.layouts.get(s.view.layout) == "battle") else []), f"Goal: {(getattr(s, 'story', '') or s.goal)[:150]}", *([s.quest_line] if getattr(s, "quest_line", "") else []), *([order_line] if order else [])]
         head += objs + know_lines + near_line
         if n: head.append(f"Plan (stepped back): {plan.why} Options 1-{n} are the plan.")
         if journal: head += ["Last decisions:", *journal]

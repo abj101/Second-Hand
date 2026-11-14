@@ -1,10 +1,13 @@
+from pathlib import Path
 from types import SimpleNamespace
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from player import act, card
-from player.senses import COLS, ROWS
+from player.senses import COLS, ROWS, cells
 from tests.player.screens import FLOOR, Script, glyph_rows, sensed, view
+
+FIXTURES = Path(__file__).with_name("fixtures")
 
 
 def go(tmp_path, monkeypatch, option, views, outcomes, keys=()):
@@ -207,3 +210,127 @@ def test_a_walk_that_opens_a_text_and_moves_on_is_not_refused(tmp_path, monkeypa
     env = Script(s, [view(), text, view(pos=(1, 0))]).patch(monkeypatch)
     act.carry_out(env, s, card.Option(1, "press", "press A", "A", "measured"))
     assert s.refused == {}
+
+
+class Frames:
+    """An env whose presses step through (view, frame) pairs with real pictures, so a walk that ends on its own screen is measurable."""
+
+    def __init__(self, s, steps):
+        self.s, self.steps, self.at = s, steps, 0
+        s.env, s.senses = self, SimpleNamespace(view=lambda frame: self.steps[self.at][0])
+
+    def press(self, key, frames=8, on_frame=None): self.at = min(self.at + 1, len(self.steps) - 1)
+
+    def patch(self, monkeypatch):
+        monkeypatch.setattr(act, "wait_settled", lambda env: SimpleNamespace(frame=self.steps[self.at][1], blank_seen=False))
+        monkeypatch.setattr(act, "outcome", lambda b, a, k, blank: "event" if self.steps[self.at][0].layout != "open" else "moved")
+        self.s.view, self.s.frame = self.steps[0]
+        return self
+
+
+def test_a_walk_that_reads_a_text_and_ends_on_its_own_screen_is_marked_put_back(tmp_path, monkeypatch):
+    text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
+    s = sensed(tmp_path)
+    steps = [(view(), Image.new("RGB", (160, 144), "black")), (text, Image.new("RGB", (160, 144), "white")),
+             (view(pos=(0, -1)), Image.new("RGB", (160, 144), "black"))]  # the odometer says it walked; the screen says it did not
+    env = Frames(s, steps).patch(monkeypatch)
+    wake = act.carry_out(env, s, card.Option(1, "place", "go north", card.Dest("place", "a1", (0, -1)), "measured"))
+    assert tuple(s.view.pos) != (0, 0)  # the old position check cannot see it
+    assert s.refused_now and act.then(s, wake, s.map.area) == "put back where you started"
+    assert [r["said"] for r in s.refused.values()] == ["DO NOT GO AWAY YET"]
+
+
+def test_the_live_put_back_of_s4_is_the_same_place_though_a_sprite_moved(tmp_path):
+    """The pair from s4_pick_starter (2026-11-14, scripts/putback_check.py): the game said the line again and walked the player back; Oak's sprite moved
+    2 of the 81 cells, the ground did not. The pixels alone say the screen changed, so the cells are what tell the two visits apart from a walk."""
+    before, after = (Image.open(FIXTURES / n).convert("RGB") for n in ("putback_before.png", "putback_after.png"))
+    s = sensed(tmp_path, view(cells=cells(after)))
+    s.frame = after
+    assert ImageChops.difference(before, after).getbbox() is not None
+    assert act.put_back(before, cells(before), s)
+
+
+def test_a_walk_that_reads_again_a_text_the_run_already_knew_is_still_marked_put_back(tmp_path, monkeypatch):
+    text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
+    s = sensed(tmp_path)
+    s.texts = ["DO NOT GO AWAY YET"]  # the same words, on the second attempt at the same edge
+    steps = [(view(), Image.new("RGB", (160, 144), "black")), (text, Image.new("RGB", (160, 144), "white")),
+             (view(), Image.new("RGB", (160, 144), "black"))]
+    env = Frames(s, steps).patch(monkeypatch)
+    wake = act.carry_out(env, s, card.Option(1, "place", "go south", card.Dest("place", "a1", (0, 1)), "measured"))
+    assert s.texts == ["DO NOT GO AWAY YET"]  # a re-read adds no page
+    assert s.refused_now and act.then(s, wake, s.map.area) == "put back where you started"
+    assert [r["said"] for r in s.refused.values()] == ["DO NOT GO AWAY YET"]
+
+
+def test_a_walk_that_moved_and_then_read_a_text_is_not_refused(tmp_path, monkeypatch):
+    """The first walk south in s4 moved the player two cells and was stopped by the same line: the screen scrolled, so nothing was put back."""
+    text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
+    cells_ = [[FLOOR] * COLS for _ in range(ROWS)]
+    cells_[0] = ["OTHER"] * COLS
+    s = sensed(tmp_path)
+    steps = [(view(), Image.new("RGB", (160, 144), "black")), (text, Image.new("RGB", (160, 144), "white")),
+             (view(pos=(0, 1), cells=cells_), Image.new("RGB", (160, 144), "grey"))]
+    env = Frames(s, steps).patch(monkeypatch)
+    wake = act.carry_out(env, s, card.Option(1, "place", "go south", card.Dest("place", "a1", (0, 1)), "measured"))
+    assert not s.refused_now and s.refused == {} and act.then(s, wake, s.map.area) == "moved on"
+
+
+def test_a_walk_that_reads_a_text_and_ends_on_another_screen_is_not_put_back(tmp_path, monkeypatch):
+    text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
+    cells = [[FLOOR] * COLS for _ in range(ROWS)]
+    cells[0] = ["OTHER"] * COLS  # the screen scrolled: the player is somewhere new
+    s = sensed(tmp_path)
+    steps = [(view(), Image.new("RGB", (160, 144), "black")), (text, Image.new("RGB", (160, 144), "white")),
+             (view(pos=(0, -1), cells=cells), Image.new("RGB", (160, 144), "grey"))]
+    env = Frames(s, steps).patch(monkeypatch)
+    wake = act.carry_out(env, s, card.Option(1, "place", "go north", card.Dest("place", "a1", (0, -1)), "measured"))
+    assert not s.refused_now and s.refused == {} and act.then(s, wake, s.map.area) != "put back where you started"
+
+
+def test_the_three_pages_of_one_box_stitch_into_the_sentence_they_spell():
+    pages = ["raise your young", "raise your young POKéMON by making", "POKéMON by making it fight!"]
+    assert act.stitch(pages) == "raise your young POKéMON by making it fight!"
+
+
+def test_a_line_repeated_on_purpose_is_kept_and_pages_with_no_overlap_are_joined_with_a_space():
+    assert act.stitch(["No! No! I said no!"]) == "No! No! I said no!"  # a repeat inside one page is the page's own words
+    assert act.stitch(["No! No!", "No! No!", "and then it was quiet"]) == "No! No! and then it was quiet"  # a page's repeated line is the same line, not a new one
+    assert act.stitch(["first line", "second line"]) == "first line second line"
+    assert act.stitch(["a page\nand its second line", "and its second line\nthen more"]) == "a page and its second line then more"
+
+
+def test_an_a_press_through_three_overlapping_pages_is_one_conversation_record(tmp_path, monkeypatch):
+    pages = [view(layout="box", glyphs=glyph_rows(r14="HELLO THERE")),
+             view(layout="box", glyphs=glyph_rows(r14="HELLO THERE", r16="FRIEND OF MINE")),
+             view(layout="box", glyphs=glyph_rows(r14="FRIEND OF MINE", r16="GOOD BYE"))]
+    s = sensed(tmp_path)
+    env = Script(s, [view(), *pages, view()]).patch(monkeypatch)
+    act._Act(env, s).ask((0, 0), "UP")
+    assert [(r["opened_by"], r["text"]) for r in s.said] == [("facing", "HELLO THERE FRIEND OF MINE GOOD BYE")]
+    assert s.said[0]["speaker"] == "" and s.said[0]["area"] == s.map.area
+
+
+def test_a_box_already_up_when_the_decision_starts_extends_the_record_it_belongs_to(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    first = view(layout="box", glyphs=glyph_rows(r14="HELLO THERE"))
+    env = Script(s, [first, view()]).patch(monkeypatch)
+    s.view = first
+    act.settle_text(env, s)
+    assert [(r["opened_by"], r["text"]) for r in s.said] == [("by itself", "HELLO THERE")] and not s.said_tail
+    s.said[-1]["opened_by"], s.said[-1]["at"], s.said_tail = "walking", 1, True  # its box was left up: the tail belongs to that record
+    tail = view(layout="box", glyphs=glyph_rows(r14="HELLO THERE", r16="FRIEND OF MINE"))
+    env = Script(s, [tail, view()]).patch(monkeypatch)
+    s.texts.clear(); s.view = tail
+    act.settle_text(env, s)
+    assert [(r["opened_by"], r["text"]) for r in s.said] == [("walking", "HELLO THERE FRIEND OF MINE")]
+
+
+def test_the_outcome_is_the_first_signal_that_holds(tmp_path):
+    s = sensed(tmp_path); area = s.map.area
+    assert act.then(s, act.Wake("finished", ["no_change"]), area) == "nothing changed"
+    assert act.then(s, act.Wake("finished"), area) == "moved on"
+    s.refused_now = True
+    assert act.then(s, act.Wake("finished"), area) == "put back where you started"
+    s.refused_now, s.map.area = False, "a2"
+    assert act.then(s, act.Wake("finished"), area) == "the screen changed to a new place"
