@@ -7,7 +7,7 @@ from player.journal import Journal
 from player.records import Records
 from player.review import Reviewer
 from tests.agent.fakes import StubModel
-from tests.player.screens import sensed
+from tests.player.screens import sensed, set_kind
 from tests.player.test_records import world
 from tests.player.test_review import feed, lead as newlead, reply, state
 from tests.player.test_card import add_exit, lead
@@ -37,18 +37,18 @@ def test_the_card_drops_journal_then_near_then_what_you_know_and_keeps_leads_to_
     s = sensed(tmp_path); s.objectives = [lead("L1"), lead("L2")]
     s.records = Records(tmp_path / "memory", s.looks)
     for i in range(6): s.journal.close(s.journal.open(i, "explore north: " + "x" * 120, "n"), wake="finished", effects=["view_scrolled"], outcome="o")
-    opts = [card.Option(n, "guess", "z" * 130, None, "guess") for n in range(1, 8)]
+    opts = [card.Option(n, "guess", "z" * 130, None, "guess") for n in range(1, 9)]
     text = card.card(s, opts)
     assert text.count("#") == 3 and text.count('PROF. OAK: "') == 2 and len(text) <= card.CARD_CAP  # journal went to KEEP; both leads stay
 
 
 def test_a_lead_whose_target_is_unseen_lists_untested_doors_before_a_bare_frontier(tmp_path):
     s = sensed(tmp_path); a = s.map.areas[s.map.area]
-    a.cells[(2, 0)] = "g"; s.looks.set_label("g", "door", "guess", step=1)
+    a.cells[(2, 0)] = "g"; set_kind(s.looks, "g", "door", "measured", step=1)
     s.records = Records(tmp_path / "memory", s.looks); gary = s.records.new("person", 1); s.records.name(gary, "GARY", "mention")
     s.objectives = [lead(quote="Find GARY now", target="GARY")]
     kinds = [o.kind for o in card.options(s)]
-    assert "guess" in kinds and "frontier" in kinds and kinds.index("guess") < kinds.index("frontier")
+    assert "thing" in kinds and "frontier" in kinds and kinds.index("thing") < kinds.index("frontier")
 
 
 def test_ground_alone_does_not_end_dry_and_the_journal_and_tally_say_explored_only(tmp_path):

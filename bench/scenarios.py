@@ -21,10 +21,12 @@ SCENARIOS = [
              "Make progress in the game.", {"map": 40}, 60),
     Scenario("s3_town_to_lab", "m1_r39_boot/checkpoint/000060/pyboy.state",
              "Mom said: PROF. OAK, next door, is looking for you.", {"map": 40}, 35),
+    Scenario("s3_oak_choose", "v3_ladder_v3all_s1/checkpoint/000065/pyboy.state",  # inside Oak's lab, Oak has just said "Don't go away yet!" (read-only run folder: only read)
+             "Make progress in the game.", {"party_gt": 0}, 30),
     Scenario("s4_pick_starter", "m1_r39_boot/checkpoint/000100/pyboy.state",
              "PROF. OAK said: choose one of the POKéMON on the table.", {"party_gt": 0}, 40),
     Scenario("s5_leave_lab_north", "m1_r39_boot/checkpoint/000180/pyboy.state",
-             "You have your first POKéMON. Leave town by the road to the north.", {"map": 12}, 30),
+             "You have your first POKéMON. Leave the lab, then leave town by the road to the north.", {"map": 12}, 30),
     Scenario("s6_route1_to_city", "m1_r39_boot/checkpoint/000245/pyboy.state",
              "The sign said: ROUTE 1, PALLET TOWN - VIRIDIAN CITY. Travel to VIRIDIAN CITY.", {"map": 1}, 50),
     Scenario("s7_route1_trees", "m1_r39_boot/checkpoint/000260/pyboy.state",

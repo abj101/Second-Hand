@@ -6,10 +6,10 @@ from player.senses import COLS, PLAYER, ROWS, View
 
 
 class Looks:
-    """Stub look table: every look is passable ground; some looks are labelled person or sign."""
-    def __init__(self, people=(), signs=()): self.people, self.signs = set(people), set(signs)
-    def label(self, look): return ("person", "measured") if look in self.people else ("sign", "measured") if look in self.signs else None
-    def expect(self, look, direction, under=None, pair_only=False): return ("moved", 1.0, 10)
+    """Stub look table: every look is passable ground except `walls` and `cuts`; some looks are labelled person or sign."""
+    def __init__(self, people=(), signs=(), walls=(), cuts=()): self.people, self.signs, self.walls, self.cuts = set(people), set(signs), set(walls), set(cuts)
+    def label(self, look, teacher=False): return ("person", "measured") if look in self.people else ("sign", "measured") if look in self.signs else None
+    def expect(self, look, direction, under=None, pair_only=False): return ("cut", 1.0, 10) if look in self.cuts else ("blocked", 1.0, 10) if look in self.walls else ("moved", 1.0, 10)
 
 
 def view_at(at, tag="A", cut=False, override=None):
@@ -17,6 +17,34 @@ def view_at(at, tag="A", cut=False, override=None):
     cells = [[f"{tag}{at[0] + c - PLAYER[0]},{at[1] + r - PLAYER[1]}" for c in range(COLS)] for r in range(ROWS)]
     for (c, r), look in (override or {}).items(): cells[r][c] = look
     return View(cells, [], "open", tuple(at), cut)
+
+
+def room(cells, at=(0, 0)):
+    """The 9 x 10 view around `at`, its looks read from {(x, y): look} (default floor)."""
+    return View([[cells.get((at[0] + c - PLAYER[0], at[1] + r - PLAYER[1]), "FL") for c in range(COLS)] for r in range(ROWS)], [], "open", tuple(at), False)
+
+
+def test_the_three_single_look_cells_on_a_table_are_the_odd_ones_out_not_the_shelves(tmp_path):
+    shelf, balls = "SHELF", ("BALL1", "BALL2", "BALL3")
+    cells = {(x, 0): "FL" for x in range(-4, 5)}
+    cells.update({(x, 1): shelf for x in (-4, -3, -2, 2, 3, 4)})  # six shelves: a repeated look, never a thing
+    cells.update({(-1, 1): balls[0], (0, 1): balls[1], (1, 1): balls[2]})  # three single-look cells, each on the table next to the floor
+    m = Map(tmp_path, looks=Looks(walls=[shelf, *balls]))
+    m.see(room(cells), 0)
+    odd = m.things()
+    assert [(t.kind, t.source, t.pos) for t in odd] == [("object", "rare", (0, 1)), ("object", "rare", (-1, 1)), ("object", "rare", (1, 1))]  # nearest first
+    assert all(t.look != shelf for t in odd)
+
+
+def test_one_cut_on_a_common_look_makes_a_door_at_that_cell_only(tmp_path):
+    void = "VOID"
+    cells = {(x, 0): "FL" for x in range(-4, 5)}
+    cells.update({(x, 1): void for x in range(-4, 5)})  # 9 cells of one look, one of them the cut
+    m = Map(tmp_path, looks=Looks(cuts=[void]))
+    m.see(room(cells), 0)
+    e = m.edge("a1", (2, 1), "DOWN"); e.tally["cut"] += 1  # a cut from (2,1) into the floor below
+    kinds = {at: m.kind("a1", at)[0] for at, look in m.areas["a1"].cells.items() if look == void}
+    assert [at for at, kind in kinds.items() if kind == "door"] == [(2, 1)]
 
 
 def test_cut_records_one_exit_and_a_return_trip_reidentifies_the_area(tmp_path):
@@ -175,23 +203,19 @@ class WallLooks(Looks):
     def expect(self, look, direction, under=None, pair_only=False): return ("blocked", self.south if look.endswith(",1") else 1.0, 20)
 
 
-def test_an_edge_the_look_table_does_not_settle_is_untried_until_pressed(tmp_path):
-    m = Map(tmp_path / "a", WallLooks(0.78)); m.see(view_at((0, 0)), 0)
-    m.areas["a1"].walked.add((0, 0)); m.areas["a1"].cells[(0, 0)] = "floor"
-    assert any(at == (0, 0) and d == "DOWN" for _, at, d in m.untried("a1"))  # the wall below was blocked 0.78 of the time: press it once
-    m.moved("DOWN", "blocked", view_at((0, 0)), 1)
-    assert any(at == (0, 0) and d == "DOWN" for _, at, d in m.untried("a1"))  # it bumped: the interact button is still to be pressed there
-    m.edge("a1", (0, 0), "DOWN").asked["none"] += 1
-    assert not any(at == (0, 0) and d == "DOWN" for _, at, d in m.untried("a1"))
-    assert m.shut("a1", (0, 0), "DOWN")
+def test_untried_edges_lead_only_to_cells_nothing_is_known_about(tmp_path):
+    m = Map(tmp_path / "a", Looks()); m.see(view_at((0, 0)), 0)
+    ups = m.untried("a1"); cells = m.areas["a1"].cells
+    assert ups and all((at[0] + DELTA[d][0], at[1] + DELTA[d][1]) not in cells for _, at, d in ups)  # the stub says every seen cell is ground: only the unseen ones are questions
 
 
-def test_an_edge_the_tally_says_cuts_is_pressed_after_the_plain_ones(tmp_path):
-    class CutBelow(Looks):
-        def expect(self, look, direction, under=None, pair_only=False): return ("cut", .8, 9) if look == "A0,1" else None
-    m = Map(tmp_path / "c", CutBelow()); m.see(view_at((0, 0)), 0)
-    dirs = [d for _, at, d in m.untried("a1")]
-    assert sorted(dirs) == ["DOWN", "LEFT", "RIGHT", "UP"] and dirs[-1] == "DOWN"  # DOWN sorts first by name: only its predicted cut sends it last
+def test_a_labelled_floor_is_walkable_and_a_labelled_wall_is_not_a_question(tmp_path):
+    class Guess(Looks):
+        def label(self, look, teacher=False): return ("floor", "guess") if look == "A0,1" else ("wall", "guess") if look == "A1,0" else None
+        def expect(self, look, direction, under=None, pair_only=False): return None
+    m = Map(tmp_path / "g", Guess()); m.see(view_at((0, 0)), 0)
+    assert m.believe("a1", (0, 1)) == ("floor", "measured", 1) and m.passable("a1", (0, 1), "DOWN") and m.believe("a1", (1, 0))[0] == "wall" and not m.passable("a1", (1, 0), "RIGHT")
+    assert not any(at == (0, 0) and d == "RIGHT" for _, at, d in m.untried("a1"))  # a believed wall is not pressed to find out
 
 
 def test_an_edge_beside_a_wall_blocked_every_time_is_not_untried(tmp_path):
@@ -232,6 +256,8 @@ def test_a_cut_into_a_box_that_ends_on_other_ground_was_an_exit_after_all(tmp_pa
     m.see(view_at((0, 0)), 0)
     m.moved("DOWN", "cut", box_view("dialogue"), 1)
     m.moved("A", "cut", view_at((0, 0), tag="B", cut=True), 2)
+    assert (m.area, set(m.areas)) == ("a1", {"a1"})  # held as boxed: the screen after a press made in a box is not a place yet
+    m.moved("DOWN", "moved", view_at((0, 1), tag="B"), 3)  # a move press that moves the player settles it
     assert (m.area, set(m.areas)) == ("a2", {"a1", "a2"}) and [(e.area, e.dir, e.to_area) for e in m.exits()] == [("a1", "DOWN", "a2")]
 
 

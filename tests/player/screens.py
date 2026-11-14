@@ -29,6 +29,11 @@ def glyph_rows(**rows):
     return grid
 
 
+def set_kind(looks, look, kind, source="measured", *, step=1):
+    """A kind row as an old store holds one; the player writes none any more (no eye names a tile)."""
+    return looks._append({"id": f"{look}|{looks.run}|kind:{kind}|{source}", "look": look, "label": f"kind:{kind}", "source": source, "run": looks.run, "step": step})
+
+
 def view(layout="open", pos=(0, 0), glyphs=None, cells=None):
     return View(cells or [[FLOOR] * COLS for _ in range(ROWS)], glyphs or glyph_rows(), layout, pos, False)
 

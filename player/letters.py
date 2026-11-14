@@ -30,7 +30,9 @@ class Letters:
                 if row.get("line"): self.lines[row["glyph"]].add(row["line"])
 
     def vote(self, glyph, char, *, source, step, run="", line=None):
-        """One vote for a glyph. A vote that names its text `line` counts once per line: the same line asked twice is not agreement (returns False)."""
+        """One vote for a glyph. A vote that names its text `line` counts once per line: the same line asked twice is not agreement (returns False).
+        U+FFFD is never a vote: it is what a reader emits for a tile it could not decode, and stored it turns `e-acute` into `POK?MON` for every later run (audit A5)."""
+        if char == "�": return False
         if line is not None:
             if line in self.lines[glyph]: return False
             self.lines[glyph].add(line)
@@ -42,7 +44,7 @@ class Letters:
         return True
 
     def char(self, glyph):
-        v = self.votes.get(glyph)
+        v = [c for c in self.votes.get(glyph, ()) if c != "�"]  # a replacement char is not a reading
         return v[0] if v and len(v) >= 2 and len(set(v)) == 1 else None
 
     def confident(self): return {g: self.char(g) for g in self.votes if self.char(g) is not None}
@@ -101,7 +103,7 @@ class Letters:
                 else: span = self._span(grid[r]); fit = self._fit(span, t.strip()) if span else None
                 if fit and len(set(span)) > 1 and (pins := self._pins(span, fit, cold)): best.append((len(pins), pins))
             if best and [b[0] for b in best].count(max(best)[0]) == 1: cast += max(best)[1]  # a tie between rows is ambiguous: vote nothing
-        cast = [(g, c) for g, c in dict.fromkeys(cast) if c not in CURSORS]  # one vote per (glyph, char) per frame
+        cast = [(g, c) for g, c in dict.fromkeys(cast) if c not in CURSORS and c != "�"]  # one vote per (glyph, char) per frame
         for g, c in cast: self.vote(g, c, source=source, step=step, run=run)
         return len(cast)
 

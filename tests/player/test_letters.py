@@ -108,3 +108,12 @@ def test_blanks_shows_unknown_glyphs_as_underscores_and_flags_a_row_the_blanks_d
     assert fill == [("HE_LO", ["gX"])] and not hard
     row2 = ["gX", "gY", "gZ", "gH", "gE"] + ["g "] * 15  # 3 unknown glyphs against 2 known characters
     assert t.blanks([row2]) == ([], True)
+
+
+def test_a_replacement_character_never_becomes_a_letter():
+    from player.letters import Letters
+    table = Letters()
+    for _ in range(2): table.vote("g_e", "\ufffd", source="guess", step=1)
+    assert table.char("g_e") is None  # an unreadable tile stays unread, not `POK?MON` with a smashed e-acute
+    for _ in range(2): table.vote("g_e", "é", source="guess", step=2)
+    assert table.char("g_e") == "é"

@@ -2,6 +2,8 @@
 and "what you know". Evidence only: a guess here adds a line or an option, never removes one. No model, no RAM."""
 from types import SimpleNamespace
 
+from bench.executor import DELTA
+
 COMPASS = {"UP": "north", "DOWN": "south", "LEFT": "west", "RIGHT": "east"}
 LINES, NEAR = 5, 3  # "what you know" lines at most; people and things listed
 
@@ -91,12 +93,33 @@ def people(s):
     return out
 
 
-def thing_text(s, rec, steps, word):
-    """How an option names a person or thing: by record name or caption with how sure; an unnamed one the records guess to be a named one is offered as a guess."""
-    g = guess_of(s.records, rec)
-    if g: return f"this may be {label(g)} (its look matches, not confirmed), {steps} steps away: talk to confirm", label(g), "guess"
-    who = phrase(word, [rec]) if rec.names or word == "sure" else f"{rec.caption or 'the ' + rec.kind} ({word})"
-    return f"go to {who}, {steps} steps away", label(rec), "measured"
+VERB = {"person": "talk to", "object": "check", "sign": "read", "door": "go through", "stairs": "take"}
+
+
+def things(s, cap):
+    """[(text, name, source, thing)]: one per person, object, sign, door and stairs believed on screen or remembered in this area, at most `cap`, built from the records:
+    what it is (name, or caption with a guess), how far and which way, what it said last time and how often it was checked (a door: where it leads). Ordered: named in an open lead, never checked, nearest."""
+    mp, r = s.map, s.records
+    if not mp.area: return []
+    lead = {x.id for l in getattr(s, "objectives", []) if l["status"] == "open" for x in (r.named(l.get("target", "")) if r else [])}
+    out = []
+    for t in mp.things():
+        if t.kind not in VERB or tuple(t.pos) == tuple(mp.pos): continue
+        rec = r and r.recs.get(r.keys.get(r.at_key.get((t.area, tuple(t.pos)))))
+        g = guess_of(r, rec) if rec else None
+        who = label(rec) if rec and rec.names else f"{rec.caption or 'the ' + t.kind} (probably {label(g)})" if g else (rec.caption if rec and rec.caption else f"the {t.kind}")
+        edges = [e for e in mp.edges.values() if e.area == t.area and e.dir in DELTA and (e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]) == tuple(t.pos)]
+        n = sum(sum(e.asked.values()) for e in edges)
+        said = (_speech(r, rec) if rec else "") or next((e.said for e in edges if e.said), "")
+        if t.kind in ("door", "stairs"):
+            to = next((e for e in mp.exits(t.area) if tuple(e.pos) == tuple(t.pos) or (e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]) == tuple(t.pos)), None)
+            tail = f" (leads to: {(mp.region(to.to_area, to.to_pos) or to.to_area) if to else 'not known'})"
+        else: tail = f' (checked {n} time{"s" * (n != 1)}; it said "{said[:60]}")' if n else " (not checked yet)"
+        steps = _dist(t.pos, mp.pos)
+        text = f"{VERB[t.kind]} {who}, {steps} step{'s' * (steps != 1)} {compass(mp.pos, t.pos)}{tail}"
+        name = label(rec) if rec and rec.names else label(g) if g else who
+        out.append((rec is None or rec.id not in lead, n > 0, steps, (text, name, "guess" if g or t.source == "guess" else "measured", t)))
+    return [o[3] for o in sorted(out, key=lambda o: o[:3])[:cap]]
 
 
 def known(s):
@@ -114,9 +137,9 @@ def known(s):
 
 
 def lead_lines(s):
-    """Up to 3 shown leads, newest first: 'PROF.OAK: "next door, is looking for you" (not seen yet)' or '(seen: <place>, N steps)' or '(reached)'. The target is not repeated in the quote."""
+    """Up to 3 shown leads, instructions before information, newest first within each: 'PROF.OAK: "next door, is looking for you" (not seen yet)' or '(seen: <place>, N steps)' or '(reached)'. The target is not repeated in the quote."""
     out = []
-    for l in reversed(getattr(s, "objectives", [])[:]):
+    for l in sorted(reversed(getattr(s, "objectives", [])[:]), key=lambda l: l["sort"] != "instruction" if "sort" in l else 1):
         dest, recs = resolve(l, s)
         q = l["quote"]; t = l.get("target") or ""
         if t and q.lower().startswith(t.lower()): q = q[len(t):].lstrip(" ,:")

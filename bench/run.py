@@ -265,7 +265,7 @@ def p1_episode(scenario, rep, out, model_tag, arm="p1", progress=""):
         return result["success"]
     try:
         if not scenario.state: prun._boot(env)  # power-on scenarios start at the first text box, as the ladder does
-        result["decisions"] = prun.play(env, model, folder, goal=scenario.goal, decisions=scenario.max_decisions, on_decision=on_decision, cells=arm == "p1c", progress=progress)["decisions"]
+        result["decisions"] = prun.play(env, model, folder, goal=scenario.goal, decisions=scenario.max_decisions, on_decision=on_decision, progress=progress)["decisions"]
     except Exception as error: result["error"] = f"{type(error).__name__}: {error}"
     finally: env.close()
     seconds = round(time.perf_counter() - started, 1)

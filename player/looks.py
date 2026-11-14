@@ -13,7 +13,6 @@ from player import corpus, senses
 KINDS = ("floor", "wall", "door", "stairs", "grass", "water", "ledge", "counter", "sign", "person", "object", "text", "other")
 MOVES = ("UP", "DOWN", "LEFT", "RIGHT")
 ACTIONS = MOVES + ("A",)
-SOURCES = ("measured", "game", "guess")
 NEAR_MIN = 0.75
 
 
@@ -29,7 +28,7 @@ class LookTable(Looks):
         self.rows, self.by_run, self.kinds = {}, {}, {}  # by_run[(look, action)][run] -> Counter of outcomes; kinds[look] -> label rows in file order
         self.pairs = {}  # pairs[(look stood on, look ahead, action)][run] -> Counter: the same press counted by the cell it was made from
         self.crop_dir = Path(crops) if crops else self.path.parent / (self.path.stem + ".crops")
-        self._crops = None
+        self._crops, self.version = None, 0  # version: bumped by every row taken (a belief cache keys on it)
         if self.path.exists():
             with self.path.open(encoding="utf-8") as stream:
                 for line in stream:
@@ -42,7 +41,8 @@ class LookTable(Looks):
         label = row.get("label", "")
         if label == "same": return  # looks are never grouped
         head, sep, outcome = label.partition(":")
-        old = self.rows.get(row["id"]); self.rows[row["id"]] = row
+        if head == "kind" and row.get("source") == "guess": return  # an old eye's guess: no guessed kind names anything any more
+        old = self.rows.get(row["id"]); self.rows[row["id"]] = row; self.version += 1
         if head in ACTIONS and sep:  # direction rows: last wins, so the count moves by the n difference
             table, key = (self.pairs, (row["under"], row["look"], head)) if "under" in row else (self.by_run, (row["look"], head))
             by = table.setdefault(key, {}).setdefault(row.get("run", ""), Counter())
@@ -97,24 +97,15 @@ class LookTable(Looks):
         return None
 
     # ---- labels ----
-    def set_label(self, look, kind, source, *, step):
-        if kind not in KINDS: raise ValueError(f"kind {kind!r} not in KINDS")
-        if source not in SOURCES: raise ValueError(f"source {source!r} not in SOURCES")
-        return self._append({"id": f"{look}|{self.run}|kind:{kind}|{source}", "look": look, "label": f"kind:{kind}", "source": source, "run": self.run, "step": step})
+    def label(self, look, teacher=False):
+        """(kind, source) of the newest kind row for `look`: a measured or game one (guessed kinds in old stores are never taken). `teacher`: only the `kind:...` rows, not the bare
+        wall/floor fact rows that walking and bumping wrote (those are blocked and moved counts under another name)."""
+        rows = [r for r in self.kinds.get(look, []) if r["label"].startswith("kind:")] if teacher else self.kinds.get(look, [])
+        return (rows[-1]["label"].removeprefix("kind:"), rows[-1].get("source", "measured")) if rows else None
 
-    def label(self, look):
-        """(kind, source): a measured or game label first (newest), else the newest guess the counts do not contradict."""
-        rows = self.kinds.get(look, [])
-        kind = lambda row: row["label"].removeprefix("kind:")
-        sure = [r for r in rows if r.get("source", "measured") != "guess"]
-        if sure: return kind(sure[-1]), sure[-1].get("source", "measured")
-        moves = sum((self._pooled(look, m) for m in MOVES), Counter()); trials = sum(moves.values())
-        top = moves.most_common(1)[0][0] if moves else None
-        for row in reversed(rows):
-            k = kind(row)
-            if (k == "wall" and top == "moved") or (k in ("floor", "grass") and top == "blocked") or (k in ("door", "stairs") and trials >= 3 and not moves["cut"]): continue
-            return k, "guess"
-        return None
+    def tested(self, look):
+        """Has this run pressed a direction toward a cell with this look? A look only an old guess named is not tested."""
+        return any(self._by(look, m, None).get(self.run) for m in MOVES)
 
     # ---- near match (the slot: another body may replace this one, callers keep the signature) ----
     def _crop(self, look, tile):

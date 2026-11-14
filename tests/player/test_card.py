@@ -2,7 +2,8 @@ from types import SimpleNamespace
 
 from player import card
 from player.records import Records
-from tests.player.screens import FLOOR, glyph_rows, sensed, view
+from player.senses import COLS, ROWS
+from tests.player.screens import FLOOR, glyph_rows, sensed, set_kind, view
 
 
 
@@ -13,18 +14,14 @@ def add_exit(s, pos, d, to, n=1, tries=1):
 CURSOR_ROWS = dict(r14="         ▶FIGHT PKMN", r16="          ITEM  RUN")
 
 
-def test_options_list_measured_and_game_facts_before_at_most_three_guesses_and_buttons_last(tmp_path):
+def test_every_believed_door_is_an_option_of_its_own_and_buttons_come_last(tmp_path):
     s = sensed(tmp_path)
     a = s.map.areas[s.map.area]
-    for i in range(5):  # five guessed doors; only three may be shown
-        a.cells[(i - 2, 3)] = f"g{i}"; s.looks.set_label(f"g{i}", "door", "guess", step=1)
-    other = s.map._mint()
-    add_exit(s, (1, 0), "UP", other)
-    options = card.options(s)
-    kinds = [o.kind for o in options]
-    assert kinds[-1] == "buttons" and kinds.count("guess") <= 3 and len(kinds) - 2 <= card.DESTS and len(options) <= 9
-    assert kinds.index("exit") < kinds.index("guess") and all(o.source != "guess" for o in options[:kinds.index("guess")])
-    assert [o.n for o in options] == list(range(1, len(options) + 1))
+    for i in range(5): a.cells[(i - 2, 3)] = f"g{i}"; set_kind(s.looks, f"g{i}", "door", "measured", step=1)  # five doors a cut named
+    add_exit(s, (1, 0), "UP", s.map._mint())
+    options = card.options(s); kinds = [o.kind for o in options]
+    assert kinds[-1] == "buttons" and kinds.count("thing") == 5 and all(o.source == "measured" and "go through the door" in o.text and "(leads to: not known)" in o.text for o in options if o.kind == "thing")
+    assert kinds.index("exit") < kinds.index("thing") and [o.n for o in options] == list(range(1, len(options) + 1)) and len(options) <= card.MAX_OPTIONS
 
 
 def test_options_are_not_padded_when_only_a_few_facts_exist(tmp_path):
@@ -32,13 +29,13 @@ def test_options_are_not_padded_when_only_a_few_facts_exist(tmp_path):
     assert [o.kind for o in card.options(s)] == ["buttons"]
 
 
-def test_a_guess_that_was_bumped_and_asked_is_not_offered_again(tmp_path):
+def test_a_checked_person_stays_on_the_card_with_how_often_it_was_checked(tmp_path):
     s = sensed(tmp_path)
     a = s.map.areas[s.map.area]
-    a.cells[(2, 0)] = "g"; s.looks.set_label("g", "person", "guess", step=1)
-    assert "guess" in [o.kind for o in card.options(s)]
-    e = s.map.edge(s.map.area, (1, 0), "RIGHT"); e.tally["blocked"] += 1; e.asked["none"] += 1  # bumped and pressed A: tested, from whichever side
-    assert "guess" not in [o.kind for o in card.options(s)]
+    a.cells[(2, 0)] = "g"; set_kind(s.looks, "g", "person", "game", step=1)
+    assert "talk to the person, 2 steps east (not checked yet)" in next(o.text for o in card.options(s) if o.kind == "thing")
+    e = s.map.edge(s.map.area, (1, 0), "RIGHT"); e.tally["blocked"] += 1; e.asked["text"] += 1; e.said = "HELLO"
+    assert 'checked 1 time; it said "HELLO"' in next(o.text for o in card.options(s) if o.kind == "thing")
 
 
 def test_choiceless_text_is_not_a_menu(tmp_path):
@@ -129,7 +126,7 @@ def test_a_thing_that_answered_stays_on_the_card_with_what_it_showed(tmp_path):
 def test_explore_is_one_option_that_says_what_it_does_and_how_many_untried_edges_are_left(tmp_path):
     s = sensed(tmp_path)
     explore = [o for o in card.options(s) if o.kind == "explore"]
-    assert len(explore) == 1 and explore[0].target is None and "press A on everything untried" in explore[0].text and f"({len(s.map.untried())} untried left)" in explore[0].text
+    assert len(explore) == 1 and explore[0].target is None and "never presses A" in explore[0].text and "unknown cells left)" in explore[0].text
 
 
 def test_a_cut_caused_by_a_non_direction_key_is_not_offered_as_an_exit(tmp_path):
@@ -183,15 +180,15 @@ def test_two_edges_that_cut_to_the_same_place_are_one_exit_option(tmp_path):
 
 def test_the_old_options_come_out_as_destinations_with_handles_and_their_bench_wording(tmp_path):
     s = sensed(tmp_path); a = s.map.areas[s.map.area]
-    a.cells[(2, 0)] = "g"; s.looks.set_label("g", "person", "guess", step=1)
+    a.cells[(2, 0)] = "g"; set_kind(s.looks, "g", "person", "game", step=1)
     b = s.map._mint(); c = s.map._mint(); s.map.areas[c].name = "ROUTE 1"
     add_exit(s, (1, 0), "UP", b, n=1, tries=3)
     e = s.map.edge(b, (0, 0), "DOWN"); e.tally["cut"] += 1; e.to_area, e.to_pos = c, (0, 0)
     t = s.map.edge(s.map.area, (-1, 0), "LEFT"); t.tally["blocked"] += 1; t.asked["text"] += 1; t.said = "HI"
     options = card.options(s); dests = [o for o in options if o.kind in card.DEST]
-    assert {"exit", "guess", "frontier", "place", "talk"} <= {o.kind for o in dests} and len(dests) <= card.DESTS and all(isinstance(o.target, card.Dest) for o in dests)
+    assert {"exit", "thing", "frontier", "place", "talk"} <= {o.kind for o in dests} and len(dests) <= card.DESTS + card.THINGS and all(isinstance(o.target, card.Dest) for o in dests)
     texts = {o.kind: o.text for o in dests}
-    assert "cut 1 of 3 presses" in texts["exit"] and "a guess from its look" in texts["guess"] and "untried edge" in texts["frontier"]
+    assert "cut 1 of 3 presses" in texts["exit"] and "talk to the person" in texts["thing"] and "unknown edge" in texts["frontier"]
     assert "ROUTE 1 (a3; 2 areas away" in texts["place"] and 'pressing A there showed "HI"' in texts["talk"]
     assert [o.text.split(":")[0] for o in dests] == [f"D{i}" for i in range(1, len(dests) + 1)]
     assert len(card.card(s, options)) <= card.CARD_CAP
@@ -255,3 +252,26 @@ def test_a_pc_menu_loop_with_every_row_stuck_and_only_buttons_picked_makes_the_s
     [pick(s, "press buttons", "buttons", None) for _ in range(12)]  # nothing new for 15 decisions: every row and the buttons are stuck
     assert s.journal.dry() == 18 and card.okey("buttons", None, s) in s.journal.stuck()
     assert [o.kind for o in card.options(s)][:1] == ["leave"] and [i[0] for i in card.untested(s)] == ["leave"]
+
+
+def test_a_refused_option_keeps_its_place_but_sorts_after_every_option_it_did_not_refuse(tmp_path):
+    cells = [[FLOOR] * COLS for _ in range(ROWS)]
+    cells[0] = ["MYST"] * COLS
+    s = sensed(tmp_path, view(cells=cells))
+    s.refused[("explore a1", "a1")] = {"said": "Don't go away yet!", "where": ("a1", (0, 0), "DOWN")}
+    options = card.options(s)
+    measured = [o for o in options if o.kind != "buttons"]
+    assert measured[-1].kind == "explore" and measured[-1].text.endswith('(the game stopped this: "Don\'t go away yet!")')
+    assert not any("the game stopped this" in o.text for o in measured[:-1])
+
+
+def test_a_text_with_an_accent_reaches_the_card_and_leads_unchanged(tmp_path):
+    from player.review import Reviewer
+    from tests.player.fakes import StubModel
+    s = sensed(tmp_path)
+    s.texts.append("PROF. OAK: POKéMON on the table!")
+    assert "POKéMON" in card.card(s, card.options(s))
+    reply = SimpleNamespace(data={"new": [{"quote": "POKéMON on the table!", "target": "", "sort": "flavour"}], "goal": ""})
+    Reviewer(tmp_path, "t").step(StubModel([reply]), s)
+    saved = (tmp_path / "memory" / "leads.json").read_text(encoding="utf-8")
+    assert "POKéMON" in saved and "Ã" not in saved

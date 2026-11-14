@@ -8,7 +8,7 @@ from player.records import Records
 from player.review import propose
 from player.senses import COLS, ROWS
 from tests.agent.fakes import StubModel
-from tests.player.screens import FLOOR, sensed, view
+from tests.player.screens import FLOOR, sensed, set_kind, view
 from tests.player.test_review import reply
 
 
@@ -16,7 +16,7 @@ def world(tmp_path, at=(6, 4), look="P", kind="person"):
     """A state whose screen holds one labelled sprite cell at screen (col, row) `at`."""
     cells = [[FLOOR] * COLS for _ in range(ROWS)]; cells[at[1]][at[0]] = look
     s = sensed(tmp_path, view(cells=cells))
-    if kind: s.looks.set_label(look, kind, "game", step=0)
+    if kind: set_kind(s.looks, look, kind, "game", step=0)
     return s, Records(tmp_path / "memory", s.looks)
 
 

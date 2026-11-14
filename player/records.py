@@ -114,7 +114,7 @@ class Records:
     def see(self, s, model=None):
         """One decision's sightings: a record for each map area, and for each person or object on screen (a tracked sprite, a cell the look table labels, or a cell whose look differs from its stable majority)."""
         mp = s.map; self.now = step = s.step
-        if not mp.area: return
+        if not mp.area or mp.boxed: return
         self._places(mp, step)
         if s.view.layout != "open": return
         asked, area = 0, mp.areas[mp.area]

@@ -1,8 +1,4 @@
 """Teacher: one model call per question. Each function returns plain values; the caller stores them as source "guess"."""
-from PIL import Image, ImageDraw
-
-from player.looks import KINDS
-
 LAYOUTS = ("world", "dialogue", "menu", "battle", "other")
 OWNERS, LABELS, READ_TOKENS = ("you", "enemy", "none"), ("health", "level", "money", "move", "item", "name", "other"), 200  # READ_TOKENS: output cap of read_text
 
@@ -11,25 +7,6 @@ def _ask(model, role, system, user, images=(), schema=None, **options):
     """The reply's data dict, or None when there is no reply or no dict."""
     data = getattr(model.ask(system, user, list(images), schema, role=role, **options), "data", None)
     return data if isinstance(data, dict) else None
-
-
-def label_looks(model, tiles):
-    """Tile id -> kind. All tiles go in one numbered sheet (4x, rows of 8); the i-th kind answers the i-th tile."""
-    ids = list(tiles)
-    if not ids: return {}
-    sheet = Image.new("RGB", (min(8, len(ids)) * 72, -(-len(ids) // 8) * 84), "white")
-    draw = ImageDraw.Draw(sheet)
-    for i, tid in enumerate(ids):
-        x, y = (i % 8) * 72, (i // 8) * 84
-        draw.text((x + 4, y), str(i + 1), fill="black")
-        sheet.paste(tiles[tid].convert("RGB").resize((64, 64), Image.NEAREST), (x + 4, y + 12))
-    system = ("These are tiles of a top-down Game Boy game, numbered. Name each tile's kind: floor (walkable ground), "
-              "wall, door, stairs, grass, water, ledge (one-way drop), counter, sign, person, object, text, or other.")
-    data = _ask(model, "label_looks", system, f"{len(ids)} tiles, numbered 1 to {len(ids)} left to right, top to bottom. One kind per number, in order.", [sheet],
-                {"type": "object", "required": ["kinds"], "properties": {"kinds": {"type": "array", "items": {"enum": list(KINDS)}}}})
-    kinds = data.get("kinds") if data else None
-    if not isinstance(kinds, list): return {}
-    return {tid: kind for tid, kind in zip(ids, kinds) if kind in KINDS}
 
 
 def read_text(model, frame):

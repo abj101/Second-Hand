@@ -39,13 +39,13 @@ def test_a_lead_without_a_verbatim_quote_or_with_a_target_not_in_it_is_dropped()
 def test_three_leads_then_a_new_instruction_replaces_the_stalest_and_a_reached_one_first(tmp_path):
     rv, s = Reviewer(tmp_path, "r"), state(tmp_path)
     rv.records = Records(tmp_path / "memory", s.looks)
-    for t in ("Pallet", "Viridian", "Pewter", "Cerulean", "Vermilion"): rv.records.name(rv.records.new("place", 0), t, "sign")  # a lead is shown once a record names its target
-    for t in ("Pallet", "Viridian", "Pewter"): feed(rv, s, [f"Go to {t} now."], lead(f"Go to {t} now.", t))
+    for t in ("PALLET", "VIRIDIAN", "PEWTER", "CERULEAN", "VERMILION"): rv.records.name(rv.records.new("place", 0), t, "sign")  # a lead is shown once a record names its target
+    for t in ("PALLET", "VIRIDIAN", "PEWTER"): feed(rv, s, [f"Go to {t} now."], lead(f"Go to {t} now.", t))
     rv.leads[0]["used"] = 50  # L1 was used: L2 is the stalest
-    feed(rv, s, ["Go to Cerulean now."], lead("Go to Cerulean now.", "Cerulean"))
+    feed(rv, s, ["Go to CERULEAN now."], lead("Go to CERULEAN now.", "CERULEAN"))
     assert [l["id"] for l in s.objectives] == ["L1", "L3", "L4"] and rv.leads[1]["status"] == "stale" and rv.leads[1]["evidence"]["replaced_by"] == "L4"
     rv.leads[2]["status"] = "reached"  # a reached lead goes before the stalest
-    feed(rv, s, ["Go to Vermilion now."], lead("Go to Vermilion now.", "Vermilion"))
+    feed(rv, s, ["Go to VERMILION now."], lead("Go to VERMILION now.", "VERMILION"))
     assert [l["id"] for l in s.objectives] == ["L1", "L4", "L5"] and rv.leads[2]["status"] == "stale"
 
 

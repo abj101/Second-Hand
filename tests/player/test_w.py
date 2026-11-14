@@ -60,7 +60,7 @@ def test_identical_re_reads_do_not_count_in_the_n_of_m(tmp_path):
 
 def test_explore_says_how_many_are_left_and_is_not_offered_with_none(tmp_path, monkeypatch):
     s = sensed(tmp_path)
-    assert any("untried left)" in o.text for o in card.options(s) if o.kind == "explore")
+    assert any("unknown cells left)" in o.text for o in card.options(s) if o.kind == "explore")
     monkeypatch.setattr(s.map, "untried", lambda *a, **k: [])
     assert not [o for o in card.options(s) if o.kind == "explore"]
 
@@ -71,14 +71,16 @@ def test_the_reviewer_asks_for_an_instruction_goal_not_a_report(monkeypatch):
     assert "as an instruction ('' if this text asks for nothing" in seen[0]
 
 
-def test_a_sweep_does_not_press_a_on_a_cell_known_to_open_a_menu(tmp_path, monkeypatch):
+def test_a_walk_edge_presses_a_only_when_a_chosen_talk_option_asks_for_it(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from player import act
     s = sensed(tmp_path); s.map.edge(s.map.area, (1, 0), "RIGHT").opens = ["PC"]
     a = act._Act(SimpleNamespace(), s); asked = []
     monkeypatch.setattr(a, "go", lambda at: "arrived"); monkeypatch.setattr(a, "press", lambda d: "blocked"); monkeypatch.setattr(a, "ask", lambda *x: asked.append(x))
     a.edge((1, 0), "RIGHT"); a.edge((0, 1), "DOWN")
-    assert asked == [((0, 1), "DOWN", True)]
+    assert asked == []
+    a.edge((0, 1), "DOWN", ask=True)
+    assert asked == [((0, 1), "DOWN")]
 
 
 def test_the_menu_a_press_opened_is_stored_on_its_edge_and_an_identical_text_counts_as_a_re_read(tmp_path):

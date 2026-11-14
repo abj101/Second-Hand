@@ -41,6 +41,12 @@ def _letters(t): return "".join(c for c in str(t).lower() if c.isalpha())
 def okname(n): return len(_letters(n)) >= 3 and all(c.isalpha() or c in " ." for c in str(n))  # a name: letters, spaces and dots only, 3 or more letters
 
 
+def isname(n, quote="", typed=()):
+    """The name rule of the records: letters, spaces and dots, 3 or more letters, in capitals, inside the quote (when given); the player's own typed name is no target."""
+    n = str(n)
+    return okname(n) and n == n.upper() and (not quote or n in quote) and _letters(n) not in {_letters(x) for x in typed}
+
+
 def _words(t): return re.findall(r"[^\W\d_]{3,}", str(t).upper())  # upper case, punctuation dropped, 3+ letters
 
 
@@ -58,11 +64,11 @@ def propose(model, texts, new, current, journal, log=None, records=(), extra=Non
     The same call may name the speaker, state facts and guess who an unnamed record is (`records`: its lines); what survives the checks is put in `extra`: speaker, facts (quote found in the
     text, subject and object inside the quote), guesses."""
     log = log or (lambda *a, **k: None)
-    user = "\n".join(["New game text (newest last):", *(f'- "{_norm(t)[:200]}"' for t in new[-6:]), "Leads now:", *(f'{o["id"]} [{o["status"]}] {o["quote"]}' for o in current), "Recent decisions:", *journal,
+    user = "\n".join(["New game text (newest last):", *(f'- "{_norm(t)[:200]}"' for t in new[-6:]), "Leads now:", *(f'{o["id"]} [{o["status"]}] {o["quote"]}' for o in current), "Last 3 texts (for the goal):", *(f'- "{_norm(t)[:200]}"' for t in texts[-3:]), "Recent decisions:", *journal,
                       *(["Unnamed records:", *records] if records else [])])
     data = _ask(model, "review", ("You keep a game player's leads, from the game text only. For the new text propose up to 3 leads, each with 'quote': an exact span copied from the game text; 'target': the name of the person, place or thing "
                                   "the quote points at, copied from the quote ('' if none); 'sort': 'instruction' (the game tells the player to go somewhere or do something), 'information' (a fact) or 'flavour' (greeting, joke, menu prompt). "
-                                  "Also 'goal': what the game asks the player to do next, as an instruction ('' if this text asks for nothing; a sentence that only reports what happened is not a goal); 'speaker': the name of whoever is talking if the text says it ('' if not); 'facts': up to 3 relations the text states between named people, places or things, each with subject, relation, "
+                                  "Also 'goal': what the game asks the player to do next, as an instruction ('' if this text asks for nothing, judged from the last 3 texts; a sentence that only reports what happened is not a goal); 'speaker': the name of whoever is talking if the text says it ('' if not); 'facts': up to 3 relations the text states between named people, places or things, each with subject, relation, "
                                   "object and a quote copied exactly; 'guesses': if an unnamed record is probably a named one, its id and the name."), user, [], SCHEMA) or {}
     if extra is not None:
         low = " ".join(_norm(t) for t in texts).lower(); facts = []
@@ -70,7 +76,7 @@ def propose(model, texts, new, current, journal, log=None, records=(), extra=Non
             if isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k].strip() for k in ("subject", "relation", "object", "quote")) and (i := _found(f["quote"], texts)) >= 0 and not _garbled(f["quote"]) and all(_norm(f[k]).lower() in _norm(texts[i]).lower() for k in ("subject", "object")): facts.append({**f, "relation": _norm(f["relation"])[:30]})
             else: log("dropped", fact=f)
         sp, g = data.get("speaker"), data.get("goal")
-        extra.update(goal=_norm(g)[:150] if isinstance(g, str) else "", speaker=sp if isinstance(sp, str) and sp.strip() and _norm(sp).lower() in low else "", facts=facts[:3],
+        extra.update(goal=_norm(g).strip(" '\"`")[:150] if isinstance(g, str) else "", speaker=sp if isinstance(sp, str) and sp.strip() and _norm(sp).lower() in low else "", facts=facts[:3],
                      guesses=[g for g in data.get("guesses") or [] if isinstance(g, dict) and isinstance(g.get("record"), str) and isinstance(g.get("probably"), str)][:2])
     out = []
     for n in data.get("new") or []:
@@ -97,9 +103,9 @@ class Reviewer:
     def _log(self, kind, **row):
         with (self.folder / "review.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"step": self.last, "kind": kind, **row}, ensure_ascii=False) + "\n")
     def _open(self): return [l for l in self.leads if l["status"] in LIVE and l["sort"] in SORTS[:2]]
-    def live(self):
-        """The leads the card shows: open, an instruction or information, with a name for a target. Flavour and target-less leads stay in the file."""
-        return [l for l in self._open() if okname(l["target"])]
+    def live(self, typed=()):
+        """The leads the card shows: open, an instruction or information, with a target that follows the name rule and a quote of 3 or more words. The rest stay in the file."""
+        return [l for l in self._open() if isname(l["target"], l["quote"], typed) and len(l["quote"].split()) >= 3]
     def use(self, option, step):
         """The decider picked (or a standing order carried on) a lead's destination."""
         for l in self.leads:
@@ -140,7 +146,7 @@ class Reviewer:
             if extra.get("goal"): self.goal = extra["goal"]; self.goalfile.parent.mkdir(parents=True, exist_ok=True); self.goalfile.write_text(json.dumps({"goal": self.goal}, ensure_ascii=False), encoding="utf-8")
             self._log("review", why="new_text", leads=len(self.leads))
         self.update(s)
-        s.objectives, s.story = self.live(), self.goal
+        s.objectives, s.story = self.live(getattr(s, "typed", ())), self.goal
         self.file.parent.mkdir(parents=True, exist_ok=True); self.file.write_text(json.dumps(self.leads, ensure_ascii=False), encoding="utf-8")
     def stepback(self, model, s, items):
         """12 decisions with nothing new: one call. `items`: the untested list [(kind, text, target, source)]. The reply is {"stuck_because", "try": [numbers]}; the picked items become

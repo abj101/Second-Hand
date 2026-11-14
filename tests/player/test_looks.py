@@ -1,5 +1,7 @@
 import json
 
+from tests.player.screens import set_kind
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -65,30 +67,19 @@ def test_expect_needs_min_trials(tmp_path):
     assert t.expect("a", "UP") == ("moved", pytest.approx(2 / 3), 3)
 
 
-def test_measured_label_beats_a_guess_and_a_contradicted_guess_is_hidden(tmp_path):
-    t = LookTable(tmp_path / "s.jsonl", "r")
-    t.set_label("w", "wall", "guess", step=1)
-    for _ in range(3): t.record("w", "UP", "moved", **AT)
-    assert t.label("w") is None  # a wall that was walked through
-    t.set_label("w", "door", "guess", step=2)
-    assert t.label("w") is None  # a door that never cut
-    t.set_label("w", "floor", "guess", step=3)
-    assert t.label("w") == ("floor", "guess")  # newest guess standing
-    t.set_label("w", "stairs", "measured", step=4)
-    assert t.label("w") == ("stairs", "measured")
-    assert LookTable(tmp_path / "s.jsonl", "r2").label("w") == ("stairs", "measured")  # survives a reload
+def test_a_guessed_kind_row_in_an_old_store_is_ignored(tmp_path):
+    p = tmp_path / "s.jsonl"
+    put(p, {"id": "w|r|kind:wall|guess", "look": "w", "label": "kind:wall", "source": "guess", "run": "r", "step": 1})
+    t = LookTable(p, "r")
+    assert t.label("w") is None and t.label("w", teacher=True) is None  # an eye's guess from an old run names nothing
+    set_kind(t, "w", "stairs", "measured", step=2)
+    assert t.label("w") == ("stairs", "measured") and LookTable(p, "r2").label("w") == ("stairs", "measured")
 
 
 def test_an_old_bare_fact_row_is_a_measured_label(tmp_path):
     p = tmp_path / "s.jsonl"
     put(p, {"id": "a|r|p@1,1|wall", "look": "a", "label": "wall", "run": "r"})
     assert LookTable(p, "r").label("a") == ("wall", "measured")
-
-
-def test_label_outside_the_kind_list_is_refused(tmp_path):
-    t = LookTable(tmp_path / "s.jsonl", "r")
-    with pytest.raises(ValueError): t.set_label("a", "lava", "guess", step=1)
-    assert not (tmp_path / "s.jsonl").exists()
 
 
 def test_near_returns_the_known_look_under_a_partly_covered_tile(tmp_path):
@@ -104,7 +95,7 @@ def test_near_returns_the_known_look_under_a_partly_covered_tile(tmp_path):
 
 def test_unknown_lists_new_looks_once_in_order(tmp_path):
     t = LookTable(tmp_path / "s.jsonl", "r")
-    t.record("seen", "UP", "moved", **AT); t.set_label("named", "sign", "game", step=1)
+    t.record("seen", "UP", "moved", **AT); set_kind(t, "named", "sign", "game", step=1)
     assert t.unknown(["z", "seen", "y", "z", "named", "x"]) == ["z", "y", "x"]
 
 

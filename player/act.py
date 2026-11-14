@@ -2,15 +2,18 @@
 from collections import Counter
 from dataclasses import dataclass, field
 
+from PIL import ImageChops
+
 from agent.observer import wait_settled
 from bench.executor import DELTA
-from player.card import DEST, _key, cursor_at, keyboard, kind, menu, rows, typed
-from player.senses import outcome
+from player.card import DEST, _key, cursor_at, keyboard, kind, menu, okey, rows, typed
+from player.senses import COLS, PLAYER, ROWS, outcome
 from player.watch import LOW, health
 
 # calibration knobs, tuned on the bench: unknown looks that wake, presses without a new cell, texts remembered, text presses, walk presses.
 UNKNOWN, NO_PROGRESS, SEEN_TEXTS, ADVANCE, WALK, BATCH = 6, 8, 20, 30, 30, 100  # BATCH: untried edges one explore pressed at most (fixm_s1: a room held 84 untried edges, the old cap of 20 ended every sweep before the cut-predicted stairs, which go last)
 TYPED = 3  # A presses on a text-entry screen
+NOTHING = 3  # move presses in a row that change no pixel end the walk (fix-s 4: a frontier walk pressed DOWN 24 times on a dead screen)
 LEGS, FRONT_IDLE, SEEN = 6, 3, ("door", "stairs", "person", "sign")  # a trip: exits crossed at most, edges in a row on a bearing that bring no new cell, the kinds that are worth stopping for when first seen
 ROUNDS, NO_EFFECT, FIGHT = 20, 2, "FIGHT"  # a repeat: rounds at most, rounds in a row without an enemy drop that end it, the main battle menu's entry that opens the moves (Pokemon Red's)
 
@@ -33,7 +36,10 @@ class _Act:
         self.alarm, self.battle, self.low = "", False, health(s.readings, "you")  # alarm: battle_end | low_health, set by the readouts after a press; battle: an enemy health was read
         self.battle, self.low = health(s.readings, "enemy") is not None, self.low is not None and self.low < LOW
         self.asked, self.seen, self.heard = None, 0, 0  # the edge the interact button was last pressed on (what it showed and the menu it opened are stored on it), and the texts and re-reads counted so far
+        self.info = ""  # said on the journal line (to_cell: the cell could not be reached)
+        self.tried = None  # (cell, direction, view position before) of a move press that opened a text box: carry_out tells afterwards whether the player was turned back
         self.batch, self.surprised = False, False  # batch: inside an explore, where the no-new-cell stall rule does not apply; surprised: a press went against a settled prediction
+        self.nomove, self.dead = 0, False  # nomove: move presses in a row that changed no pixel; dead: NOTHING of them, so the walk is over
 
     def press(self, key):
         """One press, then wait for the screen to settle. World presses go to the look table and the map; returns moved | blocked | event | cut."""
@@ -41,12 +47,21 @@ class _Act:
         before, ahead, under = s.frame, None, s.map.under()
         if key in DELTA and world: ahead = s.view.cells[4 + DELTA[key][1]][4 + DELTA[key][0]]
         sure = s.looks.expect(ahead, key, under=under, pair_only=True) if ahead is not None and under else None
+        eye, at = getattr(s, "eyes", None), None  # the net's chance: kept only for a look this run has never tested
+        if key in DELTA: at = (PLAYER[0] + DELTA[key][0], PLAYER[1] + DELTA[key][1])
+        guess = eye.chance(before, *at) if eye and ahead is not None and at and before is not None and not s.looks.tested(ahead) else None
         env.press(key, 16); settle = wait_settled(env); self.keys.append(key)
         s.frame, view = settle.frame, s.senses.view(settle.frame)
         out = outcome(before, s.frame, key, settle.blank_seen) if key in DELTA else ("cut" if settle.blank_seen else "event")
+        if key in DELTA and hasattr(before, "convert"):  # no pixel changed at all: not a bump against a wall, a screen that ignores the press
+            self.nomove = self.nomove + 1 if ImageChops.difference(before.convert("RGB"), s.frame.convert("RGB")).getbbox() is None else 0
+            if self.nomove >= NOTHING: self.dead, self.info = True, "nothing moved"
+        if eye and ahead is not None and at and before is not None and out in ("moved", "blocked", "cut"):
+            eye.label(before, *at, out)  # what this press taught
+            if guess is not None: eye.score(s.step, key, ahead, guess, out)  # the honest self-score row
         if sure and sure[1] >= .9 and sure[2] >= 5 and out != sure[0]: self.surprised = True  # a settled pair did something else
         if world or out == "cut":
-            if ahead is not None: s.looks.record(ahead, key, out, place=s.map.area, cell=s.map.pos, step=s.step, under=under)
+            if ahead is not None and not s.map.boxed: s.looks.record(ahead, key, out, place=s.map.area, cell=s.map.pos, step=s.step, under=under)
             s.map.moved(key, out, view, s.step)
         s.view = view
         if s.watch: s.readings = s.watch.read(s) if view.layout != "open" else []; self.watching()
@@ -77,17 +92,19 @@ class _Act:
             path = mp.route(goal)
             if not path: return "no_route"
             out = self.press(path[0])
+            if self.dead: return "blocked"
             if out in ("event", "cut"): return out
             if out == "blocked" and len(path) == 1: return "beside"  # bumped into the target itself: now facing it
         return "cap"
 
-    def edge(self, at, d, ask=True, advance=True):
-        """Walk to cell `at`, press `d` there, and if that bumped (and `ask`) press the interact button once. Returns moved | cut | event | text | none, or the walk's status if it did not arrive."""
+    def edge(self, at, d, ask=False):
+        """Walk to cell `at` and press `d` there. Returns moved | blocked | cut | event | text, or the walk's status if it did not arrive. A walk never presses the interact button; `ask` (a chosen `talk`
+        option only): once, facing what the press bumped."""
         status = self.go(at)
         if status != "arrived": return status
-        out = self.press(d)
-        e = self.s.map.edges.get((self.s.map.area, tuple(at), d))
-        return self.ask(at, d, advance) if ask and out == "blocked" and not (e and e.opens) else out  # a cell known to open a menu is not pressed again by a sweep
+        start = tuple(self.s.view.pos); out = self.press(d)
+        if kind(self.s) == "text": self.tried = (tuple(at), d, start); return "text"  # a text the walk itself opened is read and closed by `advance`: the walk ends
+        return self.ask(at, d) if ask and out == "blocked" else out
 
     def ask(self, at, d, advance=True):
         """The interact button, once, facing a thing just bumped: tallied for the pair (look stood on, look ahead) and on the edge, with the text it showed."""
@@ -121,8 +138,15 @@ class _Act:
                 s.texts.append(text); self.read.append(text); self.new_text = True; s.map.name_here(text, s.step)
                 if s.map.area: s.text_places.append((text, s.map.area, tuple(s.map.pos), s.map.facing))
                 if reading.unknown: s.unread.append((s.frame, s.view.glyphs, frozenset(s.view.glyphs[r][c] for r, c in reading.unknown)))
+                _cleared(s)
             elif text: s.reread.append((s.step, text))  # a text read again: an objective quoting it was already carried out
             self.press("A")
+
+    def turned(self):
+        """After the box closed: the move press that opened a text left the player where it started or behind (the odometer saw the walk back): the edge remembers it, with the text."""
+        if not self.tried or not self.read or kind(self.s) != "world": return
+        at, d, start = self.tried; now = tuple(self.s.view.pos)
+        if (now[0] - start[0]) * DELTA[d][0] + (now[1] - start[1]) * DELTA[d][1] <= 0: self.s.map.turn_back(self.s.map.area, at, d, self.read[-1])
 
     def repeat(self, move):
         """Rounds of one move (back to the main battle menu if needed, the move menu, the move, the battle's text read and logged as advance does) until the battle ends,
@@ -196,15 +220,28 @@ class _Act:
         else: return "cap"
         if t.kind == "frontier": return self.sweep(lambda: next((u for u in mp.untried() if mp.bearing(*u[1:]) == t.bearing), None), True)
         if t.kind == "exit": status = self.leg(t.pos, t.dir); return "arrived" if status == "cut" else status
-        if t.kind in ("talk", "guess"): out = self.edge(t.pos, t.dir); return "arrived" if out in ("moved", "cut", "text", "none") else out
+        if t.kind == "talk": out = self.edge(t.pos, t.dir, ask=True); return "arrived" if out in ("moved", "cut", "text", "none") else out
         if t.pos is None: return "arrived"
         status = self.go(t.pos)
-        if status == "beside" and t.kind == "thing": self.ask(mp.pos, mp.facing)
+        if t.walk and status == "cut": return "arrived" if self.s.view.layout == "open" else "event"  # a door or stairs walked through: the trip is done
+        if status == "beside" and t.kind == "thing" and not t.walk: self.ask(mp.pos, mp.facing)
         elif status == "arrived" and t.dir and mp.facing != t.dir: self.press(t.dir)  # face the thing the text came from
         return "arrived" if status in ("arrived", "beside") else status
 
+    def to_cell(self, cell):
+        """Walk to the screen cell the decider named ('C4': column letter, row number of the gridded picture) and press A once, facing it if it stopped the walk."""
+        c, r = ord(str(cell)[:1].upper()) - 65, int(str(cell)[1:] or 0) - 1
+        if not (0 <= c < COLS and 0 <= r < ROWS): return "no_such_cell"
+        mp = self.s.map; status = self.go(mp._cell(c, r))
+        if status == "no_route":
+            area, at = mp.area, tuple(mp.pos)
+            self.info = f"cannot reach {cell} ({'no route' if mp.believe(area, mp._cell(c, r))[0] in ('floor', 'door', 'stairs') else 'outside the room'})"
+            self.s.unreached = (area, at, [str(cell).upper()])
+        if status == "beside": self.ask(self.s.map.pos, self.s.map.facing)
+        return "arrived" if status in ("arrived", "beside") else status
+
     def sweep(self, pick, front=False):
-        """Test untried edges, `pick()` of them nearest first, again and again; a text box (or any choice) is a stop: the sweep never presses A through it. `front`: a trip along a bearing,
+        """Test untried edges, `pick()` of them nearest first, again and again, by moving only; a text box (or any choice) is a stop: the sweep never presses A. `front`: a trip along a bearing,
         which also ends on new text, a newly seen door, stairs, person or sign, and FRONT_IDLE edges in a row that bring no new cell."""
         mp, idle = self.s.map, 0
         size, things = (lambda: sum(len(a.cells) for a in mp.areas.values())), (lambda: sum(t.kind in SEEN for t in mp.things()))
@@ -214,32 +251,46 @@ class _Act:
             if not todo: return "done"
             if todo[1:] in tested: self.stop = f"stopped at {todo[1]} {todo[2]}: pressed already, still untried"; return "done"  # every pick is really tested once: no spinning on one edge
             tested.add(todo[1:])
-            grown = size(); out = self.edge(*todo[1:], ask=not front, advance=False)  # a frontier trip walks only: A is for talk/thing/guess destinations and explore
+            grown = size(); out = self.edge(*todo[1:])
+            if self.dead: self.stop = f"stopped at {todo[1]} {todo[2]}: nothing moved"; return "blocked"
             why = "surprise" if self.surprised else out if out not in ("moved", "blocked", "none", "beside") else "choice" if kind(self.s) != "world" else ""
             if why: self.stop = f"stopped at {todo[1]} {todo[2]}: {why}"; return "done" if front and out == "cut" else out
             idle = 0 if size() > grown else idle + 1
             if front and (self.new_text or things() > known or idle >= FRONT_IDLE): self.stop = f"stopped at {todo[1]} {todo[2]}: " + ("text" if self.new_text else "thing" if things() > known else "no new cells"); return "done"
         return "cap"
 
-    def run(self, option, keys):
+    def run(self, option, keys, cell=None):
         k, t = option.kind, option.target
         if k == "buttons":
             for key in keys: self.press(key)
             return "pressed"
         if k == "leave": self.press("B"); return "pressed"
+        if k == "press": self.press(t); return "pressed"
         if k == "pick": self.pick(t); return "picked"
         if k == "type": return self.type_name()
         if k == "repeat": return self.repeat(t["text"])
         if k == "explore": return self.sweep(lambda: (self.s.map.untried() or [None])[0])
+        if k == "cell": return self.to_cell(cell)
+        if k == "rim": return self.sweep(lambda: (self.s.map.rim() or [None])[0])
         if k in DEST: return self.travel(t)
         return "no_such_option"
 
 
-def carry_out(env, sensed, option, keys=()):
+def _cleared(s):
+    """A text read from another place or person answers a refusal: its mark goes (it is not the same refusal any more)."""
+    here, marks = (s.map.area, tuple(s.map.pos), s.map.facing), getattr(s, "refused", None)
+    for k, r in list((marks or {}).items()):
+        if r["where"] != here: del marks[k]
+
+
+def carry_out(env, sensed, option, keys=(), cell=None):
     s, act = sensed, _Act(env, sensed)
+    area, start = s.map.area, tuple(s.view.pos)  # the option's own place: a refusal is measured against it, not the odometer (fooled in s4)
     before = rows(s) if s.view.layout != "open" else None
-    status = act.run(option, keys)
-    act.advance(); act.note()
+    status = act.run(option, keys, cell)
+    act.advance(); act.note(); act.turned()
+    if act.read and kind(s) == "world" and tuple(s.view.pos) == start:  # a text opened and the player stood where the option started: the game refused it
+        getattr(s, "refused", {}).setdefault((okey(option.kind, option.target, s), area), {"said": act.read[0].split("\n")[0][:70], "where": (area, start, s.map.facing)})
     fld = typed(before, rows(s)) if before and s.view.layout == act.layout else ""  # fixm_s1: a typed letter changed 1 glyph row and no effect measured it
     effects = [e for e, on in (("place_changes", act.cut), ("text_appears", act.new_text), ("screen_changes", s.view.layout != act.layout),
                                ("view_scrolled", act.moved), ("text_field_changed", fld)) if on] or ["no_change"]
@@ -249,14 +300,15 @@ def carry_out(env, sensed, option, keys=()):
     if act.alarm: why = act.alarm
     elif len(unknown) >= UNKNOWN or new_layout: why = "unknown"
     elif status == "route_failed": why = "route_failed"
+    elif act.dead: why = "blocked"  # the screen stopped changing under the presses: the walk is over, not finished
     elif status == "no_route" or (option.kind in (*DEST, "explore") and not act.moved and not act.cut and not act.new_text and act.keys): why = "blocked"
     elif act.surprised: why = "surprise"
-    elif option.kind in DEST and status in ("arrived", "done"): why = "arrived"
+    elif (option.kind in DEST or option.kind == "cell") and status in ("arrived", "done"): why = "arrived"
     elif act.stalled(): why = "no_progress"
     elif act.new_text: why = "new_text"
     elif act.cut or s.view.layout != act.layout: why = "screen_changed"
     else: why = "finished"
-    return Wake(why, effects, act.keys, detail, fld)
+    return Wake(why, effects, act.keys, detail, fld or act.info)
 
 
 def settle_text(env, sensed):

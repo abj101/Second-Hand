@@ -1,4 +1,9 @@
+from types import SimpleNamespace
+
+from PIL import Image
+
 from player import act, card
+from player.senses import COLS, ROWS
 from tests.player.screens import FLOOR, Script, glyph_rows, sensed, view
 
 
@@ -56,7 +61,7 @@ def test_a_fence_between_player_and_door_is_walked_around_after_bumps(tmp_path):
 
 def test_explore_tries_the_nearest_untried_edges_in_order_and_stops_at_the_first_surprise(tmp_path, monkeypatch):
     s = sensed(tmp_path); want = [e[1:] for e in s.map.untried()[:3]]; got, outs = [], ["blocked", "moved", "cut"]
-    def edge(self, at, d, ask=True, advance=True):  # what a real press leaves behind: a tallied edge
+    def edge(self, at, d, ask=False):  # what a real press leaves behind: a tallied edge
         got.append((at, d)); self.s.map.edge(self.s.map.area, at, d).tally["moved"] += 1
         return outs[len(got) - 1]
     monkeypatch.setattr(act._Act, "edge", edge)
@@ -66,7 +71,7 @@ def test_explore_tries_the_nearest_untried_edges_in_order_and_stops_at_the_first
 
 def _stub_edges(monkeypatch, s, outs, after=None):
     got = []
-    def edge(self, at, d, ask=True, advance=True):  # a tallied edge, and what the answer left on screen
+    def edge(self, at, d, ask=False):  # a tallied edge, and what the answer left on screen
         got.append((at, d)); self.s.map.edge(self.s.map.area, at, d).tally["blocked"] += 1
         if after and len(got) == len(outs): self.s.layouts["m"] = "menu"; self.s.view = after
         return outs[len(got) - 1]
@@ -115,7 +120,7 @@ ASKED = []  # the `ask` flag of every edge the last _bearing_edges stub was call
 
 def _bearing_edges(monkeypatch, s, after=None):
     got = []; ASKED.clear()
-    def edge(self, at, d, ask=True, advance=True):  # a tallied edge; each press scrolls one more column of floor into view
+    def edge(self, at, d, ask=False):  # a tallied edge; each press scrolls one more column of floor into view
         ASKED.append(ask); got.append((at, d, self.s.map.bearing(at, d))); self.s.map.edge(self.s.map.area, at, d).tally["moved"] += 1
         for y in range(-4, 5): self.s.map.areas[self.s.map.area].cells[(5 + len(got), y)] = FLOOR
         if after: after(self)
@@ -142,14 +147,63 @@ def test_a_frontier_trip_never_presses_the_interact_button(tmp_path, monkeypatch
     assert ASKED and not any(ASKED)
 
 
-def test_the_frontier_leaves_a_bumped_edge_to_explore(tmp_path):
+def test_a_bumped_edge_is_neither_on_the_frontier_nor_untried(tmp_path):
     s = sensed(tmp_path); front = s.map.frontier(); assert front
     steps, at, d = next(iter(front.values()))[0]
     s.map.edge(s.map.area, at, d).tally["blocked"] += 1
-    assert (steps, at, d) not in [u for g in s.map.frontier().values() for u in g] and (steps, at, d) in s.map.untried()
+    assert (steps, at, d) not in [u for g in s.map.frontier().values() for u in g] and (steps, at, d) not in s.map.untried()
 
 
-def test_a_sweep_presses_an_edge_it_picked_once_and_stops_when_it_is_still_untried(tmp_path, monkeypatch):
-    s = sensed(tmp_path); got = _stub_edges(monkeypatch, s, ["beside"] * 5)
+def test_a_sweep_tests_an_edge_it_picked_once_and_stops_when_it_is_still_untried(tmp_path, monkeypatch):
+    s = sensed(tmp_path); got = []
+    monkeypatch.setattr(act._Act, "edge", lambda self, at, d, ask=False: got.append((at, d)) or "beside")  # the press leaves no tally: the edge is still untried
     wake = act.carry_out(Script(s, [view()] * 2), s, card.Option(1, "explore", "explore", None, "measured"))
-    assert len(got) == len(set(got)) and wake.detail
+    assert len(got) == 1 and "still untried" in wake.detail
+
+class Stills:
+    """An env whose screen never changes: every press leaves the same frame, and every move says it moved."""
+    def __init__(self, s, v):
+        self.s, self.pressed, self.frame = s, [], Image.new("RGB", (160, 144))
+        s.env, s.senses = self, SimpleNamespace(view=lambda frame: v)
+        s.view, s.frame = v, self.frame
+
+    def press(self, key, frames=8, on_frame=None): self.pressed.append(key)
+
+    def patch(self, monkeypatch):
+        img = self.frame
+        monkeypatch.setattr(act, "wait_settled", lambda env: SimpleNamespace(frame=img, blank_seen=False))
+        monkeypatch.setattr(act, "outcome", lambda b, a, k, blank: "moved")
+        return self
+
+
+def test_a_walk_that_changes_no_pixel_ends_after_three_presses_and_says_nothing_moved(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    env = Stills(s, view()).patch(monkeypatch)
+    wake = act.carry_out(env, s, card.Option(1, "place", "go to the frontier south", card.Dest("place", "a1", (0, 2)), "measured"))
+    assert env.pressed == ["DOWN"] * act.NOTHING and wake.kind == "blocked" and wake.typed == "nothing moved"
+
+
+def test_an_explore_whose_presses_change_nothing_stops_after_three_not_at_the_batch_cap(tmp_path, monkeypatch):
+    cells = [[FLOOR] * COLS for _ in range(ROWS)]
+    cells[0] = ["MYST"] * COLS  # unknown cells above: an explore has somewhere to go
+    v = view(cells=cells)
+    s = sensed(tmp_path, v)
+    env = Stills(s, v).patch(monkeypatch)
+    act.carry_out(env, s, card.Option(1, "explore", "walk the unknown parts", None, "measured"))
+    assert len(env.pressed) == act.NOTHING < act.BATCH
+
+
+def test_a_walk_that_opens_a_text_and_ends_where_it_started_is_marked_refused(tmp_path, monkeypatch):
+    text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
+    s = sensed(tmp_path)
+    env = Script(s, [view(), text, view()]).patch(monkeypatch)
+    act.carry_out(env, s, card.Option(1, "press", "press A", "A", "measured"))
+    assert s.refused[("press A", "a1")]["said"] == "DO NOT GO AWAY YET"
+
+
+def test_a_walk_that_opens_a_text_and_moves_on_is_not_refused(tmp_path, monkeypatch):
+    text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
+    s = sensed(tmp_path)
+    env = Script(s, [view(), text, view(pos=(1, 0))]).patch(monkeypatch)
+    act.carry_out(env, s, card.Option(1, "press", "press A", "A", "measured"))
+    assert s.refused == {}

@@ -76,13 +76,13 @@ def test_p1_bench_episode_copies_the_looks_store_and_stops_on_success(tmp_path, 
     monkeypatch.setattr("agent.env_pyboy.PyBoyEnv", lambda state=None: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr("scripts.truth_pokered.read", lambda env: {"map": 37, "y": 5})
     seen = {}
-    def play(env, model, folder, *, goal, decisions, on_decision, cells, progress=""):
-        seen.update(cells=cells, folder=folder, goal=goal, decisions=decisions, stopped=on_decision(3, {}))
+    def play(env, model, folder, *, goal, decisions, on_decision, progress=""):
+        seen.update(folder=folder, goal=goal, decisions=decisions, stopped=on_decision(3, {}))
         (folder / "looks.jsonl").open("a").write("episode\n")
         return {"decisions": 3}
     monkeypatch.setattr(run, "play", play)
     result = bench.p1_episode(scenario, 1, tmp_path / "out", "m")
-    assert seen["cells"] is False and bench.p1_episode(scenario, 1, tmp_path / "out", "m", "p1c")["arm"] == "p1c" and seen["cells"] is True
+    assert bench.p1_episode(scenario, 1, tmp_path / "out", "m", "p1c")["arm"] == "p1c"
     assert result["success"] and result["decisions"] == 3 and seen["stopped"] and seen["decisions"] == scenario.max_decisions and seen["goal"] == scenario.goal
     assert (seen["folder"] / "looks.jsonl").read_text() == "shared\nepisode\n"
     assert (runs / "looks" / "pokemon_red.v2.jsonl").read_text() == "shared\n"
@@ -140,9 +140,9 @@ def orders(monkeypatch, tmp_path, wakes, menu_at=(), n=5):
     env = fake(monkeypatch)
     dest = lambda: run.card.Option(1, "place", "go to X", run.card.Dest("place", "a1", name="X"), "measured")
     pick = lambda: run.card.Option(1, "pick", 'pick "FIGHT"', {"row": 0, "col": 0, "text": "FIGHT"}, "game")
-    monkeypatch.setattr(run.card, "options", lambda s, cells=False: [pick() if s.step in menu_at else dest()])
+    monkeypatch.setattr(run.card, "options", lambda s: [pick() if s.step in menu_at else dest()])
     monkeypatch.setattr(run.card, "kind", lambda s: "menu" if s.step in menu_at else "world")
-    monkeypatch.setattr(run.act, "carry_out", lambda env, s, option, keys=(): run.act.Wake(wakes.pop(0)))
+    monkeypatch.setattr(run.act, "carry_out", lambda env, s, option, keys=(), cell=None: run.act.Wake(wakes.pop(0)))
     model = StubModel([reply(kinds=["floor"]), reply(caption="a room")] + [reply(do=1, note="go")] * 5); model.step = 0
     run.play(env, model, tmp_path / "v3_o", goal="g", decisions=n)
     return [json.loads(l)["choice"]["verb"] for l in (tmp_path / "v3_o" / "trace.jsonl").read_text().splitlines()], model
@@ -189,8 +189,8 @@ def test_nothing_new_for_twelve_decisions_asks_the_reviewer_to_step_back_once_an
     env = fake(monkeypatch)
     a = lambda: run.card.Option(1, "place", "go to X", run.card.Dest("place", "a1", (1, 1)), "measured")
     b = lambda: run.card.Option(2, "place", "go to Y", run.card.Dest("place", "a1", (2, 2)), "measured")
-    monkeypatch.setattr(run.card, "options", lambda s, cells=False, wide=False: [a(), b()])
-    monkeypatch.setattr(run.act, "carry_out", lambda env, s, option, keys=(): run.act.Wake("arrived"))
+    monkeypatch.setattr(run.card, "options", lambda s, wide=False: [a(), b()])
+    monkeypatch.setattr(run.act, "carry_out", lambda env, s, option, keys=(), cell=None: run.act.Wake("arrived"))
     model = StubModel([reply(kinds=["floor"]), reply(caption="a room")] + [reply(do=1, note="go")] * 12 + [reply(stuck_because="X leads nowhere.", **{"try": [1]})] + [reply(do=2, note="go")] * 3); model.step = 0
     run.play(env, model, tmp_path / "v3_s", goal="g", decisions=14)
     log = [json.loads(l) for l in (tmp_path / "v3_s" / "review.jsonl").read_text().splitlines() if '"stepback"' in l]

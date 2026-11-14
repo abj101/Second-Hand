@@ -2,13 +2,13 @@
 from player import card, know
 from player.records import Records
 from player.senses import COLS, PLAYER, ROWS
-from tests.player.screens import FLOOR, sensed, view
+from tests.player.screens import FLOOR, sensed, set_kind, view
 
 
 def world(tmp_path, look="P"):
     """A state whose screen holds one labelled person two cells right of the player, with a Records store attached."""
     cells = [[FLOOR] * COLS for _ in range(ROWS)]; cells[PLAYER[1]][PLAYER[0] + 2] = look
-    s = sensed(tmp_path, view(cells=cells)); s.looks.set_label(look, "person", "game", step=0)
+    s = sensed(tmp_path, view(cells=cells)); set_kind(s.looks, look, "person", "game", step=0)
     s.records = Records(tmp_path / "memory", s.looks); s.records.see(s)
     (p,) = [r for r in s.records.recs.values() if r.kind == "person"]
     return s, s.records, p
@@ -43,17 +43,17 @@ def test_a_guess_that_an_unnamed_person_is_a_named_one_becomes_a_talk_option_mar
     oak = rec.new("person", 1); rec.name(oak, "OAK", "mention")
     rec.link(p.id, "same_as", oak.id, "guess")
     opts = card.options(s); o = next(o for o in opts if o.kind == "thing")
-    assert "this may be OAK" in o.text and "not confirmed" in o.text and "talk to confirm" in o.text and o.source == "guess" and o.target.pos == (PLAYER[0] + 2 + s.map.pos[0] - PLAYER[0], s.map.pos[1])
+    assert "(probably OAK)" in o.text and "not checked yet" in o.text and o.source == "guess" and o.target.pos == (PLAYER[0] + 2 + s.map.pos[0] - PLAYER[0], s.map.pos[1])
     assert "maybe OAK" in know.people(s)[0]
     assert len(opts) >= len(card.options(sensed(tmp_path / "x")))  # a guess only adds
     rec.contradict(p.id, "same_as", oak.id); rec.contradict(p.id, "same_as", oak.id)  # text says otherwise: the majority flips and the offer goes
-    assert "this may be" not in " ".join(o.text for o in card.options(s))
+    assert "probably OAK" not in " ".join(o.text for o in card.options(s))
 
 
 def test_a_person_nobody_has_named_is_offered_by_caption_never_by_bare_kind(tmp_path):
     s, rec, p = world(tmp_path); p.caption = "a girl in a red dress"
     o = next(o for o in card.options(s) if o.kind == "thing")
-    assert "a girl in a red dress" in o.text and "the person" not in o.text and "2 steps away" in o.text
+    assert "a girl in a red dress" in o.text and "the person" not in o.text and "2 steps east" in o.text
 
 
 def test_what_you_know_resolves_each_lead_through_records_and_keeps_at_most_five_lines(tmp_path):
