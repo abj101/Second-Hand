@@ -98,7 +98,8 @@ class Reviewer:
     def __init__(self, folder, run):
         self.folder, self.run, self.last, self.seen, self.region, self.plans = Path(folder), run, 0, 0, None, []
         self.file = self.folder / "memory" / "leads.json"; self.records = None  # records: player.records.Records, set by the runner
-        self.goalfile = self.folder / "memory" / "goal.json"; self.goal = json.loads(self.goalfile.read_text(encoding="utf-8"))["goal"] if self.goalfile.exists() else ""  # the last non-empty goal the reviewer gave
+        self.goalfile = self.folder / "memory" / "goal.json"; g = json.loads(self.goalfile.read_text(encoding="utf-8")) if self.goalfile.exists() else {}
+        self.goal, self.goal_at = g.get("goal", ""), (g["step"], g["area"]) if "step" in g else None  # the last non-empty goal the reviewer gave, and the decision and area it was read in
         self.leads = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else []
     def _log(self, kind, **row):
         with (self.folder / "review.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"step": self.last, "kind": kind, **row}, ensure_ascii=False) + "\n")
@@ -106,6 +107,16 @@ class Reviewer:
     def live(self, typed=()):
         """The leads the card shows: open, an instruction or information, with a target that follows the name rule and a quote of 3 or more words. The rest stay in the file."""
         return [l for l in self._open() if isname(l["target"], l["quote"], typed) and len(l["quote"].split()) >= 3]
+    def told(self, typed=()):
+        """Quotes of the open instructions `live` leaves off because they name no target ("It's time to go!"), oldest first: the card still says what the game told the player."""
+        shown = {id(l) for l in self.live(typed)}
+        return [l["quote"] for l in self._open() if l.get("sort") == "instruction" and id(l) not in shown]
+    def goal_line(self, s):
+        """The goal with where and how many decisions ago the game's text gave it; once the player is in another area it says the goal may be done."""
+        if not self.goal or self.goal_at is None: return self.goal
+        step, area = self.goal_at
+        gone = f"; you have left {area} since: it may be done" if area and s.map.area != area else ""
+        return f"{self.goal} (read {s.step - step} decisions ago{f' in {area}' if area else ''}{gone})"
     def use(self, option, step):
         """The decider picked (or a standing order carried on) a lead's destination."""
         for l in self.leads:
@@ -143,11 +154,12 @@ class Reviewer:
             extra = {}
             for p in propose(model, s.texts, fresh, self.leads, s.journal.lines(KEEP), self._log, self.records.unnamed() if self.records else (), extra): self.add(s, p)
             if self.records: self.records.learn(s, extra)
-            if extra.get("goal"): self.goal = extra["goal"]; self.goalfile.parent.mkdir(parents=True, exist_ok=True); self.goalfile.write_text(json.dumps({"goal": self.goal}, ensure_ascii=False), encoding="utf-8")
+            if extra.get("goal"): self.goal, self.goal_at = extra["goal"], (s.step, s.map.area); self.goalfile.parent.mkdir(parents=True, exist_ok=True); self.goalfile.write_text(json.dumps({"goal": self.goal, "step": s.step, "area": s.map.area}, ensure_ascii=False), encoding="utf-8")
             self._log("review", why="new_text", leads=len(self.leads))
         self.update(s)
         if getattr(s, "quests", False): s.objectives, s.story = [], ""  # one directive source when quests are on: the quest log, not the reviewer (Part B5)
-        else: s.objectives, s.story = self.live(getattr(s, "typed", ())), self.goal
+        else: s.objectives, s.story = self.live(getattr(s, "typed", ())), self.goal_line(s)
+        s.told = [] if getattr(s, "quests", False) else self.told(getattr(s, "typed", ()))
         self.file.parent.mkdir(parents=True, exist_ok=True); self.file.write_text(json.dumps(self.leads, ensure_ascii=False), encoding="utf-8")
     def stepback(self, model, s, items):
         """12 decisions with nothing new: one call. `items`: the untested list [(kind, text, target, source)]. The reply is {"stuck_because", "try": [numbers]}; the picked items become

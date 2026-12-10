@@ -1,0 +1,44 @@
+# docker compose run --rm agent python scripts/run_agent.py --boot --run my_run --decisions 50
+# docker compose up viewer        -> http://localhost:8765
+# docker compose run --rm test
+#
+# The repo is bind-mounted at /app, so code edits apply without a rebuild, and Rom/ and runs/
+# come from your checkout. The ROM stays on your machine; it is never copied into the image.
+x-app: &app
+  build:
+    context: .
+    args:
+      UID: ${HOST_UID:-1000}
+      GID: ${HOST_GID:-1000}
+  image: second-hand:dev
+  volumes:
+    - .:/app
+  # API keys for hosted models (OPENAI_API_KEY, DEEPSEEK_API_KEY, ...) come from .env (gitignored); see .env.example.
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    AVATAR_RUNS: /app/runs
+    POKERED_ROM: ""   # the container reads the ROM from Rom/; a host path from .env would not exist inside it
+    # --live opens an SDL2 window; a container has no display, so SDL draws nowhere (watch it in the viewer)
+    SDL_VIDEODRIVER: dummy
+    SDL_AUDIODRIVER: dummy
+    # Ollama on your machine. Set DOCKER_OLLAMA_URL to use another server.
+    OLLAMA_BASE_URL: ${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  agent:
+    <<: *app
+    command: ["python", "scripts/run_agent.py", "--help"]
+
+  viewer:
+    <<: *app
+    command: ["python", "scripts/watch_run.py", "--host", "0.0.0.0", "--no-browser"]
+    ports:
+      - "127.0.0.1:${VIEWER_PORT:-8765}:8765"   # VIEWER_PORT=8766 if a host viewer already has 8765
+
+  test:
+    <<: *app
+    command: ["python", "-m", "pytest", "-q"]

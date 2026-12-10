@@ -1,10 +1,11 @@
+import json
+from itertools import takewhile
 from types import SimpleNamespace
 
-from player import card
-from player.records import Records
-from player.senses import COLS, ROWS
-from tests.player.screens import FLOOR, glyph_rows, sensed, set_kind, view
-
+from player import card, notes, reflect
+from player.map import Thing
+from player.senses import COLS, PLAYER, ROWS
+from tests.player.screens import FLOOR, glyph_rows, sensed, view
 
 
 def add_exit(s, pos, d, to, n=1, tries=1):
@@ -14,28 +15,9 @@ def add_exit(s, pos, d, to, n=1, tries=1):
 CURSOR_ROWS = dict(r14="         ▶FIGHT PKMN", r16="          ITEM  RUN")
 
 
-def test_every_believed_door_is_an_option_of_its_own_and_buttons_come_last(tmp_path):
-    s = sensed(tmp_path)
-    a = s.map.areas[s.map.area]
-    for i in range(5): a.cells[(i - 2, 3)] = f"g{i}"; set_kind(s.looks, f"g{i}", "door", "measured", step=1)  # five doors a cut named
-    add_exit(s, (1, 0), "UP", s.map._mint())
-    options = card.options(s); kinds = [o.kind for o in options]
-    assert kinds[-1] == "buttons" and kinds.count("thing") == 5 and all(o.source == "measured" and "go through the door" in o.text and "(leads to: not known)" in o.text for o in options if o.kind == "thing")
-    assert kinds.index("exit") < kinds.index("thing") and [o.n for o in options] == list(range(1, len(options) + 1)) and len(options) <= card.MAX_OPTIONS
-
-
 def test_options_are_not_padded_when_only_a_few_facts_exist(tmp_path):
     s = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(r14="HELLO")))
     assert [o.kind for o in card.options(s)] == ["buttons"]
-
-
-def test_a_checked_person_stays_on_the_card_with_how_often_it_was_checked(tmp_path):
-    s = sensed(tmp_path)
-    a = s.map.areas[s.map.area]
-    a.cells[(2, 0)] = "g"; set_kind(s.looks, "g", "person", "game", step=1)
-    assert "talk to the person, 2 steps east (not checked yet)" in next(o.text for o in card.options(s) if o.kind == "thing")
-    e = s.map.edge(s.map.area, (1, 0), "RIGHT"); e.tally["blocked"] += 1; e.asked["text"] += 1; e.said = "HELLO"
-    assert 'checked 1 time; it said "HELLO"' in next(o.text for o in card.options(s) if o.kind == "thing")
 
 
 def test_choiceless_text_is_not_a_menu(tmp_path):
@@ -116,19 +98,6 @@ def test_card_stays_under_its_cap_with_a_long_journal(tmp_path):
     assert len(text) <= card.CARD_CAP and "Options:" in text and "Last text read" in text
 
 
-def test_a_thing_that_answered_stays_on_the_card_with_what_it_showed(tmp_path):
-    s = sensed(tmp_path)
-    e = s.map.edge(s.map.area, (1, 0), "RIGHT"); e.tally["blocked"] += 1; e.asked["text"] += 1; e.said = "CHOOSE ONE"
-    talk = [o.text for o in card.options(s) if o.kind == "talk"]
-    assert len(talk) == 1 and 'pressing A there showed "CHOOSE ONE", 1 of 1' in talk[0]
-
-
-def test_explore_is_one_option_that_says_what_it_does_and_how_many_untried_edges_are_left(tmp_path):
-    s = sensed(tmp_path)
-    explore = [o for o in card.options(s) if o.kind == "explore"]
-    assert len(explore) == 1 and explore[0].target is None and "never presses A" in explore[0].text and "unknown cells left)" in explore[0].text
-
-
 def test_a_cut_caused_by_a_non_direction_key_is_not_offered_as_an_exit(tmp_path):
     s = sensed(tmp_path)
     other = s.map._mint()
@@ -140,7 +109,8 @@ def lead(i="L1", quote="PROF. OAK, next door, is looking for you", **kw):
     return {"id": i, "quote": quote, "target": "PROF. OAK", "sort": "instruction", "status": "open", "where": None, **kw}
 
 
-def test_the_card_drops_leads_then_old_journal_but_never_the_last_three_decisions(tmp_path):
+def test_the_card_drops_leads_then_old_journal_but_never_the_last_three_decisions(tmp_path, monkeypatch):
+    monkeypatch.setattr(card, "CARD_CAP", 1700)  # sized for a card without the map
     s = sensed(tmp_path)
     s.objectives = [lead("L1", "Q" * 60), lead("L2", "R" * 60)]
     for i in range(6): s.journal.close(s.journal.open(i, "explore north: " + "x" * 120, "n"), wake="finished", effects=["view_scrolled"], outcome="o")
@@ -152,16 +122,6 @@ def test_the_card_drops_leads_then_old_journal_but_never_the_last_three_decision
 def test_a_reached_lead_says_so(tmp_path):
     s = sensed(tmp_path); s.objectives = [lead("L1", status="reached")]
     assert 'PROF. OAK: "next door, is looking for you" (reached)' in card.card(s, card.options(s))
-
-
-def test_an_exit_option_says_its_tally_and_what_is_on_the_other_side(tmp_path):
-    s = sensed(tmp_path)
-    other = s.map._mint()
-    add_exit(s, (1, 0), "UP", other, n=1, tries=71)
-    line = next(o.text for o in card.options(s) if o.kind == "exit")
-    assert "cut 1 of 71 presses" in line and "you left it" not in line
-    s.map.left[other], s.map.step = 4, 9
-    assert "you left it 5 decisions ago" in next(o.text for o in card.options(s) if o.kind == "exit")
 
 
 def test_the_where_line_and_the_progress_line_are_measured(tmp_path):
@@ -178,22 +138,6 @@ def test_two_edges_that_cut_to_the_same_place_are_one_exit_option(tmp_path):
     assert len(exits) == 1 and exits[0].target.pos == (1, 1)
 
 
-def test_the_old_options_come_out_as_destinations_with_handles_and_their_bench_wording(tmp_path):
-    s = sensed(tmp_path); a = s.map.areas[s.map.area]
-    a.cells[(2, 0)] = "g"; set_kind(s.looks, "g", "person", "game", step=1)
-    b = s.map._mint(); c = s.map._mint(); s.map.areas[c].name = "ROUTE 1"
-    add_exit(s, (1, 0), "UP", b, n=1, tries=3)
-    e = s.map.edge(b, (0, 0), "DOWN"); e.tally["cut"] += 1; e.to_area, e.to_pos = c, (0, 0)
-    t = s.map.edge(s.map.area, (-1, 0), "LEFT"); t.tally["blocked"] += 1; t.asked["text"] += 1; t.said = "HI"
-    options = card.options(s); dests = [o for o in options if o.kind in card.DEST]
-    assert {"exit", "thing", "frontier", "place", "talk"} <= {o.kind for o in dests} and len(dests) <= card.DESTS + card.THINGS and all(isinstance(o.target, card.Dest) for o in dests)
-    texts = {o.kind: o.text for o in dests}
-    assert "cut 1 of 3 presses" in texts["exit"] and "talk to the person" in texts["thing"] and "unknown edge" in texts["frontier"]
-    assert "ROUTE 1 (a3; 2 areas away" in texts["place"] and 'pressing A there showed "HI"' in texts["talk"]
-    assert [o.text.split(":")[0] for o in dests] == [f"D{i}" for i in range(1, len(dests) + 1)]
-    assert len(card.card(s, options)) <= card.CARD_CAP
-
-
 def test_the_card_names_the_standing_order_and_the_trace_target_is_structured(tmp_path):
     s = sensed(tmp_path); other = s.map._mint()
     add_exit(s, (1, 0), "UP", other)
@@ -201,49 +145,6 @@ def test_the_card_names_the_standing_order_and_the_trace_target_is_structured(tm
     s.order = card.Order(o, 1)
     assert "Standing order: to a2, 0 legs left" in card.card(s, [o])
     assert card.target(o, s) == ["a1", [1, 0], "UP"] and card.target(card.Option(2, "buttons", "b", None, "m"), s) is None
-
-
-def test_a_lead_whose_target_a_record_has_seen_is_the_first_destination_and_an_unresolved_one_orders_the_frontier(tmp_path):
-    s = sensed(tmp_path); mp = s.map
-    other = mp._mint(); mp.areas[other].name = "OAK LAB"
-    add_exit(s, (1, 0), "UP", other, n=1, tries=3)
-    s.records = Records(tmp_path / "memory", s.looks); s.records.see(s)  # the area's name is the place record's name
-    s.objectives = [lead(target="OAK LAB", where={"area": mp.area, "pos": [0, 0], "facing": "DOWN"})]
-    opts = card.options(s); first = next(o for o in opts if o.kind in card.DEST)
-    assert first.text.startswith("D1: go to OAK LAB (lead L1;") and first.target.lead == "L1" and first.target.area == other
-    assert 'OAK LAB: "PROF. OAK' in card.card(s, opts) and "(not seen yet)" not in card.card(s, opts)
-    s.objectives = [lead(quote="Go west along the road to find the lab", target="GARY")]  # named by no record: biases the frontier by its compass word
-    fronts = [o for o in card.options(s) if o.kind == "frontier"]
-    assert fronts and fronts[0].target.bearing == "LEFT"
-    gary = s.records.new("person", 1); s.records.name(gary, "GARY", "mention")  # named but not seen yet: still no destination, and the card says so
-    assert not any(o.target.lead for o in card.options(s) if isinstance(o.target, card.Dest)) and 'GARY: "Go west along the road to find the lab" (not seen yet)' in card.card(s, card.options(s))
-
-
-def test_a_world_option_picked_three_times_with_nothing_new_is_left_off_and_a_step_backs_plan_comes_first(tmp_path):
-    s = sensed(tmp_path); other = s.map._mint(); add_exit(s, (1, 0), "UP", other)
-    first = next(o for o in card.options(s) if o.kind == "exit")
-    assert first.n == 1
-    for i in range(3): pick(s, first.text, "exit", first.target)
-    assert "exit" not in [o.kind for o in card.options(s)]  # explore and buttons remain
-    s.journal.entries.clear(); assert "exit" in [o.kind for o in card.options(s)]
-    tests = card.untested(s)
-    assert [t[0] for t in tests][:1] == ["exit"] and "buttons" not in [t[0] for t in tests]
-    s.plan = SimpleNamespace(why="Nothing was tried east.", items=[tests[0]], where=(s.map.area, s.view.layout))
-    options = card.options(s)
-    assert options[0].kind == tests[0][0] and "Plan (stepped back): Nothing was tried east. Options 1-1 are the plan." in card.card(s, options)
-    pick(s, options[0].text, options[0].kind, options[0].target)
-    card.options(s); assert s.plan is None  # tried now: the plan is spent
-
-
-def test_nothing_untested_here_widens_to_the_nearest_place_with_untested_edges_and_then_to_the_oldest_lead(tmp_path):
-    s = sensed(tmp_path); mp = s.map; other = mp._mint(); mp.areas[other].name = "OAK LAB"
-    add_exit(s, (1, 0), "UP", other, n=2, tries=2); mp.areas[other].cells[(0, 0)] = FLOOR; mp.areas[other].walked.add((0, 0))
-    here = card.untested(s)
-    assert [t[0] for t in here] == ["exit", "explore"]
-    s.journal.entries.extend({"option": "x", "key": card.okey(t[0], t[2], s), "new": [], "wake": "w", "effects": []} for t in here)
-    s.objectives = [{"id": "L1", "quote": "Go to the lab", "status": "open", "where": {"area": other, "pos": [3, 4], "facing": "UP"}}]
-    again = card.untested(s)
-    assert all(t[1].startswith("go to") or t[1].startswith("go back") for t in again) and len(again) <= 5
 
 
 def test_a_pc_menu_loop_with_every_row_stuck_and_only_buttons_picked_makes_the_step_back_list_leaving_the_menu(tmp_path):
@@ -275,3 +176,178 @@ def test_a_text_with_an_accent_reaches_the_card_and_leads_unchanged(tmp_path):
     Reviewer(tmp_path, "t").step(StubModel([reply]), s)
     saved = (tmp_path / "memory" / "leads.json").read_text(encoding="utf-8")
     assert "POKéMON" in saved and "Ã" not in saved
+
+
+def test_map_grid_labels_each_screen_cell_with_its_map_coordinates_as_the_ascii_map_prints_them(tmp_path, monkeypatch):
+    from PIL import ImageDraw
+    texts, real = [], ImageDraw.Draw
+    class Spy:
+        def __init__(self, img): self.draw = real(img)
+        def rectangle(self, *a, **k): return self.draw.rectangle(*a, **k)
+        def textbbox(self, *a, **k): return self.draw.textbbox(*a, **k)
+        def text(self, xy, label, **k): texts.append(label); return self.draw.text(xy, label, **k)
+    monkeypatch.setattr(card, "ImageDraw", SimpleNamespace(Draw=Spy))
+    s = sensed(tmp_path)
+    ascii_map = s.map.ascii(); ax, ay = s.map.shown["origin"]
+    img = card.map_grid(s.frame, s.map)
+    assert img.size == (s.frame.width * 3, s.frame.height * 3)
+    assert texts == [f"{s.map._cell(c, r)[0] - ax},{s.map._cell(c, r)[1] - ay}" for c in range(COLS) for r in range(ROWS)]
+    px, py = s.map.pos
+    assert f"@ = you at ({px - ax},{py - ay})" in ascii_map and texts[4 * ROWS + 4] == f"{px - ax},{py - ay}"
+
+
+def test_a_named_object_beside_the_player_is_offered_as_a_talk_option_from_the_walkable_cell_facing_it(tmp_path):
+    cells = [[FLOOR] * COLS for _ in range(ROWS)]
+    cells[PLAYER[1]][PLAYER[0] + 1] = "OBJ"
+    s = sensed(tmp_path, view(cells=cells))
+    s.looks.name_kind("OBJ", "object", place="a1", cell=(1, 0), step=1)
+    o = next(o for o in card.options(s) if o.kind == "talk")
+    ax, ay = s.map.shown["origin"]
+    assert o.text == f"check the object at ({1 - ax},{-ay}): walk next to it, face it, press A"
+    assert (o.target.area, o.target.pos, o.target.dir) == (s.map.area, (0, 0), "RIGHT")
+
+
+def test_the_picture_line_is_on_the_world_card_only_when_the_picture_is_sent(tmp_path):
+    s = sensed(tmp_path)
+    go = [card.Option(1, "go", "go UP 1", None, "measured")]
+    assert card.world_card(s, go) and not card.world_card(s, [])
+    assert card.PICTURE_LINE not in card.card(s, go) and card.PICTURE_LINE in card.card(s, go, seen=True)
+
+
+def test_state_on_a_world_screen_has_the_map_the_last_actions_and_the_action_reference_and_no_options(tmp_path):
+    s = sensed(tmp_path)
+    s.journal.close(s.journal.open(0, "explore north", "n"), wake="finished", effects=["view_scrolled"], outcome="o")
+    text = card.state(s)
+    assert "Map of this place" in text and "Last actions:" in text and "walk_to x y" not in text  # the action reference is in the system prompt
+    assert "Options:" not in text and "Do something else" not in text and "(tried" not in text
+
+
+def _close(s, text, wake="finished", key=None, outcome="o", note="n"):
+    s.journal.close(s.journal.open(0, text, note), wake=wake, effects=["view_scrolled"], outcome=outcome, key=key)
+
+
+def _recent_lines(text):
+    block = text.split("Last actions:\n")[1].split("\n")
+    return len(list(takewhile(lambda l: l.startswith("#"), block)))
+
+
+def test_state_keeps_the_whole_map_and_at_least_three_recent_lines_on_a_big_outdoor_map(tmp_path, monkeypatch):
+    s = sensed(tmp_path, goal="G" * 400)
+    for i in range(10): _close(s, "explore north: " + "x" * 120, outcome="o" * 100)
+    s.map.ascii(); big = "\n".join(["M" * 14] * 14)  # the drawn origin is set by the real call; the map is then 14x14
+    monkeypatch.setattr(s.map, "ascii", lambda *a, **k: big)
+    text = card.state(s)
+    assert big in text and _recent_lines(text) >= 3 and len(text) <= card.STATE_CAP
+
+
+def test_state_repeats_a_skipped_action_only_after_three_skips_in_a_row(tmp_path):
+    s = sensed(tmp_path)
+    skip = lambda: _close(s, "walk_to (2,1)", wake="skipped", key="walk_to 2 1", outcome="walk_to (2,1): not on known floor")
+    skip(); skip()
+    assert "was skipped" not in card.state(s)
+    skip()
+    assert "walk_to (2,1) was skipped 3 times: not on known floor" in card.state(s)
+
+
+def test_state_says_the_last_action_lists_gave_nothing_new_only_after_three_decisions(tmp_path):
+    s = sensed(tmp_path)
+    _close(s, "explore north"); _close(s, "explore east")
+    assert "gave nothing new" not in card.state(s)
+    _close(s, "explore west")
+    assert "Your last 3 actions gave nothing new." in card.state(s)
+
+
+def test_state_shows_the_newest_plan_note_and_skips_continue(tmp_path):
+    s = sensed(tmp_path)
+    _close(s, "explore north", note="old plan"); _close(s, "explore east", note="walk to the lab door"); _close(s, "explore west", note="continue")
+    text = card.state(s)
+    assert "Your plan last turn: walk to the lab door" in text and "old plan" not in text
+
+
+def test_state_lists_the_things_on_screen_in_map_numbers_and_marks_a_guess(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    s.map.ascii(); ax, ay = s.map.shown["origin"]
+    near = Thing("a", s.map.area, (1, 0), "look", "person", "measured", 1)
+    guess = Thing("b", s.map.area, (2, 0), "look", "sign", "guess", 1)
+    far = Thing("c", s.map.area, (40, 40), "look", None, "measured", 1)
+    monkeypatch.setattr(s.map, "things", lambda area=None: [near, guess, far])
+    text = card.state(s)
+    assert "Things on screen:" in text and f"person at ({1 - ax},{-ay})" in text and f"sign at ({2 - ax},{-ay}) (guess)" in text
+    assert "unknown" not in text
+
+
+def test_state_on_a_menu_screen_lists_its_rows_with_the_cursor_marked(tmp_path):
+    s = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(r12="  ▶YES", r14="   NO")))
+    text = card.state(s)
+    assert 'Menu rows:' in text and '"YES" (cursor)' in text and '  "NO"' in text and "Map of this place" not in text
+
+
+def test_state_lists_a_sprite_named_wall_as_unknown_and_leaves_odd_looking_cells_to_the_map(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    s.map.ascii(); ax, ay = s.map.shown["origin"]
+    wall = Thing("t1", s.map.area, (1, 0), "look", "wall", "guess", 1)
+    rare = Thing("x", s.map.area, (2, 0), "look", "object", "rare", 1)
+    monkeypatch.setattr(s.map, "things", lambda area=None: [wall, rare])
+    text = card.state(s)
+    assert f"unknown at ({1 - ax},{-ay})" in text and "wall at" not in text and f"({2 - ax},{-ay})" not in text.split("Things on screen:")[1]
+
+
+def test_the_free_state_has_no_notes_section_even_when_notes_are_saved(tmp_path):
+    s = sensed(tmp_path)
+    notes.add(s, "OLD TOWN HINT", 1)  # written here, now
+    text = card.state(s)
+    assert "Notes:" not in text and "OLD TOWN HINT" not in text
+
+
+def test_recalled_hits_show_once_on_the_next_state(tmp_path):
+    s = sensed(tmp_path)
+    s.recalled = ["text: PROF. OAK'S LAB is north"]
+    first = card.state(s)
+    assert "Recalled:\ntext: PROF. OAK'S LAB is north" in first and s.recalled == []
+    assert "Recalled:" not in card.state(s)
+
+
+def test_state_lists_the_ways_out_the_eyes_saw_in_this_place_and_none_before_they_looked(tmp_path):
+    s = sensed(tmp_path)
+    assert "Ways out the eyes saw" not in card.state(s)
+    s.map.areas[s.map.area].seen_exits = [(4, 8, "door mat"), [1, 2, "stairs"]]  # tuples when fresh, lists after a map reload
+    assert "Ways out the eyes saw: (4,8) door mat; (1,2) stairs" in card.state(s)
+
+
+def test_state_shows_the_plan_as_goal_doing_step_with_its_done_test_next_todo_step_and_counts(tmp_path):
+    s = sensed(tmp_path)
+    steps = [{"id": "g1", "text": "Get a starter", "done_when": "party has a Pokemon", "status": "done"},
+             {"id": "g2", "text": "Find Oak", "done_when": "text names OAK", "status": "doing"},
+             {"id": "g3", "text": "Enter the gym", "done_when": "gym door opens", "status": "failed", "why": "the door is locked"},
+             {"id": "g4", "text": "Walk to Pewter", "done_when": "city named Pewter", "status": "todo"}]
+    reflect.save_plan(s.map.folder, {"goal": "Find Oak", "steps": steps, "failed": {}})
+    text = card.state(s)
+    assert "Goal:" not in text and "Plan: Find Oak" in text
+    assert "  > g2 Find Oak (done when: text names OAK)\n  next: g4 Walk to Pewter\n  (1 steps done, 1 failed)" in text
+    assert "Get a starter" not in text and "Enter the gym" not in text
+
+
+def test_state_shows_only_the_action_lines_reflect_has_not_summarised_and_no_episodes(tmp_path):
+    s = sensed(tmp_path)
+    for i in range(3): _close(s, f"explore {i}")
+    s.rolled = 2
+    eps = [{"text": f"ep{i}", "place": "far" if i else s.map.area, "step": i, "from": i, "to": i} for i in range(6)]
+    (s.map.folder / "episodes.jsonl").write_text("".join(json.dumps(e) + "\n" for e in eps), encoding="utf-8")
+    text = card.state(s)
+    assert "explore 2" in text and "explore 1" not in text and "explore 0" not in text
+    assert "Episodes:" not in text and "- ep5" not in text
+
+
+def test_state_names_unexplored_edges_by_direction_and_the_places_it_went_round_in(tmp_path):
+    s = sensed(tmp_path)
+    front = s.map.frontier()
+    line = next(l for l in card.state(s).splitlines() if l.startswith("Unexplored: "))
+    assert all(f"{word} {len(front.get(d, []))}" in line for d, word in (("UP", "north"), ("RIGHT", "east"), ("DOWN", "south"), ("LEFT", "west")))
+    a1, a2, a3 = s.map.area, s.map._mint(), s.map._mint()
+    s.map.visits = [(1, a1), (2, a2), (3, a1), (4, a2)]; s.step = 4
+    text = card.state(s)
+    circle = next(l for l in text.splitlines() if l.startswith("Going in circles:"))
+    assert circle.startswith("Going in circles: 4 visits between") and f"{a1} (" in circle and f"{a2} (" in circle
+    assert "visited 2 times" in next(l for l in text.splitlines() if l.startswith("Where:"))
+    s.map.visits = [(1, a2), (2, a1), (3, a3)]; s.step = 3
+    assert "Going in circles" not in card.state(s)

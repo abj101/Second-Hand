@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from player import looks
 from player.looks import LookTable, agreement, migrate, migration_check
 
 AT = dict(place="p", cell=(1, 1), step=1)
@@ -74,6 +73,14 @@ def test_a_guessed_kind_row_in_an_old_store_is_ignored(tmp_path):
     assert t.label("w") is None and t.label("w", teacher=True) is None  # an eye's guess from an old run names nothing
     set_kind(t, "w", "stairs", "measured", step=2)
     assert t.label("w") == ("stairs", "measured") and LookTable(p, "r2").label("w") == ("stairs", "measured")
+
+
+def test_a_teacher_kind_row_names_its_look_and_survives_a_reload(tmp_path):
+    p = tmp_path / "s.jsonl"
+    t = LookTable(p, "r")
+    t.name_kind("x", "object", place="p", cell=(1, 1), step=3)
+    assert t.label("x", teacher=True) == ("object", "guess")
+    assert LookTable(p, "r2").label("x", teacher=True) == ("object", "guess")
 
 
 def test_an_old_bare_fact_row_is_a_measured_label(tmp_path):

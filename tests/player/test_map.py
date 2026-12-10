@@ -1,6 +1,10 @@
 import json
 """Map keeps one frame per area: exits only at measured cuts, sprites never overwrite tiles, names only from game text."""
+from collections import Counter
+
 from bench.executor import DELTA
+
+from player.looks import LookTable
 from player.map import Map
 from player.senses import COLS, PLAYER, ROWS, View
 
@@ -186,6 +190,18 @@ def test_a_cut_never_lands_in_the_area_it_left_even_when_the_rooms_look_alike(tm
     assert m.area == "a2" and set(m.areas) == {"a1", "a2"}
 
 
+def test_a_new_door_into_a_room_that_looks_like_a_known_one_mints_a_new_area_unless_that_room_has_an_exit_back(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)  # a1: the bedroom
+    m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 1)  # its stairs to a2
+    m.moved("RIGHT", "cut", view_at((0, 0), tag="T", cut=True), 2)  # a2's door to the town, a3
+    m.moved("UP", "cut", view_at((0, 0), cut=True), 3)  # another house built from the bedroom's tiles: a1 has no exit to the town, so it is a new area
+    assert (m.area, set(m.areas)) == ("a4", {"a1", "a2", "a3", "a4"})
+    m.moved("DOWN", "cut", view_at((0, 0), tag="T", cut=True), 4)  # back out to the town (its known exit): then in again by the same door
+    m.moved("UP", "cut", view_at((0, 0), cut=True), 5)
+    assert m.area == "a4" and len(m.areas) == 4
+
+
 def test_every_press_tallies_its_own_edge_and_an_exit_is_an_edge_that_cut(tmp_path):
     m = Map(tmp_path)
     m.see(view_at((0, 0)), 0)
@@ -255,10 +271,25 @@ def test_a_cut_into_a_box_that_ends_on_other_ground_was_an_exit_after_all(tmp_pa
     m = Map(tmp_path)
     m.see(view_at((0, 0)), 0)
     m.moved("DOWN", "cut", box_view("dialogue"), 1)
-    m.moved("A", "cut", view_at((0, 0), tag="B", cut=True), 2)
-    assert (m.area, set(m.areas)) == ("a1", {"a1"})  # held as boxed: the screen after a press made in a box is not a place yet
-    m.moved("DOWN", "moved", view_at((0, 1), tag="B"), 3)  # a move press that moves the player settles it
+    m.moved("A", "cut", view_at((0, 0), tag="B", cut=True), 2)  # the cut landed on a box: the first open view on other ground settles it at once
     assert (m.area, set(m.areas)) == ("a2", {"a1", "a2"}) and [(e.area, e.dir, e.to_area) for e in m.exits()] == [("a1", "DOWN", "a2")]
+
+
+def test_a_box_closing_on_an_unknown_room_without_a_move_is_a_new_area_at_once(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", box_view("dialogue"), 1)
+    m.see(view_at((0, 0), tag="B"), 2)  # the box closes on other ground; the player never moved
+    assert (m.area, set(m.areas), m.boxed) == ("a2", {"a1", "a2"}, None)
+    assert [(e.area, e.dir, e.to_area) for e in m.exits()] == [("a1", "DOWN", "a2")]
+
+
+def test_a_box_closing_on_the_same_room_without_a_move_restores_the_area(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", box_view("dialogue"), 1)
+    m.see(view_at((0, 0)), 2)
+    assert (m.area, set(m.areas), m.exits(), m.boxed) == ("a1", {"a1"}, [], None)
 
 
 def chain(tmp_path):
@@ -331,3 +362,192 @@ def test_a_cell_stood_on_once_does_not_outvote_a_look_table_that_says_wall(tmp_p
     m = Map(tmp_path, Wall()); m.see(view_at((0, 0)), 0); a = m.areas[m.area]
     a.walked.add((3, 3)); a.stood[(3, 3)] = 1; a.walked.add((4, 3)); a.stood[(4, 3)] = 5
     assert not m.passable(m.area, (3, 3), "UP") and m.passable(m.area, (4, 3), "UP")
+
+
+def test_a_walk_into_a_cut_after_a_box_press_is_an_exit_not_a_picture(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.see(View(view_at((0, 0)).cells, [], "dialogue", (0, 0), False), 1)  # Oak's text is up
+    walked_in = View(view_at((0, 0), tag="B").cells, [], "open", (0, 0), True, True)  # A closed it, the game walked the player, then the fade
+    m.moved("A", "cut", walked_in, 2)
+    assert (m.area, set(m.areas), m.boxed) == ("a2", {"a1", "a2"}, None)
+
+
+def test_the_player_cell_and_the_one_above_are_never_voted_even_when_their_looks_change(tmp_path):
+    m = Map(tmp_path)
+    for step in range(6): m.see(view_at((0, 0), override={PLAYER: f"P{step}", (PLAYER[0], PLAYER[1] - 1): f"H{step}"}), step)
+    assert (0, 0) not in m.areas["a1"].votes and (0, -1) not in m.areas["a1"].votes
+    m.ascii()
+    assert {m.shown["glyphs"].get((0, 0)), m.shown["glyphs"].get((0, -1))} & {"*", "+"} == set()
+
+
+def test_a_cell_showing_another_look_after_stable_views_is_a_masked_track(tmp_path):
+    m = Map(tmp_path)
+    for step in range(3): m.see(view_at((0, 0)), step)
+    npc = (6, 4)  # two cells right of the player; its head is the cell above it
+    m.see(view_at((0, 0), override={npc: "SPRITE"}), 3)
+    assert m.areas["a1"].cells[(2, 0)] == "A2,0" and dict(m.areas["a1"].votes[(2, 0)]) == {"A2,0": 3}  # the sprite and its head were not voted
+    assert dict(m.areas["a1"].votes[(2, -1)]) == {"A2,-1": 3}
+    assert {(6, 4), (6, 3)} <= m.masked  # screen cells: the sprite and its head
+    assert [(t.id, t.pos, t.look) for t in m.things()] == [("t1", (2, 0), "SPRITE")]
+    assert m.tracked["t1"][0].pos == (2, 0)
+
+
+def test_a_sprite_that_moves_one_cell_keeps_its_track_id(tmp_path):
+    m = Map(tmp_path)
+    for step in range(3): m.see(view_at((0, 0)), step)
+    m.see(view_at((0, 0), override={(6, 4): "SPRITE"}), 3)
+    m.see(view_at((0, 0), override={(7, 4): "SPRITE"}), 4)
+    assert [(t.id, t.pos) for t in m.things()] == [("t1", (3, 0))]
+
+
+def test_a_teacher_named_person_is_a_guess_until_a_press_of_a_shows_text_and_is_contradicted_by_two_silences(tmp_path):
+    looks = LookTable(tmp_path / "looks.jsonl", "t")
+    m = Map(tmp_path, looks)
+    m.see(room({(2, 0): "NPC"}), 0)
+    looks.name_kind("NPC", "person", place="a1", cell=(2, 0), step=0)
+    assert m.kind("a1", (2, 0))[:2] == ("person", "guess")
+    looks.record("NPC", "A", "text", place="a1", cell=(0, 0), step=1)
+    assert m.kind("a1", (2, 0))[:2] == ("person", "confirmed")
+
+    silent = Map(tmp_path / "silent", LookTable(tmp_path / "silent.jsonl", "t"))
+    silent.see(room({(2, 0): "NPC"}), 0)
+    silent.looks.name_kind("NPC", "person", place="a1", cell=(2, 0), step=0)
+    silent.looks.record("NPC", "A", "none", place="a1", cell=(0, 0), step=1)
+    assert silent.kind("a1", (2, 0))[:2] == ("person", "guess")
+    silent.looks.record("NPC", "A", "none", place="a1", cell=(0, 0), step=2)
+    assert silent.kind("a1", (2, 0))[:2] == ("person", "contradicted")
+
+
+def test_a_tracked_sprite_that_moves_on_its_own_becomes_a_confirmed_person(tmp_path):
+    m = Map(tmp_path)
+    for step in range(3): m.see(view_at((0, 0)), step)
+    m.see(view_at((0, 0), override={(6, 4): "SPRITE"}), 3)
+    m.see(view_at((0, 0), override={(7, 4): "SPRITE"}), 4)
+    assert m.track_kind["t1"] == ["person", "confirmed"]
+    assert [(t.id, t.kind, t.source) for t in m.things()] == [("t1", "person", "confirmed")]
+
+
+def test_a_track_the_player_walks_onto_loses_its_label_and_its_track(tmp_path):
+    m = Map(tmp_path)
+    for step in range(3): m.see(view_at((0, 0)), step)
+    m.see(view_at((0, 0), override={(6, 4): "SPRITE"}), 3)
+    m.track_kind["t1"] = ["object", "guess"]
+    m.see(view_at((0, 0)), 4)  # the sprite is gone from its cell
+    for step, x in enumerate((1, 2), 5): m.moved("RIGHT", "moved", view_at((x, 0)), step)
+    assert m.pos == (2, 0) and "t1" not in m.tracked and "t1" not in m.track_kind
+
+
+def test_a_tracked_guessed_person_is_drawn_p_question_mark_and_a_bare_p_once_confirmed(tmp_path):
+    m = Map(tmp_path)
+    for step in range(3): m.see(view_at((0, 0)), step)
+    m.see(view_at((0, 0), override={(6, 4): "SPRITE"}), 3)
+    m.track_kind["t1"] = ["person", "guess"]
+    m.ascii(); assert m.shown["glyphs"][(2, 0)] == "p?"
+    m.confirm("a1", (2, 0)); m.ascii(); assert m.shown["glyphs"][(2, 0)] == "p"
+
+
+def test_a_sprite_standing_on_a_labelled_cell_is_listed_once_as_the_sprite(tmp_path):
+    m = Map(tmp_path, looks=Looks(signs=["A2,0"], walls=["A2,0"]))
+    for step in range(3): m.see(view_at((0, 0)), step)
+    assert [(t.kind, t.pos) for t in m.things() if t.pos == (2, 0)] == [("sign", (2, 0))]
+    m.see(view_at((0, 0), override={(6, 4): "SPRITE"}), 3)
+    assert [(t.id, t.pos) for t in m.things() if t.pos == (2, 0)] == [("t1", (2, 0))]
+
+
+def test_a_cell_where_A_showed_text_is_marked_bang_not_with_a_way_out_letter(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0)
+    e = m.edge(m.area, (0, 0), "UP"); e.asked["text"] += 1; e.said = "door, is looking for you."
+    text = m.ascii()
+    assert m.shown["glyphs"][(0, -1)] == "!" and not m.shown["exits"] and 'pressing A facing it showed "door, is looking for you."' in text
+
+
+def test_each_arrival_is_logged_with_its_decision_and_the_log_survives_save_and_restore(tmp_path):
+    m = chain(tmp_path)
+    assert m.visits == [(0, "a1"), (1, "a2"), (2, "a3"), (3, "a2"), (4, "a1")]  # a box return into the same area is not an arrival
+    m.save(); assert Map.load(tmp_path, "restore").visits == m.visits
+    doc = json.loads((tmp_path / "map.json").read_text(encoding="utf-8")); del doc["visits"]; (tmp_path / "map.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert Map.load(tmp_path, "restore").visits == []  # a file saved before visits existed
+
+
+def test_circling_is_two_areas_alternating_for_four_arrivals_and_never_a_third(tmp_path):
+    m = Map(tmp_path)
+    m.visits = [(0, "a1"), (1, "a2"), (2, "a1"), (3, "a2")]
+    assert m.circling() == ("a1", "a2", 4)
+    m.visits = [(0, "a3"), (1, "a1"), (2, "a2"), (3, "a1"), (4, "a2")]
+    assert m.circling() == ("a1", "a2", 4)  # the tail alternates; the earlier a3 is not part of it
+    m.visits = [(0, "a1"), (1, "a2"), (2, "a3")]
+    assert m.circling() is None
+    m.visits = [(0, "a1"), (1, "a2"), (2, "a1")]
+    assert m.circling() is None  # three arrivals are not yet a circle
+
+
+def test_a_place_is_named_by_the_game_or_described_by_its_ways_out_and_whether_the_run_started_there(tmp_path):
+    m = chain(tmp_path)
+    assert m.describe("a1").startswith("a1 (") and "no name read yet" in m.describe("a1")
+    assert "2 ways out known" in m.describe("a2") and "the place you started in" in m.describe("a1")  # a1 was the first area of the run
+    assert "doors" not in m.describe("a2")  # no indoors/outdoors guess
+    m.areas["a1"].name = "PALLET TOWN"; m.areas["a1"].names[(0, 0)] = "ROUTE"
+    assert m.describe("a1") == "PALLET TOWN" and m.describe("a1", (0, 0)) == "ROUTE"
+
+
+def test_each_way_out_names_where_it_led_and_marks_the_one_the_player_came_in_by(tmp_path):
+    m = chain(tmp_path)  # now in a1, which the player came back to two decisions ago
+    line = next(l for l in m.ascii(now=6).splitlines() if "back to" in l)
+    assert "-> back to " + m.describe("a2") in line and "you came in here 2 decisions ago" in line and "crossed 1 of 1 times" in line
+
+
+def test_frontier_offers_only_stand_cells_reachable_on_known_ground(tmp_path):
+    cells = {(1, y): "WALL" for y in range(-5, 5)}  # a wall across the whole view: the ground beyond it is known but not reachable
+    m = Map(tmp_path, Looks(walls=["WALL"]))
+    m.see(room(cells), 0)
+    stands = [at for group in m.frontier().values() for _, at, _ in group]
+    assert stands and all(at[0] <= 0 for at in stands)  # nothing beyond the wall is offered
+    assert {at for at in stands} <= set(m._search(m.area, cross=False)[1])
+
+
+def test_a_look_the_player_stood_on_is_believed_ground_elsewhere_before_any_press_toward_it(tmp_path):
+    from tests.player.screens import sensed
+    s = sensed(tmp_path); mp = s.map; a = mp.areas[mp.area]
+    a.cells[(3, 3)] = a.cells[(7, 7)] = "grassy"
+    assert mp.believe(mp.area, (7, 7))[0] == "unknown"
+    a.walked.add((3, 3))
+    assert mp.believe(mp.area, (7, 7)) == ("floor", "measured", 1)
+
+
+def test_an_edge_into_a_cell_bumped_from_another_side_is_not_untried(tmp_path):
+    from tests.player.screens import sensed
+    s = sensed(tmp_path); mp = s.map; a = mp.areas[mp.area]
+    a.cells[(1, 0)] = "unseen-look"  # nothing believed about it: untried from (0,0) going RIGHT
+    assert any(at == (0, 0) and d == "RIGHT" for _, at, d in mp.untried())
+    e = mp.edge(mp.area, (1, 1), "UP"); e.tally["blocked"] += 2  # bumped into from below
+    assert not any(at == (0, 0) and d == "RIGHT" for _, at, d in mp.untried())
+
+
+
+def test_describe_says_what_the_teacher_saw_and_counts_a_cut_arrival_as_a_way_out(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 1)  # first arrival into a2 by a cut: its only known way out
+    m.areas["a2"].kind, m.areas["a2"].caption = "indoors", "a tiled room with a bed and TV"
+    assert m.describe("a2") == "a2 (indoors, looks like a tiled room with a bed and TV, 1 way out known, no name read yet)"
+    assert m.describe("a1") == "a1 (1 way out known, the place you started in, no name read yet)"  # a1's only way out is the cut it made
+
+
+def test_an_old_map_file_without_kind_or_seen_exits_loads_with_none_and_empty(tmp_path):
+    m = chain(tmp_path); m.areas["a2"].kind, m.areas["a2"].seen_exits = "outdoors", [{"x": 0, "y": 1, "what": "a door"}]; m.save()
+    assert Map.load(tmp_path, "restore").areas["a2"].kind == "outdoors" and Map.load(tmp_path, "restore").areas["a2"].seen_exits == [{"x": 0, "y": 1, "what": "a door"}]
+    doc = json.loads((tmp_path / "map.json").read_text(encoding="utf-8"))
+    for a in doc["areas"]: a.pop("kind"); a.pop("seen_exits")
+    (tmp_path / "map.json").write_text(json.dumps(doc), encoding="utf-8")
+    loaded = Map.load(tmp_path, "restore")
+    assert loaded.areas["a2"].kind is None and loaded.areas["a2"].seen_exits == []
+
+
+def test_the_way_back_to_the_place_a_cut_came_from_is_a_legend_line_when_no_letter_marks_it(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 1)  # in a2 now, with no way out known
+    text = m.ascii(now=1); ax, ay = m.shown["origin"]
+    line = next(l for l in text.splitlines() if "the way back to" in l)
+    assert line == f"({0 - ax},{0 - ay}): the way back to {m.describe('a1')} (you came in here)"

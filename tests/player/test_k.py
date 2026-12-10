@@ -1,9 +1,6 @@
 """Fix packet K: kind apart from passability, labels by kind, exits from the pair table, the rim, the honest grid pick, menu pictures, the frozen line."""
-from types import SimpleNamespace
-
-from player import act, card, run
-from player.map import Map
-from tests.player.screens import FLOOR, Script, sensed, set_kind, view
+from player import card
+from tests.player.screens import sensed, set_kind, view
 
 
 def put(s, cell, look): s.map.areas[s.map.area].cells[cell] = look
@@ -29,32 +26,6 @@ def test_a_cut_makes_a_door_only_at_the_cell_it_was_measured_at_and_a_blocked_co
     assert s.map.kind(s.map.area, (1, 0))[0] == "door"
     assert s.map.kind(s.map.area, (6, 0))[0] != "door"  # the same look with no cut measured at that cell
     assert s.map.kind(s.map.area, (0, 1))[0] == "unknown"
-
-
-def test_a_pair_expected_to_cut_is_an_exit_option_from_its_look(tmp_path):
-    s = sensed(tmp_path); a = s.map.areas[s.map.area]
-    put(s, (0, 0), "mat"); put(s, (0, 1), "black")
-    for _ in range(6): s.looks.record("black", "DOWN", "cut", place="p", cell=(0, 0), step=1, under="mat")
-    assert s.map.ways() == [(0, (0, 0), "DOWN")]
-    out = [o for o in card.options(s) if o.kind == "exit"]
-    assert out and "go through the way out" in out[0].text and "from its look, not tried here" in out[0].text
-
-
-def test_a_room_with_no_way_on_offers_the_rim_and_one_with_a_way_does_not(tmp_path):
-    s = sensed(tmp_path)
-    s.map.untried = lambda *a, **k: []; s.map.exits = lambda *a, **k: []; s.map.frontier = lambda: {}
-    assert any(o.kind == "rim" and "no way out is known yet" in o.text for o in card.options(s))
-    s.map.rim = lambda area=None: []
-    assert not any(o.kind == "rim" for o in card.options(s))
-
-
-def test_a_cell_that_cannot_be_reached_is_said_in_the_journal_and_on_the_option(tmp_path, monkeypatch):
-    monkeypatch.setattr(card, "CELLS", True)
-    s = sensed(tmp_path); del s.map.areas[s.map.area].cells[s.map._cell(0, 0)]  # the picked cell is not on the map
-    a = act._Act(SimpleNamespace(), s); monkeypatch.setattr(a, "go", lambda cell: "no_route")
-    assert a.to_cell("A1") == "no_route" and a.info == "cannot reach A1 (outside the room)"
-    assert "(A1 cannot be reached)" in [o for o in card.options(s) if o.kind == "cell"][0].text
-    assert "like C4" not in card.CELL[1] and card.options(s)[-1].kind == "cell"
 
 
 def test_a_cut_after_a_menu_press_is_a_picture_not_a_place(tmp_path):

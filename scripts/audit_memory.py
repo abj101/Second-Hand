@@ -104,36 +104,6 @@ def replay_rows(rows):
     return list({r.get("id"): r for r in rows if r.get("id")}.values())
 
 
-def _entity_duplicates(rows):
-    entities = replay_rows(rows)
-    recurring = {"menu_item", "move", "item", "option"}
-    groups = []
-    for row in entities:
-        name = re.sub(r"(?:#\d+)+$", "", str(row.get("name", "")).casefold()).strip()
-        if not name or str(row.get("kind", "")).casefold() == "player":
-            continue
-        kind = str(row.get("kind", "")).casefold()
-        tile = row.get("tile")
-        if kind in recurring:
-            identity = ("global", kind, name)
-        else:
-            identity = (row.get("place"), name)
-        matched = False
-        for group in groups:
-            if group[0] != identity:
-                continue
-            old_tile = group[1]
-            if kind in recurring or (isinstance(tile, (list, tuple)) and len(tile) == 2 and
-                    isinstance(old_tile, (list, tuple)) and len(old_tile) == 2 and
-                    max(abs(int(tile[i]) - int(old_tile[i])) for i in (0, 1)) <= 1):
-                group[2].append(row)
-                matched = True
-                break
-        if not matched:
-            groups.append([identity, tile, [row]])
-    return sum(len(group[2]) - 1 for group in groups), entities
-
-
 def _runs_root():
     return Path(os.getenv("AVATAR_RUNS", "runs"))
 
@@ -454,7 +424,7 @@ def _reply_data(raw):
 
 
 def _cell_hashes(image):
-    # The look key of agent/world.py: blake2b of one grey 16 px cell, 10 columns x 9 rows.
+    # The look key the old agent/world.py used: blake2b of one grey 16 px cell, 10 columns x 9 rows.
     gray = image.convert("L")
     return [hashlib.blake2b(gray.crop((c * 16, r * 16, c * 16 + 16, r * 16 + 16)).tobytes(), digest_size=8).hexdigest()
             for r in range(9) for c in range(10)]

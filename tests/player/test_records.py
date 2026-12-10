@@ -1,4 +1,3 @@
-from collections import Counter
 
 import numpy as np
 
@@ -27,8 +26,10 @@ def test_a_labelled_cell_on_screen_is_a_person_record_seen_at_the_place_and_coun
 
 
 def test_a_cell_whose_look_differs_from_its_stable_majority_is_something_standing_there(tmp_path):
-    s, rec = world(tmp_path, kind=None)  # the look table knows nothing of P
-    at = s.map._cell(6, 4); s.map.areas["a1"].cells[at] = FLOOR; s.map.areas["a1"].votes[at] = Counter({FLOOR: 5})
+    s, rec = world(tmp_path, look=FLOOR, kind=None)  # an all-floor screen: the look table knows nothing of P
+    for step in (2, 3): s.map.see(view(), step)  # three views make the floor each cell's stable look
+    s.view = view(cells=[["P" if (c, r) == (6, 4) else FLOOR for c in range(COLS)] for r in range(ROWS)])
+    s.map.see(s.view, 4); s.step = 4
     rec.see(s)
     assert [r.looks for r in rec.recs.values() if r.kind == "person"] == [["P"]]
 

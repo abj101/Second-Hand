@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import time
 from PIL import Image
 import pytest
-from scripts.watch_run import (LIVE_FILE, LIVE_MAX, LIVE_PNG_MAX, Follow, FramePublisher, RunState,
+from scripts.watch_run import (LIVE_FILE, LIVE_MAX, LIVE_PNG_MAX, PAGE, Follow, FramePublisher, RunState,
                                handler, read_live_frame, stream_writer)
 
 
@@ -47,7 +47,7 @@ def test_state_tails_trace_dedupes_tiles_and_guards_frames(tmp_path):
     (tmp_path / "frames" / "000001.png").write_bytes(b"png")
     assert run.frame("000001.png") == b"png" and run.frame("../trace.jsonl") is None
     (tmp_path / "frames" / "000001_after.png").write_bytes(b"after")
-    assert run.frame("000001_after.png") == b"after" and run.state(0)["pending"] is None
+    assert run.frame("000001_after.png") is None and run.state(0)["pending"] is None  # only decision frames are served
     (tmp_path / "live.json").write_text(json.dumps({"step": 4}), encoding="utf-8")
     assert run.state(3)["pending"] == {"step": 4}
 
@@ -276,3 +276,22 @@ function response(seq){
 '''
     result = subprocess.run([node, "-e", harness + production + tail], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_main_listens_on_loopback_by_default_and_on_the_host_flag_when_given(monkeypatch, tmp_path):
+    import scripts.watch_run as watch
+    bound = []
+    class Server:
+        def __init__(self, address, handler): bound.append(address)
+        def serve_forever(self): raise KeyboardInterrupt
+    monkeypatch.setattr(watch, "ThreadingHTTPServer", Server)
+    assert watch.main(["--runs", str(tmp_path), "--no-browser", "--port", "9"]) == 0
+    assert watch.main(["--runs", str(tmp_path), "--no-browser", "--port", "9", "--host", "0.0.0.0"]) == 0
+    assert bound == [("127.0.0.1", 9), ("0.0.0.0", 9)]
+
+
+def test_a_free_trace_row_reaches_the_page_with_its_actions_and_the_page_shows_each_actions_wake(tmp_path):
+    acts = [{"do": "walk_to", "args": {"x": 3, "y": 4}, "wake": "arrived"}, {"do": "use", "args": {"dir": "UP"}, "wake": "new_text"}]
+    (tmp_path / "trace.jsonl").write_text(json.dumps({"step": 1, "choice": {"verb": "walk_to", "text": "walk_to (3,4); use UP"}, "actions": acts}) + "\n", encoding="utf-8")
+    assert RunState(tmp_path).state(0)["rows"][0]["actions"] == acts
+    assert '["actions",acts]' in PAGE

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from agent.model import Ollama  # noqa: E402
 from bench.run import runs_dir  # noqa: E402
 from player.card import Option, okey  # noqa: E402
-from player.quest import FACE, Quests, _letters, _norm  # noqa: E402
+from player.quest import FACE, Quests, _letters  # noqa: E402
 
 SPEC = Path(__file__).with_name("quest_events.json")
 OUT = Path(".tmp/q4/quest_events.json")
@@ -39,7 +39,7 @@ class Log:
 
 def stand(row, case):
     """The little of `Sensed` the packet and the code rules read: who the player is, the place, its names and the decisions before it."""
-    ev, places, area = row["event"], row.get("places") or {}, row["event"].get("area") or "a1"
+    places, area = row.get("places") or {}, row["event"].get("area") or "a1"
     s = SimpleNamespace(step=row["step"], refused={}, typed=set(), name=case.get("name") or "", records=None,
                         journal=SimpleNamespace(lines=lambda k=6: row.get("journal") or []))
     s.map = SimpleNamespace(area=area, pos=(0, 0), region=lambda: None,

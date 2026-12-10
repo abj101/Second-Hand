@@ -1,0 +1,35 @@
+# Never send ROMs, saves, secrets, weights or local runs to the build.
+Rom/
+roms/
+ROMs/
+*.gb
+*.gbc
+*.gba
+*.nds
+*.sav
+*.state
+*.ram
+.env
+.env.*
+!.env.example
+*.pt
+weights/
+runs/
+data/
+.tmp/
+.cache/
+
+# Local tooling and environments
+.git/
+.venv*/
+venv/
+.freebuff/
+.cloud-attachments/
+.vscode/
+.idea/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/

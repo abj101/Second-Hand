@@ -9,7 +9,8 @@ from PIL import ImageChops
 
 from agent.observer import wait_settled
 from bench.executor import DELTA
-from player.card import DEST, _key, cursor_at, keyboard, kind, menu, okey, rows, typed
+from player.card import DEST, _key, cursor_at, exit_at, keyboard, kind, menu, okey, rows, typed
+from player import card, notes
 from player.senses import COLS, PLAYER, ROWS, outcome
 from player.watch import LOW, health
 
@@ -25,6 +26,35 @@ ROUNDS, NO_EFFECT, FIGHT = 20, 2, "FIGHT"  # a repeat: rounds at most, rounds in
 @dataclass
 class Wake:
     kind: str; effects: list = field(default_factory=list); presses: list = field(default_factory=list); detail: str = ""; typed: str = ""  # typed: 'text field changed: now "AB"' when a small part of a screen changed (a typed letter)
+    where: str = ""  # the journal's words for where the action left the player (see _where)
+
+
+def _short(mp, area):
+    """The area's name, else 'a2': Map.describe without its list of ways out."""
+    return re.sub(r", .*\)$", ")", mp.describe(area))
+
+
+def _where(s, area, mpos, keys, status=""):
+    """Where the action left the player, measured: through an exit into another area (its letter on the last ascii, else the way pressed), a walk that ended beside its
+    target, a bump into a wall, or the cell it stands on in this area's numbers."""
+    mp = s.map
+    if mp.area != area:
+        via = next((l for l, e in (mp.shown or {}).get("exits", {}).items() if e.area == area and e.to_area == mp.area), None)
+        through = f"through {via}" if via else f"{keys[-1].lower()} through an exit" if keys and keys[-1] in DELTA else "through an exit"
+        back = any(a == mp.area for _, a in mp.visits[:-1])
+        return f"went {through} {'back to' if back else 'to'} {_short(mp, mp.area)}" + ("" if back else ", new place")
+    a = mp.anchor.get(mp.area)
+    if not a: return ""
+    if status == "beside": return f"stopped next to {mp.at()} in {_short(mp, mp.area)}, not on it"
+    if tuple(mp.pos) == tuple(mpos) and keys and keys[-1] in DELTA:
+        wall = (mp.pos[0] + DELTA[keys[-1]][0] - a[0], mp.pos[1] + DELTA[keys[-1]][1] - a[1])
+        return f"bumped a wall at ({wall[0]},{wall[1]})"
+    return f"now at {mp.at()} in {_short(mp, mp.area)}"
+
+
+def here(s):
+    """The journal's words for where the player stands, for an action that moved nothing (a skipped one)."""
+    return f"now at {s.map.at()} in {_short(s.map, s.map.area)}" if s.map.at() else ""
 
 
 SPEAKER = re.compile(r"^([A-Z][A-Z .]{1,18}?):\s")  # a leading NAME: in capitals: the speaker, not a game word
@@ -68,6 +98,8 @@ class _Act:
         self.info = ""  # said on the journal line (to_cell: the cell could not be reached)
         self.tried = None  # (cell, direction, view position before) of a move press that opened a text box: carry_out tells afterwards whether the player was turned back
         self.batch, self.surprised = False, False  # batch: inside an explore, where the no-new-cell stall rule does not apply; surprised: a press went against a settled prediction
+        self.stepped = 0  # cells a step moved
+        self.word = ""  # the result line's wording when a status says more than its name (beside (target is a wall), nothing there to use)
         self.nomove, self.dead = 0, False  # nomove: move presses in a row that changed no pixel; dead: NOTHING of them, so the walk is over
 
     def press(self, key):
@@ -141,6 +173,7 @@ class _Act:
         seen = len(s.texts); self.press("A"); opened = kind(s) != "world"
         out = "text" if opened else "none"
         s.looks.record(ahead, "A", out, place=s.map.area, cell=at, step=s.step, under=under)
+        if out == "text": s.map.confirm(s.map.area, (at[0] + DELTA[d][0], at[1] + DELTA[d][1]))  # a sprite the press faced that showed text is that kind
         e = s.map.edge(s.map.area, at, d); e.asked[out] += 1
         self.asked, self.seen, self.heard = e, seen, len(s.reread)
         if advance: self.advance(opened_by="facing")  # a sweep leaves the box open: it stops at it and wakes the decider (carry_out calls `note` once the box is closed)
@@ -257,7 +290,7 @@ class _Act:
         if t.walk and status == "cut": return "arrived" if self.s.view.layout == "open" else "event"  # a door or stairs walked through: the trip is done
         if status == "beside" and t.kind == "thing" and not t.walk: self.ask(mp.pos, mp.facing)
         elif status == "arrived" and t.dir and mp.facing != t.dir: self.press(t.dir)  # face the thing the text came from
-        return "arrived" if status in ("arrived", "beside") else status
+        return status
 
     def to_cell(self, cell):
         """Walk to the screen cell the decider named ('C4': column letter, row number of the gridded picture) and press A once, facing it if it stopped the walk."""
@@ -266,10 +299,10 @@ class _Act:
         mp = self.s.map; status = self.go(mp._cell(c, r))
         if status == "no_route":
             area, at = mp.area, tuple(mp.pos)
-            self.info = f"cannot reach {cell} ({'no route' if mp.believe(area, mp._cell(c, r))[0] in ('floor', 'door', 'stairs') else 'outside the room'})"
+            self.info = f"cannot reach {cell} ({'no route' if mp.believe(area, mp._cell(c, r))[0] in ('floor', 'door', 'stairs') else 'outside the known place'})"
             self.s.unreached = (area, at, [str(cell).upper()])
         if status == "beside": self.ask(self.s.map.pos, self.s.map.facing)
-        return "arrived" if status in ("arrived", "beside") else status
+        return status
 
     def sweep(self, pick, front=False):
         """Test untried edges, `pick()` of them nearest first, again and again, by moving only; a text box (or any choice) is a stop: the sweep never presses A. `front`: a trip along a bearing,
@@ -290,8 +323,42 @@ class _Act:
             if front and (self.new_text or things() > known or idle >= FRONT_IDLE): self.stop = f"stopped at {todo[1]} {todo[2]}: " + ("text" if self.new_text else "thing" if things() > known else "no new cells"); return "done"
         return "cap"
 
-    def run(self, option, keys, cell=None):
-        k, t = option.kind, option.target
+    def step(self, d, n):
+        """Up to `n` presses of `d`, stopping at a bump, a cut, a text or a menu. arrived: all n moved; stopped_short: some moved (`self.stepped` cells); else the press that stopped it."""
+        for _ in range(n):
+            out = self.press(d)
+            if out == "moved": self.stepped += 1
+            if out != "moved" or self.dead or kind(self.s) != "world": break
+        if out == "blocked" and not self.stepped:
+            x0, y0 = (self.s.map.shown or {}).get("origin", (0, 0)); ax, ay = self.s.map.pos[0] + DELTA[d][0], self.s.map.pos[1] + DELTA[d][1]
+            self.word = f"blocked at once by a wall at ({ax - x0},{ay - y0})"
+        return "arrived" if self.stepped >= n else "stopped_short" if self.stepped else out
+
+    def use(self, d):
+        """Face `d` (a press that bumps only turns the player) and press A once. No text opened: nothing there to use."""
+        if self.s.map.facing != d and self.press(d) != "blocked": self.word = "nothing there to use"; return "moved"  # the press walked: nothing was right there
+        if self.ask(self.s.map.pos, d) == "none": self.word = "nothing there to use"
+        return "arrived"
+
+    def to(self, x, y):
+        """Walk to the map cell (x, y) of the last Map.ascii; a door or stairs on the way out cuts and ends the walk. A wall or a person is not walked onto: the walk
+        ends on the cell beside it (status beside, the wording in `word`)."""
+        x0, y0 = (self.s.map.shown or {}).get("origin", (0, 0)); cell = (x0 + x, y0 + y)
+        if e := exit_at(self.s.map.shown, cell): status = self.leg(e.pos, e.dir); return "arrived" if status == "cut" else status  # a way-out letter: through it
+        if label := card.blocked(self.s, cell):
+            stand = card.beside(self.s, cell)
+            if stand is None: return "no_route"
+            if stand == tuple(self.s.map.pos): self.word = f"already beside ({x},{y})"; return "beside"
+            if (status := self.go(stand)) != "arrived": return status
+            self.word = f"beside (target is {label})"; return "beside"
+        status = self.go(cell)
+        return "arrived" if status in ("arrived", "cut") else status
+
+    def run(self, option, keys, cell=None, args=None):
+        k, t, a = option.kind, option.target, args or {}
+        if k == "go": return self.to(a["x"], a["y"])
+        if k == "step": return self.step(a["dir"], a["n"])
+        if k == "use": return self.use(a["dir"])
         if k == "buttons":
             for key in keys: self.press(key)
             return "pressed"
@@ -300,7 +367,7 @@ class _Act:
         if k == "pick": self.pick(t); return "picked"
         if k == "type": return self.type_name()
         if k == "repeat": return self.repeat(t["text"])
-        if k == "explore": return self.sweep(lambda: (self.s.map.untried() or [None])[0])
+        if k == "explore": return self.sweep(lambda: (self.s.map.untried() or self.s.map.rim() or [None])[0])  # nothing unknown left: the room's edge, odd-looking cells first
         if k == "cell": return self.to_cell(cell)
         if k == "rim": return self.sweep(lambda: (self.s.map.rim() or [None])[0])
         if k in DEST: return self.travel(t)
@@ -371,12 +438,12 @@ def put_back(frame0, cells0, s):
     return sum(x != y for before, after in zip(_sight(cells0), _sight(s.view.cells)) for x, y in zip(before, after)) <= SAME
 
 
-def carry_out(env, sensed, option, keys=(), cell=None):
+def carry_out(env, sensed, option, keys=(), cell=None, args=None):
     s, act = sensed, _Act(env, sensed)
-    area, start = s.map.area, tuple(s.view.pos)  # the option's own place: a refusal is measured against it, not the odometer (fooled in s4)
+    area, start, mpos = s.map.area, tuple(s.view.pos), tuple(s.map.pos)  # the option's own place: a refusal is measured against it, not the odometer (fooled in s4)
     frame0, cells0 = s.frame, s.view.cells  # the option's own screen: a walk the game walked back ends on it
     before = rows(s) if s.view.layout != "open" else None
-    status = act.run(option, keys, cell)
+    status = act.run(option, keys, cell, args)
     act.advance(); act.note(); act.turned()
     # a text opened and the player stood where the option started (a walk: on the same screen again): the game refused it. A text read again is the game saying it
     # again, so a refusal repeated counts. A walk is measured on its screen: the view's position is the option's own start position when the odometer is blind
@@ -390,19 +457,72 @@ def carry_out(env, sensed, option, keys=(), cell=None):
                                ("view_scrolled", act.moved), ("text_field_changed", fld)) if on] or ["no_change"]
     unknown = [l for l in s.looks.unknown([l for row in s.view.cells for l in row]) if l not in s.asked] if s.view.layout == "open" else []
     new_layout = s.view.layout != "open" and s.view.layout not in s.layouts
-    detail = f"{status}; {len(act.keys)} presses" + (f"; {act.stop}" if act.stop else "") + (f"; {fld}" if fld else "") + (f"; read {len(act.read)} texts: " + " | ".join(t.replace("\n", " ")[:40] for t in act.read[:3]) if len(act.read) > 1 else "")
+    word = act.word or {"beside": "beside (target is a wall)", "stopped_short": f"stopped short after {act.stepped} cells"}.get(status, status)
+    detail = f"{word}; {len(act.keys)} presses" + (f"; {act.stop}" if act.stop else "") + (f"; {fld}" if fld else "") + (f"; read {len(act.read)} texts: " + " | ".join(t.replace("\n", " ")[:40] for t in act.read[:3]) if len(act.read) > 1 else "")
     if act.alarm: why = act.alarm
     elif len(unknown) >= UNKNOWN or new_layout: why = "unknown"
     elif status == "route_failed": why = "route_failed"
     elif act.dead: why = "blocked"  # the screen stopped changing under the presses: the walk is over, not finished
-    elif status == "no_route" or (option.kind in (*DEST, "explore") and not act.moved and not act.cut and not act.new_text and act.keys): why = "blocked"
+    elif status == "beside": why = "beside"  # the walk ended next to its target, not on it (even when its last press was the bump)
+    elif status == "no_route" or (option.kind in (*DEST, "explore", "go", "step") and not act.moved and not act.cut and not act.new_text and act.keys): why = "blocked"
     elif act.surprised: why = "surprise"
-    elif (option.kind in DEST or option.kind == "cell") and status in ("arrived", "done"): why = "arrived"
+    elif (option.kind in DEST or option.kind in ("cell", "go", "step")) and status in ("arrived", "done"): why = "arrived"
     elif act.stalled(): why = "no_progress"
     elif act.new_text: why = "new_text"
     elif act.cut or s.view.layout != act.layout: why = "screen_changed"
+    elif status == "stopped_short": why = "stopped_short"
     else: why = "finished"
-    return Wake(why, effects, act.keys, detail, fld or act.info)
+    return Wake(why, effects, act.keys, detail, fld or act.info, _where(s, area, mpos, act.keys, status))
+
+
+ACTION = {"walk_to": "go", "step": "step", "use": "use", "press": "buttons", "explore": "explore", "type": "type", "pick": "pick"}  # the free list's verbs as the option kinds carry_out runs
+WORLD_ACTS = ("walk_to", "step", "use", "explore")
+MOVES = ("walk_to", "step", "explore")  # the movement verbs: an unknown wake (new looks) does not end their list
+ON_LIST = ("arrived", "finished", "done", "pressed")  # wakes that leave the situation as the list expects: the next action runs
+
+
+def action_text(a):
+    """'walk_to (3,4)', 'step DOWN 2', 'use UP', 'press A B', 'pick "NEW GAME"': how an action reads in the journal."""
+    v = a.get("do")
+    return {"walk_to": f"walk_to ({a.get('x')},{a.get('y')})", "step": f"step {a.get('dir')} {a.get('n')}", "use": f"use {a.get('dir')}", "press": "press " + " ".join(a.get("keys") or []),
+            "explore": "explore", "type": f'type "{a.get("text")}"', "pick": f'pick "{a.get("row")}"', "recall": f'recall "{a.get("query")}"'}.get(v, str(v))
+
+
+def run_actions(env, s, actions, unit=lambda text, key, run: run()):
+    """The free contract's list, in order: each action is carried out through carry_out as an option of its kind. An action that cannot run is skipped unpressed with its reason,
+    and so is everything after it. The list stops after the first wake that changes the situation: not one of ON_LIST, or the area or the screen kind changed.
+    `unit(text, key, run)` wraps each action (the journal entry) and returns its wake. Returns [(text, wake or None, result line)] for the actions run or skipped."""
+    out = []
+    for n, a in enumerate(actions, 1):
+        verb, text, k = a.get("do"), action_text(a), ACTION.get(a.get("do"))
+        if verb == "recall":  # presses nothing: the hits are the next state's "Recalled:", and the list ends here
+            s.recalled = notes.search(s, a["query"], notes.load(s.map.folder))
+            wake = Wake("recalled", ["no_change"], [], f"{len(s.recalled)} hits")
+            unit(text, text, lambda: wake)
+            return out + [(text, wake, wake.detail)]
+        args = {x: a[x] for x in ("x", "y", "dir", "n") if x in a}
+        target, why = None, ""
+        if k is None: why = "no such action"
+        elif verb in WORLD_ACTS and kind(s) != "world" or verb in ("pick", "type") and kind(s) == "world": why = "not on this screen"
+        elif verb == "pick":
+            target = next(({"row": r, "col": c, "text": name} for r, c, name, _ in menu(s)[1] if name.strip().upper() == str(a.get("row", "")).strip().upper()), None)
+            why = "" if target else "no such row"
+        elif k in ("go", "step", "use"):
+            option = card.Option(n, k, text, None, "measured")
+            # what cannot run (never the old path's loop breaker: the journal lines show repeats). With no drawn map the walk is in the map's own cells, and runs only if a route reaches it
+            why = card.args(s, option, args, loop=False) if k != "go" or s.map.shown else "" if s.map.route((a.get("x"), a.get("y"))) else "no known path"
+        key = card.act_key(s, k, args) if k in ("go", "step", "use") else text
+        if why:
+            line = f"{text}: " + re.sub(r"[;.] [Pp]ick .*$", ".", why).rstrip(".")  # the old card's "pick another option" advice is not this contract's
+            unit(text, key, lambda: Wake("skipped", ["no_change"], [], line, line))  # the reason is the line the journal shows
+            return out + [(text, None, line)]
+        start = (s.map.area, kind(s))
+        option, keys = card.Option(n, k, text, target, "measured"), a.get("keys") or ()
+        wake = unit(text, key, lambda: carry_out(env, s, option, keys, None, args))
+        out.append((text, wake, wake.detail))
+        looks = wake.kind == "unknown" and verb in MOVES  # new looks only: named before the next decision, so the rest of a movement list still runs
+        if (wake.kind not in ON_LIST and not looks) or (s.map.area, kind(s)) != start: break
+    return out
 
 
 def settle_text(env, sensed):

@@ -2,13 +2,10 @@ from __future__ import annotations
 
 from collections import deque
 from functools import lru_cache
-from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable
 
 from PIL import Image, ImageDraw
 
-from agent.model import Reply
 
 @lru_cache(maxsize=None)
 def _grass(tx: int, ty: int, base: tuple[int, int, int]) -> Image.Image:
@@ -22,7 +19,7 @@ def _grass(tx: int, ty: int, base: tuple[int, int, int]) -> Image.Image:
 
 class GridEnv:
     """Textured 16 px world; player centered, NPC left, door right."""
-    name, pointer, tile_px, view_tiles = "grid", False, 16, (10, 9)
+    name, tile_px, view_tiles = "grid", 16, (10, 9)
     inputs_available = ("UP", "DOWN", "LEFT", "RIGHT", "A", "B", "START", "SELECT")
     _steps = {"LEFT": (-1, 0), "RIGHT": (1, 0), "UP": (0, -1), "DOWN": (0, 1)}
 
@@ -44,7 +41,6 @@ class GridEnv:
         self._frame_seq += 1
         for listener in self._listeners: listener(image, self._frame_seq)
     def inputs(self) -> tuple[str, ...]: return self.inputs_available
-    def set_hud_value(self, n: int) -> None: self.hud_value = n
     def _wander_step(self) -> None:
         # fixed DOWN/UP cycle (vertical only, so the NPC never shares a horizontal camera move); one step per press; no pathing
         for _ in range(4):
@@ -136,7 +132,6 @@ class GridEnv:
             else: self._notify(self.screenshot())
         if self.wander: self._wander_step()
         self._direction = ""
-    def click(self, at: list[float]) -> None: raise NotImplementedError("GridEnv has no pointer input")
 
     def tick(self, frames: int = 1) -> None:
         for _ in range(frames):
@@ -144,17 +139,8 @@ class GridEnv:
             if self._listeners: self._notify(self.screenshot())
 
 
-class SavedEnv(GridEnv):
-    """GridEnv that can be checkpointed and closed, for runner tests."""
-    def save(self, path): Path(path).write_text("state")
-    def close(self): pass
-
 class StubModel:
     def __init__(self, replies: list[Any]) -> None: self._replies, self.calls = deque(replies), 0
 
     def ask(self, *args, **kwargs) -> Any:
-        # planner calls get an empty plan unless the test queued one (a reply whose data has "focus")
-        nxt = self._replies[0] if self._replies else None
-        if kwargs.get("role") == "plan" and not (isinstance(getattr(nxt, "data", None), dict) and "focus" in nxt.data):
-            return SimpleNamespace(data={"goals": [], "focus": "", "why": "stub"}, text="")
         self.calls += 1; return self._replies.popleft()

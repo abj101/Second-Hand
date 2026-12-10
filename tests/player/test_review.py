@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 
-from player import card, review, run
+from player import card, run
 from player.know import resolve
 from player.records import Records
 from player.review import Reviewer, propose
@@ -145,3 +145,9 @@ def test_the_step_back_makes_the_chosen_untested_items_the_plan_and_the_next_one
     rv.stepback(model, s, items[2:])
     assert 'Only the north was tried." -> go to the frontier 1 nothing new; go to the frontier 3 not tried' in model.prompts[0]
     assert [json.loads(l)["kind"] for l in (tmp_path / "review.jsonl").read_text().splitlines()] == ["stepback", "stepback"]
+
+
+def test_an_instruction_with_no_target_is_told_on_the_card_though_it_is_no_lead(tmp_path):
+    rv, s = Reviewer(tmp_path, "r"), state(tmp_path)
+    feed(rv, s, ["MOM: It's time to go!"], lead("It's time to go!", "", "instruction"))
+    assert s.objectives == [] and s.told == ["It's time to go!"]

@@ -7,7 +7,7 @@ from player import act
 from player.eyes import Eyes, patch
 from player.map import Map
 from player.senses import COLS, PLAYER, ROWS, View
-from tests.player.screens import FLOOR, Script, sensed, view
+from tests.player.screens import Script, sensed, view
 
 
 class Fake:

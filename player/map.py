@@ -6,7 +6,7 @@ import heapq
 import json
 import re
 import sys
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -16,9 +16,13 @@ from player.senses import COLS, PLAYER, ROWS
 MIN_OVERLAP, AGREE = 20, 0.8  # a view matches a known area when >= 20 of its cells are stored there and >= 80% of those agree at one offset
 COST = 4  # extra steps a route is charged for a cell nothing has tested, scaled by (1 - the chance)
 STOOD = 3  # a cell stood on fewer times than this does not outvote a look table that strongly says wall
+OUT_CUTS = 2  # a look whose presses in one direction cut this often, over every run, may be a way out that way: an edge toward it nobody pressed here is untested, not a wall
+STAND = .8  # share of a cell's >= 3 votes its stable look needs: a cell showing another look is standing there (a sprite, or the head of one)
+HEAD = (PLAYER[0], PLAYER[1] - 1)  # the cell above the player: the top of the player's own sprite, drawn 4 px over it
 GONE_VIEWS = 24  # a tracked thing missing from its on-screen cell this many views in a row is dropped
 LABELLED = ("sign", "door", "stairs", "person", "object")
 WALK = ("floor", "grass", "door", "stairs")  # the kinds a player can stand on or walk through
+NAMED = {"person": "p", "object": "o", "sign": "s", "door": "d", "stairs": "t"}  # a kind the teacher named, as its lowercase letter on the ascii map
 NAME = re.compile(r"[A-Z0-9 .'!?\-é�]{3,18}")  # capitals (the game's own 'POKéMON' included); needs a letter, checked below
 
 
@@ -55,6 +59,7 @@ class _Area:
         self.stood = Counter()  # cell -> times stood on (one drifted position is one count)
         self.votes = {}  # (x, y) -> Counter of looks seen there: the cell's look is the commonest, so a walking sprite never becomes a tile
         self.caption = None  # the teacher's guess at what the area looks like ('' once asked and unanswered)
+        self.kind, self.seen_exits = None, []  # the teacher's guess: indoors/outdoors/other; [{x, y, what}] the cells it saw as ways out
         self.atlas = False  # loaded from the atlas (its id is a member key, never an 'aN')
         self.cands = {}  # a fresh area standing where several atlas areas matched: atlas area -> offset (atlas cell = this area's cell + offset), until an exit or a name settles which
 
@@ -68,12 +73,19 @@ class Map:
         self.area, self.pos, self.facing, self.view, self.step, self.arrived = None, (0, 0), "DOWN", None, 0, False
         self.left = {}  # area -> the step the player last cut out of it
         self.boxed = None  # the edge whose cut led into a box (not yet an exit); area and position are held while it is on screen
+        self.held_box = False  # the held cut itself landed on a box (a scripted walk under text), not on a picture: the first open view settles it
         self.pending = False  # atlas mode: the first open-layout view still has to place the player
         self.resume = False  # restore mode: the first view still has to set the origin
         self.ambiguous = []  # [(area, player position)] of the atlas areas the last `identify` could not choose between
         self.came = None  # the edge the last cut crossed
         self._belief, self._kind, self._seen = {}, {}, -1  # look -> passability belief / kind belief, valid while the look table's version is _seen
         self.epoch = 0  # bumped when the world may have changed (a lead closed, a readout changed): turned-back edges are then testable again
+        self.shown = None  # what the last `ascii` showed: its origin, glyphs and lettered exits, for reading an action's coordinates back
+        self.masked = set()  # screen cells of the last open view that are sprites or sprite heads (and the player's): never voted, the callers skip them
+        self.sprites_seen = 0  # track ids minted so far: t1, t2, ...
+        self.track_kind = {}  # track id -> [kind, source]: a track's own label (a guess until it moves on its own, A facing it shows text, or the player walks onto it)
+        self.anchor = {}  # area -> the area cell the map's (0, 0) is, fixed at its first drawing so coordinates never move as the map grows
+        self.visits = []  # [(decision, area id)] each arrival into an area, newest last: where the player has been, and when
 
     # ---- areas and cells ----
     def _mint(self):
@@ -85,26 +97,29 @@ class Map:
     def _cell(self, c, r): return (self.pos[0] + c - PLAYER[0], self.pos[1] + r - PLAYER[1])
 
     def see(self, view, step, tracks=(), frame=None):
-        """Store each visible cell's look. `tracks`: (id, (col, row)) of tracker tracks on screen; those cells and the player's are sprites, not tiles. `frame`: the picture of
+        """Store each visible cell's look. `tracks`: (id, (col, row)) of tracker tracks on screen; when none are given, the sprites are found here (`_sprites`). The sprite cells, the player's and the head above it are not tiles: they are not voted. `frame`: the picture of
         `view`, so the net can be asked about a cell on it."""
         if frame is not None: self.frame = frame
         self._resumed(view)
         if self.boxed and self.area and view.layout == "open":  # a picture after a menu pick: the room again if its cells agree, else nothing is written
             found = self.identify(view)
-            if found and found[0] == self.area: self.boxed = None; self._start(*found, view)
+            if found and found[0] == self.area: self.boxed = None; self._start(*found, view, step)
+            elif self.held_box: edge, self.boxed = self.boxed, None; edge.tally["cut"] += 1; self._cut(edge, view, step)  # other ground after a box: the cut was an exit (Oak's escort into the lab)
             else: self.view, self.step = view, step; return 0
         if self.area is None:
             if self.pending and view.layout != "open": self.view, self.step = view, step; return 0  # a box covers the tiles: wait for the first open view
             found = self.identify(view) if self.pending else None
             if self.pending and not found: self.pending = False; self.lost(view, step); return 0  # nothing known here: a fresh area (lost sees the view)
             self.pending = False
-            self._start(*found, view) if found else self._start(self._mint(), tuple(view.pos), view)
-        area, sprites, new = self._here(), {tuple(at) for _, at in tracks} | {PLAYER}, 0
+            self._start(*found, view, step) if found else self._start(self._mint(), tuple(view.pos), view, step)
+        area, new = self._here(), 0
         self.view, self.step = view, step
         if view.layout != "open": return 0  # a box (dialogue, menu, battle) covers tiles: nothing on this screen is a cell look
+        if tracks: self.masked = {PLAYER, HEAD} | {tuple(at) for _, at in tracks}
+        else: tracks, self.masked = self._sprites(view, area)
         for r in range(ROWS):
             for c in range(COLS):
-                if (c, r) in sprites: continue
+                if (c, r) in self.masked: continue
                 at = self._cell(c, r)
                 if at not in area.cells:
                     new += 1
@@ -115,18 +130,46 @@ class Map:
         self._track(tracks, view, step)
         return new
 
+    def _sprites(self, view, area):
+        """([(id, (col, row))], masked cells): a cell (not the player's or HEAD) whose look is not its stable majority (>= 3 votes, STAND) is a sprite, unless the cell below is one too: then it is that sprite's head. A sprite also masks the cell above it. Each sprite keeps the id of the nearest track of this area within 2 cells (Chebyshev), else gets a new one."""
+        skip = {PLAYER, HEAD}
+        cand = set()
+        for r in range(ROWS):
+            for c in range(COLS):
+                at = self._cell(c, r); v = area.votes.get(at); look = view.cells[r][c]
+                if (c, r) not in skip and v and sum(v.values()) >= 3 and area.cells.get(at) != look and v[area.cells[at]] >= STAND * sum(v.values()): cand.add((c, r))
+        sprites = [(c, r) for c, r in sorted(cand) if (c, r + 1) not in cand]
+        masked = skip | cand | {(c, r - 1) for c, r in sprites}
+        dist = lambda a, b: max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+        free, tracks = {i: t.pos for i, (t, _) in self.tracked.items() if t.area == area.id}, []
+        for c, r in sprites:
+            at = self._cell(c, r)
+            hit = min(free, key=lambda i: dist(free[i], at), default=None)  # greedy nearest match, upgrade if NPCs cross
+            if hit is not None and dist(free[hit], at) <= 2: del free[hit]; ident = hit
+            else: self.sprites_seen += 1; ident = f"t{self.sprites_seen}"
+            tracks.append((ident, (c, r)))
+        return tracks, masked
+
     def _track(self, tracks, view, step):
         area, seen = self._here(), set()
         for ident, (c, r) in tracks:
-            look = view.cells[r][c]; kind = (self.looks.label(look, teacher=True) or (None,))[0] if self.looks else None
-            self.tracked[ident] = [Thing(str(ident), area.id, self._cell(c, r), look, kind, "measured", step), 0]; seen.add(ident)
+            pos, old = self._cell(c, r), self.tracked.get(ident)
+            if old and old[0].area == area.id and old[0].pos != pos: self.track_kind[ident] = ["person", "confirmed"]  # it moved on its own
+            kind, source = self.track_kind.get(ident, (None, ""))
+            self.tracked[ident] = [Thing(str(ident), area.id, pos, view.cells[r][c], kind, source, step), 0]; seen.add(ident)
         for ident, entry in list(self.tracked.items()):
             thing = entry[0]
             if ident in seen or thing.area != area.id: continue
+            if thing.pos == self.pos: del self.tracked[ident]; self.track_kind.pop(ident, None); continue  # the player walked onto it: it was not there, its label was wrong
             c, r = thing.pos[0] - self.pos[0] + PLAYER[0], thing.pos[1] - self.pos[1] + PLAYER[1]
             if 0 <= c < COLS and 0 <= r < ROWS:
                 entry[1] += 1
                 if entry[1] >= GONE_VIEWS: del self.tracked[ident]
+
+    def confirm(self, area, at):
+        """A tracked sprite standing on `at` (the cell A was pressed facing, which showed text) is confirmed as its kind, a person when it had none."""
+        for ident, (t, _) in self.tracked.items():
+            if t.area == area and t.pos == tuple(at): self.track_kind[ident] = [t.kind or "person", "confirmed"]; t.kind, t.source = self.track_kind[ident]
 
     def _agree(self, area, p, view):
         """(cells that agree, cells compared) of `view` placed with the player at `p` in `area`."""
@@ -169,10 +212,10 @@ class Map:
         best = max(fits, key=lambda f: f[0], default=None)
         return (best[1], best[2]) if best else None
 
-    def _fresh(self, view):
+    def _fresh(self, view, step):
         """Mint an area for a view that matched nothing (or several atlas areas: they become its candidates) and stand in it."""
         ident = self._mint(); self.areas[ident].cands = {a: (p[0] - view.pos[0], p[1] - view.pos[1]) for a, p in self.ambiguous}; self.ambiguous = []
-        self._start(ident, tuple(view.pos), view)
+        self._start(ident, tuple(view.pos), view, step)
 
     def _resumed(self, view):
         if self.resume: self.resume = False; self.origin = (self.pos[0] - view.pos[0], self.pos[1] - view.pos[1])  # restored: the exact position is kept, the first view only sets the origin
@@ -197,6 +240,27 @@ class Map:
         e = self.edges.get((area, tuple(at), d))
         return bool(e) and (e.tally["blocked"] > e.tally["moved"] + e.tally["cut"] or self.turned(area, at, d))
 
+    def maybe_out(self, area, at, d):
+        """The edge (cell, direction) was never pressed here and the look ahead cut OUT_CUTS or more times when pressed that way (any run): a way out to test, whatever its walls vote."""
+        ahead = self._look(area, (at[0] + DELTA[d][0], at[1] + DELTA[d][1]))
+        e = self.edges.get((area, tuple(at), d))
+        led = getattr(self.looks, "led_out", None)  # a look table without per-look cut counts knows no way out
+        return bool(led and ahead and not (e and e.tries) and not self.turned(area, at, d) and led(ahead, d) >= OUT_CUTS)
+
+    def arrivals(self, area):
+        """Cells of `area` a cut landed on: stairs or a mat the player came in by, which lead back."""
+        return {tuple(e.to_pos) for e in self.edges.values() if e.to_area == area and e.to_pos and e.area != area}
+
+    def back_edges(self, area):
+        """The cuts that landed in `area` from a place it has no known exit to: the way back out of `area` is not yet known as an exit."""
+        known = {e.to_area for e in self.exits(area)}
+        return [e for e in self.edges.values() if e.to_area == area and e.to_pos and e.area != area and e.area not in known and e.area in self.areas]
+
+    def at(self):
+        """'(x,y)': where the player stands in the numbers of this area's map (Map.ascii), '' before the area was drawn."""
+        a = self.anchor.get(self.area)
+        return f"({self.pos[0] - a[0]},{self.pos[1] - a[1]})" if a else ""
+
     def under(self):
         """The look of the cell the player stands on, if it was seen from elsewhere (the player's own sprite covers it on screen)."""
         return self._here().cells.get(tuple(self.pos)) if self.area else None
@@ -219,16 +283,16 @@ class Map:
         if self.boxed and not cut and direction in DELTA and view.layout == "open":  # a picture is held: a bump on it is no wall, a move that moved the player says it was the world after all
             if what == "moved":
                 edge, self.boxed = self.boxed, None; found = self.identify(view)
-                if found and found[0] == self.area: self._start(*found, view)
+                if found and found[0] == self.area: self._start(*found, view, step)
                 else: edge.tally["cut"] += 1; self._cut(edge, view, step)
                 self.see(view, step)
             return
-        if cut and (view.layout != "open" or from_box):  # a cut into a box (battle, menu) is a screen change, not an area change: hold area and position, the edge waits
-            self.boxed = self.boxed or edge
+        if cut and (view.layout != "open" or from_box and not view.walked):  # a cut into a box (battle, menu) is a screen change, not an area change: hold area and position, the edge waits; a walk into it (Oak's escort) is not
+            if not self.boxed: self.boxed, self.held_box = edge, view.layout != "open"
         elif cut and self.boxed:  # the box closed: the same area if its stored cells agree with what is on screen, else the cut was an exit after all
             edge, self.boxed = self.boxed, None
             found = self.identify(view)
-            if found and found[0] == self.area: self._start(*found, view)
+            if found and found[0] == self.area: self._start(*found, view, step)
             else: edge.tally["cut"] += 1; self._cut(edge, view, step)
         else:
             self.boxed = None
@@ -237,21 +301,29 @@ class Map:
             else: self.pos = (view.pos[0] + self.origin[0], view.pos[1] + self.origin[1])
         self.see(view, step)
 
-    def _start(self, area, pos, view):
+    def _start(self, area, pos, view, step):
+        if area != self.area: self.visits.append((step, area))  # an arrival (a cut, a new area, the first view): not a return to the same area after a box
         self.area, self.pos = area, pos
         self.origin = (pos[0] - view.pos[0], pos[1] - view.pos[1])
 
     def _cut(self, edge, view, step):
         self.left[edge.area] = step; self.came = edge
         found = self._stored(edge, view) or self.identify(view, skip=edge.area)  # a cut never lands in the area it left: stairs and doors lead elsewhere, and rooms share floor looks
-        if found: self._start(*found, view)
-        else: self._fresh(view)
+        if found and not self._stored(edge, view) and not self._linked(found[0], edge): found = None  # two houses share every look: a known area is only re-entered by a door it was left by
+        if found: self._start(*found, view, step)
+        else: self._fresh(view, step)
         self.arrived = bool(found)
         edge.to_area, edge.to_pos = self.area, self.pos
         fresh = self.areas.get(edge.area)
         if fresh and fresh.cands and found:  # standing in a fresh area that several atlas areas matched: the one with an atlas exit here to where this cut went is it
             hit = [x for x, off in fresh.cands.items() if (e := self.edges.get((x, (edge.pos[0] + off[0], edge.pos[1] + off[1]), edge.dir))) and e.to_area == self.area]
             if len(hit) == 1: self._join(fresh.id, hit[0], fresh.cands[hit[0]])
+
+    def _linked(self, area, edge):
+        """A cut across `edge` may land in the known `area` only when `area` has an exit back to where the edge is (its far side within a step of the edge's cell), or `area` has no
+        exit measured at all (an atlas area, or one never left by a door): looks alone cannot tell two rooms built from the same tiles apart (Blue's house matched the bedroom)."""
+        out = [e for e in self.exits(area) if e.dir in DELTA]
+        return not out or any(e.to_area == edge.area and e.to_pos and abs(e.to_pos[0] - edge.pos[0]) + abs(e.to_pos[1] - edge.pos[1]) <= 1 for e in out)
 
     def _stored(self, edge, view):
         """A known exit goes where it went: its stored destination, when the view agrees with it there."""
@@ -278,10 +350,11 @@ class Map:
         for entry in self.tracked.values():
             if entry[0].area == fresh: entry[0].area, entry[0].pos = target, mv(entry[0].pos)
         if self.area == fresh: self.area, self.pos, self.origin = target, mv(self.pos), (self.origin[0] + off[0], self.origin[1] + off[1])
+        self.visits = [(d, target if a == fresh else a) for d, a in self.visits]
 
     def lost(self, view, step):
         """Continuity broke (a restored checkpoint after a diverged window): start a new area; nothing is joined and no exit is recorded."""
-        self.boxed = None; self._fresh(view); self.see(view, step)
+        self.boxed = None; self._fresh(view, step); self.see(view, step)
 
     # ---- names ----
     def name_here(self, text, step):
@@ -309,13 +382,95 @@ class Map:
         out = [t for t, _ in self.tracked.values() if t.area == area]
         if self.looks and area in self.areas:
             odd, doors = self.odd(area), self.doored(area)
-            out += [Thing(f"{area}@{at[0]},{at[1]}", area, at, look, "object", "rare", self.step) for _, at, look in odd]
-            seen = {tuple(at) for _, at, _ in odd}
+            out += [Thing(f"{area}@{at[0]},{at[1]}", area, at, look, "object", "rare", self.step) for _, at, look in odd if tuple(at) not in {tuple(t.pos) for t in out}]
+            seen = {tuple(at) for _, at, _ in odd} | {tuple(t.pos) for t in out}  # a sprite's cell is the sprite, not its tile's label
             for at, look in self.areas[area].cells.items():
                 if tuple(at) in seen: continue
                 kind, source, _ = self.kind(area, at, doors)
                 if kind in LABELLED and source != "contradicted": out.append(Thing(f"{area}@{at[0]},{at[1]}", area, at, look, kind, source, self.step))
         return out
+
+    def ascii(self, reach=(10, 8), now=None):
+        """The player's area as text, from what was measured: '@' the player, '.' floor (stood on or believed), '#' a wall or something solid, '?' not known, '*' a person, object
+        or sign nobody pressed A at, and letters for exits and for things that showed a text, explained in the legend. A wall only by its look, whose look cut the way it would be
+        pressed from here (`maybe_out`), is '?': untested. Names only from game text. (0, 0) is the top left of the area's first drawing (`anchor`), so a cell keeps its numbers;
+        `reach` cells around the player at most; `self.shown` keeps the origin, the shown range, glyphs and lettered exits so an action can be read back in this area's frame.
+        Each way out names where it led (`describe`); the exit to the place the player came from is marked with how long ago they arrived here (`now`: the decision, default `self.step`)."""
+        if self.area is None: self.shown = None; return ""
+        now = self.step if now is None else now
+        came = next((a for _, a in reversed(self.visits) if a != self.area), None)  # the place of the previous visit
+        arrived = next((d for d, a in reversed(self.visits) if a == self.area), now)  # the decision this area was entered
+        a, (px, py), out = self.areas[self.area], self.pos, {}
+        exits, best = {}, {}
+        for e in self.exits(self.area):
+            if e.dir in DELTA and e.n >= best.get((e.to_area, e.dir), e).n: best[(e.to_area, e.dir)] = e
+        letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        for e in sorted(best.values(), key=lambda e: (e.pos, e.dir)):
+            at = (e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]); exits[at] = (next(letters), e)
+        said = {}
+        for e in sorted(self.edges.values(), key=lambda e: e.read_at):
+            at = (e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]) if e.dir in DELTA else None
+            if e.area == self.area and e.asked["text"] and e.said and at and at not in exits: said[at] = e
+        said = {at: ("!", e) for at, e in said.items()}  # its own mark: a letter is a way out
+        blocked = self.bumped(self.area)
+        trk = {}  # a tracked sprite's cell: its kind letter, a guess with ?, or '*' while it has no kind
+        for ident, (t, _) in self.tracked.items():
+            if t.area == self.area:
+                kind, source = self.track_kind.get(ident, (None, ""))
+                trk[t.pos] = NAMED.get(kind, "*") + ("?" if kind in NAMED and source == "guess" else "")
+        near = lambda c: abs(c[0] - px) <= reach[0] and abs(c[1] - py) <= reach[1]
+        cells = [c for c in {*a.cells, *a.walked, *exits, *said, *blocked, *trk, (px, py)} if near(c)]
+        x0, y0, x1, y1 = min(c[0] for c in cells), min(c[1] for c in cells), max(c[0] for c in cells), max(c[1] for c in cells)
+        share, odd, walk = Counter(a.cells.values()), {tuple(at) for _, at, _ in self.odd(self.area, cap=99)}, self._search(self.area, cross=False)[1]
+        touch = lambda c: c in walk or any((c[0] + dx, c[1] + dy) in walk for dx, dy in DELTA.values())  # a cell the player can walk onto or bump from where it can go
+        maybe = {(c[0] + dx, c[1] + dy): d for c in walk for d, (dx, dy) in DELTA.items() if self.maybe_out(self.area, c, d)}  # a wall by its look that cut that way before: untested, not '#'
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                c = (x, y); k = self.kind(self.area, c); b = self.believe(self.area, c)[0] if c in a.cells else "unknown"
+                out[c] = (trk[c] if c in trk else exits[c][0] if c in exits else said[c][0] if c in said
+                          else "+" if c in a.walked and share[a.cells.get(c)] <= 2 and c in a.cells else "." if c in a.walked else "#" if c in blocked
+                          else "?" if c not in a.cells else NAMED[k[0]] + ("?" if k[1] == "guess" else "") if k[0] in NAMED and k[1] != "contradicted" else "*" if c in odd and b != "unknown"
+                          else "+" if b != "wall" and share[a.cells[c]] <= 2 and touch(c) else "." if b in WALK else "?" if b == "unknown" or c in maybe else "#")
+        rare = {c for c, g in out.items() if g == "+"}  # the player's own cell included: standing on a mat hides its '+' under the '@'
+        out[(px, py)] = "@"
+        inner = [c for c, g in out.items() if g not in "#?"]  # crop to what is not wall or unknown, one cell around: a house's black void is no use to read
+        x0, y0 = max(x0, min(c[0] for c in inner) - 1), max(y0, min(c[1] for c in inner) - 1)
+        x1, y1 = min(x1, max(c[0] for c in inner) + 1), min(y1, max(c[1] for c in inner) + 1)
+        out = {c: g for c, g in out.items() if x0 <= c[0] <= x1 and y0 <= c[1] <= y1}
+        ax, ay = self.anchor.setdefault(self.area, (x0, y0))  # the map's (0, 0) stays where it was first drawn: a cell keeps its numbers as the map grows
+        w = max(len(str(v)) for v in (x0 - ax, x1 - ax, y0 - ay, y1 - ay)) + 1
+        if any(len(g) > 1 for g in out.values()): w = max(w, 3)  # a 'p?' guess needs room beside its neighbours
+        lines = [" " * w + "".join(str(x - ax).rjust(w) for x in range(x0, x1 + 1))]
+        lines += [str(y - ay).rjust(w) + "".join(out[(x, y)].rjust(w) for x in range(x0, x1 + 1)) for y in range(y0, y1 + 1)]
+        legend = [f"@ = you at ({px - ax},{py - ay}), facing {self.facing}. # wall or solid, . floor, ? not tested yet, * something nobody has pressed A at yet, ! a cell where pressing A showed a text (listed below), + a cell that looks unlike the rest (a mat, stairs or a door: walk onto it, then keep walking toward the nearest edge of the place). Outdoors a place can go on past the edge of this map: walking off a side that is not a wall may lead to the next place. p person, o object or item, s sign, d door, t stairs: a lowercase letter is a kind the teacher named. A letter with ? is a guess not yet confirmed by pressing A or by it moving."]
+        ago = "this decision" if now == arrived else f"{now - arrived} decision{'s' * (now - arrived != 1)} ago"
+        def way(l, at, e):
+            walk = f"walking {e.dir} from ({e.pos[0] - ax},{e.pos[1] - ay}) crossed {e.n} of {e.tries} times"
+            if e.to_area == came: return f"{l} ({at[0] - ax},{at[1] - ay}): {walk} -> back to {self.describe(e.to_area, e.to_pos)} (you came in here {ago})"
+            return f"{l} ({at[0] - ax},{at[1] - ay}): way out to {self.describe(e.to_area, e.to_pos)}, {walk}"
+        legend += [way(l, at, e) for at, (l, e) in exits.items() if near(at)]
+        legend += [f"({e.to_pos[0] - ax},{e.to_pos[1] - ay}): the way back to {self.describe(e.area)} (you came in here)" for e in self.back_edges(self.area) if near(tuple(e.to_pos))]
+        legend += [f'{l} ({at[0] - ax},{at[1] - ay}): pressing A facing it showed "{" ".join(e.said.split())[:80]}" ({e.asked["text"]}x)' for at, (l, e) in said.items() if near(at)]
+        self.shown = {"origin": (ax, ay), "range": ((x0 - ax, x1 - ax), (y0 - ay, y1 - ay)), "glyphs": out, "exits": {l: e for l, e in exits.values()}, "bumped": blocked,
+                      "rare": {c for c in rare if c in out}, "maybe": maybe, "walk": walk}
+        return "\n".join(["Map of this place (x across, y down):", *lines, *legend])
+
+    def describe(self, area, pos=None):
+        """The place's name if the game showed one (at `pos`, else the area's), else what the eyes saw (indoors or outdoors, what it looks like: `_Area.kind`, `caption`) and what was measured:
+        its known ways out (exits, and the way it was entered from a known place) and whether it is where the player started."""
+        a = self.areas[area]; name = (a.names.get(tuple(pos)) if pos else None) or a.name
+        if name: return name
+        ways = len(self.exits(area)) + len({tuple(e.to_pos) for e in self.back_edges(area)})
+        parts = [*([a.kind] if a.kind in ("indoors", "outdoors") else []), *([f"looks like {a.caption}"] if a.caption else []), f"{ways} way{'s' * (ways != 1)} out known" if ways else "no way out known yet"]
+        if self.visits and self.visits[0][1] == area: parts.append("the place you started in")
+        return f"{area} ({', '.join([*parts, 'no name read yet'])})"
+
+    def circling(self):
+        """(a, b, n) when the last n >= 4 arrivals alternate between exactly two areas a and b (nothing else in that tail), else None."""
+        v = [a for _, a in self.visits]
+        if len(v) < 4 or v[-1] == v[-2]: return None
+        n = next((k for k, a in enumerate(reversed(v)) if a != (v[-1] if k % 2 == 0 else v[-2])), len(v))  # the alternating run from the end
+        return (v[-2], v[-1], n) if n >= 4 else None
 
     def odd(self, area=None, cap=5):
         """[(steps, cell, look)] nearest first, at most `cap`: cells the player cannot stand on whose look the area shares with at most one other cell and that touch a cell the
@@ -359,7 +514,11 @@ class Map:
             cut = votes.pop("cut", 0)
             if label:
                 wrong = votes["blocked"] > votes["moved"] if label[0] in WALK else votes["moved"] > votes["blocked"]
-                found = (label[0], "contradicted" if wrong else label[1], 1)
+                source = label[1]
+                if label[0] not in WALK and source == "guess":  # a person, object or sign the teacher named: A facing it showed text confirms it; A twice with nothing and never text contradicts it
+                    asked = self.looks.counts(look, "A")
+                    source = "confirmed" if asked["text"] else "contradicted" if asked["none"] >= 2 else source
+                found = (label[0], "contradicted" if wrong else source, 1)
             else: found = ("unknown", "", 0)
             self._kind[look] = (found, cut)
         (found, cut) = self._kind[look]
@@ -382,6 +541,7 @@ class Map:
             elif votes["moved"] > votes["blocked"]: found = (kind if kind in WALK else "floor", "measured", votes["moved"])
             elif votes["blocked"] > votes["moved"]: found = (kind if kind and kind not in WALK else "wall", "measured", votes["blocked"])
             elif kind: found = (kind, "measured", 1)
+            elif any(self._look(area, w) == look for w in self.areas[area].walked): found = ("floor", "measured", 1)  # a look the player stood on is ground, before 3 presses toward it say so
             else: found = ("unknown", "", 0)
             if found[0] == "unknown": return found  # not kept: a crop or a row may name it soon
             self._belief[look] = found
@@ -425,18 +585,28 @@ class Map:
                     best[n], prev[n] = cost + step, (cell, d); heapq.heappush(heap, (cost + step, n))
         return prev, best
 
+    def bumped(self, area):
+        """Cells of `area` some press into them bumped (from any side, `shut`): solid, whichever side the next try comes from."""
+        return {(e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]) for e in self.edges.values() if e.area == area and e.dir in DELTA and self.shut(e.area, e.pos, e.dir)}
+
     def untried(self, area=None, start=None):
         """[(steps, cell, direction)] of edges of cells the player can reach whose cell ahead is unknown (not seen, or nothing is believed about its look) and no press has tried: the
-        cell the net likes best first, then nearest. A believed wall, floor, door or thing is not untried. `start`: where to count steps from in an area the player is not in."""
-        area = area or self.area; out = []
+        cell the net likes best first, then nearest. A believed floor, door or thing is not untried; a believed wall is only when its look cut that way before (`maybe_out`), and those come
+        after the unknown, the rarest cell stood on first. `start`: where to count steps from in an area the player is not in."""
+        area = area or self.area; out = []; share = Counter(self.areas[area].cells.values()); back = self.arrivals(area)
+        solid = self.bumped(area)
+        near_back = lambda at: any(abs(at[0] - b[0]) + abs(at[1] - b[1]) <= 1 and self._look(area, at) == self._look(area, b) for b in back)  # the mat the player came in on (both halves)
         for at, steps in self._search(area, start=start, cross=False)[1].items():
             for d in DELTA:
                 e = self.edges.get((area, at, d))
                 if (e and e.tries) or self.turned(area, at, d): continue
                 ahead = (at[0] + DELTA[d][0], at[1] + DELTA[d][1])
-                if ahead not in self.areas[area].walked and self.believe(area, ahead)[0] == "unknown": out.append((steps, at, d))  # a cell the player stood on is known, though its look hides under the sprite
-        likes = lambda u: self.chance((u[1][0] + DELTA[u[2]][0], u[1][1] + DELTA[u[2]][1])) or 0
-        return sorted(out, key=lambda u: (-likes(u), u[0]))
+                if ahead in self.areas[area].walked: continue  # a cell the player stood on is known, though its look hides under the sprite
+                if ahead in solid: continue  # bumped from another side: a wall (the step check refuses it too)
+                if self.believe(area, ahead)[0] == "unknown": out.append((0, steps, at, d))
+                elif self.maybe_out(area, at, d): out.append((1000 * near_back(at) + share.get(self._look(area, at), 99), steps, at, d))  # a look that led out before: the rarest cell stood on (a mat) first, the mat the player came in on last
+        likes = lambda u: self.chance((u[2][0] + DELTA[u[3]][0], u[2][1] + DELTA[u[3]][1])) or 0
+        return [(n, at, d) for _, n, at, d in sorted(out, key=lambda u: (-likes(u), u[0], u[1]))]
 
     def ways(self, area=None, start=None):
         """[(steps, cell, direction)] nearest first: edges of cells the player can reach, not pressed yet, whose pair (look stood on, look ahead, direction) the look table expects to cut: a way out
@@ -453,13 +623,15 @@ class Map:
 
     def rim(self, area=None):
         """[(rarity, cell, direction)] of the room's edge: cells the player can reach with a side that is not floor and was never pressed from there, the look stood on that fewest cells share first
-        (a door mat is rarer than plain floor), then nearest. Moves only: the walk to try them (`Act.sweep`) never presses A."""
-        area = area or self.area; a = self.areas[area]; steps, share, out = self._search(area, cross=False)[1], Counter(a.cells.values()), []
+        (a door mat is rarer than plain floor), then nearest; a look that cut that way before (`maybe_out`) before the rest, and the cells a cut landed on (the way back) last.
+        Moves only: the walk to try them (`Act.sweep`) never presses A."""
+        area = area or self.area; a = self.areas[area]; steps, share, out, back = self._search(area, cross=False)[1], Counter(a.cells.values()), [], self.arrivals(area)
         for at, n in steps.items():
             for d, (dx, dy) in DELTA.items():
                 e = self.edges.get((area, at, d)); ahead = (at[0] + dx, at[1] + dy)
-                if not (e and e.tries) and not self.turned(area, at, d) and ahead not in steps: out.append((share.get(self._look(area, at), 99), n, at, d))
-        return [(r, at, d) for r, _, at, d in sorted(out)]
+                if not (e and e.tries) and not self.turned(area, at, d) and ahead not in steps:
+                    out.append((at in back, not self.maybe_out(area, at, d), share.get(self._look(area, at), 99), n, at, d))
+        return [(r, at, d) for _, _, r, _, at, d in sorted(out)]
 
     def bearing(self, at, d):
         """Compass direction from the player to the cell the edge (at, d) tests, by the longer axis."""
@@ -511,6 +683,7 @@ class Map:
         doc = json.loads((Path(src) / "map.json").read_text(encoding="utf-8")); m = cls(folder or src, looks)
         for a in doc["areas"]:
             area = m.areas[a["id"]] = _Area(a["id"]); area.name, area.caption = a.get("name"), a.get("caption")
+            area.kind, area.seen_exits = a.get("kind"), a.get("seen_exits", [])
             area.cells, area.walked = {(x, y): look for x, y, look in a["cells"]}, {tuple(w) for w in a["walked"]}
             area.stood = Counter({(x, y): n for x, y, n in a["stood"]}) if "stood" in a else Counter({tuple(w): 1 for w in a["walked"]})  # records before `stood`: every walked cell counts once
             area.names, area.votes = {(x, y): n for x, y, n in a["names"]}, {(x, y): Counter(c) for x, y, c in a["votes"]}
@@ -520,6 +693,8 @@ class Map:
             for e in doc["edges"]:
                 m.edges[(e["area"], tuple(e["pos"]), e["dir"])] = Edge(e["area"], tuple(e["pos"]), e["dir"], e["step"], e["source"], Counter(e["tally"]), e["to_area"], pos(e["to_pos"]), Counter(e["asked"]), e["said"], e["failed"], e.get("opens", []), e.get("again", 0), e.get("read_at", 0), e.get("back", ""), e.get("frozen", -1))
             m.left, m.area, m.pos, m.resume, m.epoch = doc["left"], doc["current"]["area"], tuple(doc["current"]["pos"]), True, doc.get("epoch", 0)
+            m.anchor = {k: tuple(v) for k, v in doc.get("anchor", {}).items()}
+            m.visits = [tuple(v) for v in doc.get("visits", [])]
         else:
             for e in doc["exits"]: m.edges[(e["area"], tuple(e["pos"]), e["dir"])] = Edge(e["area"], tuple(e["pos"]), e["dir"], 0, "atlas", Counter(cut=max(e.get("n", 1), 1)), e["to_area"], pos(e["to_pos"]))
             m.pending = True
@@ -530,11 +705,11 @@ class Map:
         self.folder.mkdir(parents=True, exist_ok=True)
         areas = [{"id": a.id, "name": a.name, "cells": [[x, y, look] for (x, y), look in a.cells.items()], "walked": [list(at) for at in sorted(a.walked)], "stood": [[*at, n] for at, n in a.stood.items()],
                   "blocked": [[*e.pos, e.dir] for e in self.edges.values() if e.area == a.id and self.shut(a.id, e.pos, e.dir)], "names": [[x, y, name] for (x, y), name in a.names.items()],
-                  "caption": a.caption, "votes": [[x, y, dict(c)] for (x, y), c in a.votes.items()], "atlas": a.atlas, "cands": {k: list(v) for k, v in a.cands.items()}} for a in self.areas.values()]
+                  "caption": a.caption, "kind": a.kind, "seen_exits": a.seen_exits, "votes": [[x, y, dict(c)] for (x, y), c in a.votes.items()], "atlas": a.atlas, "cands": {k: list(v) for k, v in a.cands.items()}} for a in self.areas.values()]
         doc = {"areas": areas, "exits": [{"area": e.area, "pos": e.pos, "dir": e.dir, "to_area": e.to_area, "to_pos": e.to_pos, "step": e.step, "source": e.source, "n": e.n, "tries": e.tries} for e in self.exits()], "things": [asdict(t) for a in self.areas for t in self.things(a)],
                "edges": [{"area": e.area, "pos": e.pos, "dir": e.dir, "step": e.step, "source": e.source, "tally": dict(e.tally), "to_area": e.to_area, "to_pos": e.to_pos,
                           "asked": dict(e.asked), "said": e.said, "failed": e.failed, "opens": e.opens, "again": e.again, "read_at": e.read_at, "back": e.back, "frozen": e.frozen} for e in self.edges.values()],
-               "epoch": self.epoch, "left": self.left, "current": {"area": self.area, "pos": list(self.pos)}}
+               "visits": [list(v) for v in self.visits], "epoch": self.epoch, "left": self.left, "current": {"area": self.area, "pos": list(self.pos)}, "anchor": {k: list(v) for k, v in self.anchor.items()}}
         (self.folder / "map.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
         tiles, places = [], []
         for a in self.areas.values():

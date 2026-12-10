@@ -1,7 +1,6 @@
 """Odometer: how far the camera scrolled between frames, from the emulated frames alone (0 requests)."""
 from bisect import bisect_left
 from threading import RLock
-from time import perf_counter
 
 import numpy as np
 from agent.observer import _blank, frame_shift
@@ -10,7 +9,6 @@ class Odometer:
     def __init__(self, tile_px=None):
         self.tile_px, self.lock, self.seq, self.held = tile_px, RLock(), None, None
         self._previous = None
-        self.cost_ms = 0.0
         self._segments, self._open, self._blank_wait = [], self._new(), False
     @staticmethod
     def _new(): return {"moves": [], "cut": None, "gap": False, "arrival": None, "frames": 0, "uncertain": 0, "_seqs": [], "_uncertain": [], "_end": None}
@@ -18,11 +16,7 @@ class Odometer:
         self._open["cut"], self._open["gap"], self._open["_end"] = cut, gap, seq
         self._segments.append(self._open); self._open = self._new()
         self._previous = None
-    def __call__(self, frame, seq):
-        start = perf_counter()
-        try: self._process(frame, seq)
-        finally:
-            with self.lock: self.cost_ms += (perf_counter() - start) * 1000
+    def __call__(self, frame, seq): self._process(frame, seq)
     def _segment_for(self, seq):
         for segment in self._segments + [self._open]:
             seqs = segment["_seqs"]; index = bisect_left(seqs, seq)

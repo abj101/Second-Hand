@@ -6,7 +6,7 @@ from PIL import Image
 
 from bench import run as bench_run
 from bench.executor import BLOCKED, CUT, EVENT, MOVED, walk
-from bench.scenarios import BY_ID, SCENARIOS, succeeded
+from bench.scenarios import SCENARIOS, succeeded
 from bench.vision import ARMS, Ledger
 
 

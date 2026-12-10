@@ -10,6 +10,14 @@ def test_open_numbers_entries_from_one_and_returns_the_number(tmp_path):
     assert [r["n"] for r in rows] == [1, 2, 3] and rows[0] == {"n": 1, "step": 1, "option": "walk up", "note": ""}
 
 
+def test_lines_say_a_walk_stopped_next_to_its_target_and_a_step_stopped_short(tmp_path):
+    j = Journal(tmp_path / "j.jsonl")
+    n = j.open(step=1, option="go to (4,6)", note=""); j.close(n, wake="beside", effects=[], outcome="stopped next to the target, not on it", new=[], at="stopped next to (4,4) in a1, not on it")
+    m = j.open(step=2, option="step UP 5", note=""); j.close(m, wake="stopped_short", effects=[], outcome="stopped short after 2 cells; 3 presses", new=[], at="now at (4,2) in a1 (outdoors)")
+    assert j.lines() == ["#1 go to (4,6). Got: nothing new. Stopped next to (4,4) in a1, not on it.",
+                         "#2 step UP 5. Got: nothing new. Stopped short after 2 cells. Now at (4,2) in a1 (outdoors)."]
+
+
 def test_lines_show_got_and_cut_option_to_90_chars(tmp_path):
     j = Journal(tmp_path / "j.jsonl")
     first = j.open(step=1, option="x" * 120, note="")

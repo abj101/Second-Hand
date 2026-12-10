@@ -252,8 +252,7 @@ def main(argv):
             for tag, (s_, p, o, n, b) in res.items():
                 got["replay_" + tag][0].update(s_); got["replay_" + tag][1].update(p); got["replay_" + tag][2].update(o); got["replay_" + tag][3].update(n); got["replay_" + tag][4].extend(b)
     sources = {tag: metrics(table, *v) for tag, v in got.items()}
-    seen = got["recorded"][0]
-    known, chars = set(conf.values()), set(seen)
+    known = set(conf.values())
     table_rows = [{"char": c, "glyphs": [g for g, v in conf.items() if v == c], "votes": sum(len(table.votes[g]) for g, v in conf.items() if v == c),
                    "ram_seen": {t: (1 if c in v[0] else 0) for t, v in got.items()}} for c in sorted(known | set().union(*(v[0] for v in got.values())))]
     cache = {r: samples(r) for r in corpus.CORPUS}

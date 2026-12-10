@@ -1,6 +1,6 @@
 # Game agent spec (v0.3, 2026-10-10)
 
-Status: the main spec on branch `feat/lean-agent`. It is agreed but not built yet. It supersedes the [north star](perception-reaction-orchestration-north-star.md) and the [architecture review](architecture-review.md), which stay only as history.
+Status: the main spec on branch `feat/lean-agent`. It is agreed but not built yet. It supersedes the earlier north star and architecture review (removed; see git history).
 
 ## 1. Goal
 

@@ -7,12 +7,13 @@ from pathlib import Path
 
 from bench.executor import DELTA
 from player import teacher
+from player.map import STAND
 from player.review import _letters, _norm, _words, okname
 from player.senses import COLS, PLAYER, ROWS
 
 KINDS = ("person", "place", "object")
 FLOOR, CLEAR, SURE, CONFIRMED = .5, .15, 1.1, 30  # guessed. a candidate scores at least FLOOR to count; the top is 'probably' when CLEAR ahead of the next, else 'maybe X or Y'; 'sure' = exact look + same area (>= SURE) seen 3 times, or confirmed within CONFIRMED steps
-CTX, SEEN_SURE, SPLIT, STAND = .1, 3, 3, .8
+CTX, SEEN_SURE, SPLIT = .1, 3, 3
 JOIN, RECENT = 2, 20  # a standing sprite joins the person last seen within JOIN cells in this area in the last RECENT decisions  # context bonus per match; sightings for sure; contradicting names before a record splits; share of >= 3 votes a cell's look needs to be the majority
 LABEL_KIND = {"person": "person", "object": "object"}
 
@@ -112,7 +113,7 @@ class Records:
 
     # ---- sight and map ----
     def see(self, s, model=None):
-        """One decision's sightings: a record for each map area, and for each person or object on screen (a tracked sprite, a cell the look table labels, or a cell whose look differs from its stable majority)."""
+        """One decision's sightings: a record for each map area, and for each person or object on screen (a tracked sprite, or a cell the look table labels)."""
         mp = s.map; self.now = step = s.step
         if not mp.area or mp.boxed: return
         self._places(mp, step)
@@ -148,15 +149,11 @@ class Records:
         return close[0] if word in ("sure", "probably") else self.new(kind, step, looks=[look])
 
     def _sighted(self, s, area):
-        """[(key, look, cell, kind)]: tracked sprites, labelled cells, and cells standing on a different look than their stable majority."""
+        """[(key, look, cell, kind)]: tracked sprites (the map finds them) and labelled cells."""
         mp, out = s.map, []
         for t in mp.things():
             if "@" in t.id: out.append((f"cell|{t.area}|{t.pos[0]},{t.pos[1]}", t.look, t.pos, LABEL_KIND[t.kind]) if t.kind in LABEL_KIND else None)
             else: out.append((f"track|{t.area}|{t.id}", t.look, t.pos, LABEL_KIND.get(t.kind, "person")))
-        for r in range(ROWS):
-            for c in range(COLS):
-                at = mp._cell(c, r); v = area.votes.get(at); look = s.view.cells[r][c]
-                if (c, r) != PLAYER and v and sum(v.values()) >= 3 and area.cells.get(at) != look and v[area.cells[at]] >= STAND * sum(v.values()): out.append((None, look, at, "person"))
         return [o for o in out if o]
 
     def _places(self, mp, step):

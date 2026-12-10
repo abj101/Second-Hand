@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from PIL import Image
 
-from player import act, card as cardmod
+from player import act
 from player.journal import Journal
 from player.letters import Letters
 from player.looks import LookTable
@@ -44,7 +44,9 @@ def sensed(tmp_path, v=None, layouts=None, goal="Leave the house."):
         for _ in range(3): looks.record(FLOOR, d, "moved", place="p", cell=(0, 0), step=0)
     s = Sensed(SimpleNamespace(), SimpleNamespace(), v or view(), Map(tmp_path / "memory", looks), looks, letters(), Journal(tmp_path / "memory" / "journal.jsonl"),
                layouts or {}, [], goal, 1, frame=Image.new("RGB", (160, 144)))
-    if s.view.layout == "open": s.map.see(s.view, 1)
+    if s.view.layout == "open":
+        s.map.see(s.view, 1)
+        a = s.map._here(); a.cells.setdefault((0, -1), s.view.cells[3][4])  # the cell above the start, as if seen from elsewhere: the player's head hides it from the first view
     return s
 
 

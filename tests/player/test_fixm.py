@@ -1,16 +1,15 @@
 """Fix packet X: the card shows the story."""
-from types import SimpleNamespace
 
-from player import card, know, run
+from player import card, run
 from player.act import clean
 from player.journal import Journal
 from player.records import Records
 from player.review import Reviewer
 from tests.agent.fakes import StubModel
-from tests.player.screens import sensed, set_kind
+from tests.player.screens import sensed
 from tests.player.test_records import world
 from tests.player.test_review import feed, lead as newlead, reply, state
-from tests.player.test_card import add_exit, lead
+from tests.player.test_card import lead
 
 
 def test_a_text_is_stored_without_its_box_frame():
@@ -24,6 +23,16 @@ def test_the_reviewers_goal_is_kept_until_a_newer_one_and_shown_on_the_card(tmp_
     assert "Goal: See Prof. Oak next door." in card.card(s, card.options(s)) and Reviewer(tmp_path, "r").goal == "See Prof. Oak next door."
 
 
+def test_a_goal_from_the_game_says_where_it_was_read_and_that_the_player_has_since_left_that_area(tmp_path):
+    rv, s = Reviewer(tmp_path, "r"), state(tmp_path); read = s.map.area
+    s.texts += ["It's time to go!"]; rv.step(StubModel([reply(new=[], goal="Go (leave) now.")]), s)
+    s.step += 13
+    assert rv.goal_line(s) == f"Go (leave) now. (read 13 decisions ago in {read})"
+    s.map.area = "elsewhere"
+    assert rv.goal_line(s) == f"Go (leave) now. (read 13 decisions ago in {read}; you have left {read} since: it may be done)"
+    assert Reviewer(tmp_path, "r").goal_at == (s.step - 13, read)
+
+
 def test_only_open_instruction_or_information_leads_with_a_named_target_are_shown_and_the_rest_stay_in_the_file(tmp_path):
     rv, s = Reviewer(tmp_path, "r"), state(tmp_path); rv.records = Records(tmp_path / "memory", s.looks)
     rv.records.name(rv.records.new("person", 0), "PROF.OAK", "said")
@@ -33,22 +42,14 @@ def test_only_open_instruction_or_information_leads_with_a_named_target_are_show
     assert 'PROF.OAK: "next door, is looking for you" (not seen yet)' in card.card(s, card.options(s))
 
 
-def test_the_card_drops_journal_then_near_then_what_you_know_and_keeps_leads_to_the_end(tmp_path):
+def test_the_card_drops_journal_then_near_then_what_you_know_and_keeps_leads_to_the_end(tmp_path, monkeypatch):
+    monkeypatch.setattr(card, "CARD_CAP", 1700)  # sized for a card without the map
     s = sensed(tmp_path); s.objectives = [lead("L1"), lead("L2")]
     s.records = Records(tmp_path / "memory", s.looks)
     for i in range(6): s.journal.close(s.journal.open(i, "explore north: " + "x" * 120, "n"), wake="finished", effects=["view_scrolled"], outcome="o")
     opts = [card.Option(n, "guess", "z" * 130, None, "guess") for n in range(1, 9)]
     text = card.card(s, opts)
     assert text.count("#") == 3 and text.count('PROF. OAK: "') == 2 and len(text) <= card.CARD_CAP  # journal went to KEEP; both leads stay
-
-
-def test_a_lead_whose_target_is_unseen_lists_untested_doors_before_a_bare_frontier(tmp_path):
-    s = sensed(tmp_path); a = s.map.areas[s.map.area]
-    a.cells[(2, 0)] = "g"; set_kind(s.looks, "g", "door", "measured", step=1)
-    s.records = Records(tmp_path / "memory", s.looks); gary = s.records.new("person", 1); s.records.name(gary, "GARY", "mention")
-    s.objectives = [lead(quote="Find GARY now", target="GARY")]
-    kinds = [o.kind for o in card.options(s)]
-    assert "thing" in kinds and "frontier" in kinds and kinds.index("thing") < kinds.index("frontier")
 
 
 def test_ground_alone_does_not_end_dry_and_the_journal_and_tally_say_explored_only(tmp_path):

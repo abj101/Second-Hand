@@ -155,6 +155,65 @@ class Ollama:
             ref["path"] = path.name
         return ref
 
+# Hosted APIs that speak OpenAI's chat format: a tag "<provider>/<model>" picks one, e.g. openai/gpt-4o-mini.
+# provider -> (base URL, key variable). "compat" is any other OpenAI-compatible server (LM Studio, vLLM, Together, ...):
+# its URL is OPENAI_COMPAT_BASE_URL and its key, optional for a local server, OPENAI_COMPAT_API_KEY.
+PROVIDERS = {
+    "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "anthropic": ("https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    "deepseek": ("https://api.deepseek.com", "DEEPSEEK_API_KEY"),
+    "compat": ("", "OPENAI_COMPAT_API_KEY"),
+}
+
+class OpenAICompat(Ollama):
+    """An OpenAI-compatible chat API behind the same ask(): only the wire changes, so the cache, retries, cancel and calls.jsonl stay.
+    no spending cap here, the provider account's limits are the cap; add one if runs get long."""
+    def __init__(self, provider: str, model: str, **kw) -> None:
+        super().__init__(model, **{"timeout_s": 300.0, **kw})
+        base, key_var = PROVIDERS[provider]
+        base = base or os.getenv("OPENAI_COMPAT_BASE_URL", "")
+        if not base: raise ModelUnavailable("OPENAI_COMPAT_BASE_URL is not set (put it in .env)")
+        self.provider, self.url, self.key = provider, base.rstrip("/") + "/chat/completions", os.getenv(key_var, "")
+        if not self.key and provider != "compat": raise ModelUnavailable(f"{key_var} is not set (put it in .env)")
+    def _post(self, payload: dict) -> httpx.Response:
+        self._check_cancel()
+        response = httpx.post(self.url, json=to_openai(payload, self.provider), headers={"Authorization": f"Bearer {self.key}"} if self.key else {},
+                              timeout=httpx.Timeout(self.timeout_s, connect=10.0))
+        return httpx.Response(200, json=from_openai(response.json())) if response.status_code == 200 else response
+
+def to_openai(payload: dict, provider: str = "compat") -> dict:
+    """An Ollama /api/chat payload as an OpenAI-style chat request: JSON mode (the schema goes into the system prompt, as not every API takes one), images as data URLs.
+    Only DeepSeek gets its `thinking` switch; OpenAI's newer models take max_completion_tokens in place of max_tokens."""
+    system, user = payload["messages"]
+    schema = payload["format"]
+    ask = "Reply with one json object" + (f" matching this JSON schema: {json.dumps(schema)}" if isinstance(schema, dict) else "") + "."
+    parts = [{"type": "text", "text": user["content"]}] + [{"type": "image_url", "image_url": {"url": f"data:image/{'png' if b.startswith('iVBOR') else 'jpeg'};base64,{b}"}} for b in user.get("images") or ()]
+    return {"model": payload["model"], "stream": False, "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": f"{system['content']}\n\n{ask}"}, {"role": "user", "content": parts if len(parts) > 1 else user["content"]}],
+            **({"thinking": {"type": "enabled" if payload.get("think") else "disabled"}} if provider == "deepseek" else {}),
+            ("max_completion_tokens" if provider == "openai" else "max_tokens"): payload["options"]["num_predict"],
+            "temperature": payload["options"]["temperature"]}
+
+def from_openai(body: dict) -> dict:
+    """An OpenAI-style chat reply in the Ollama shape ask() reads."""
+    usage = body.get("usage") or {}
+    return {"message": {"content": ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""},
+            "prompt_eval_count": usage.get("prompt_tokens"), "eval_count": usage.get("completion_tokens")}
+
+def open_client(tag: str, **kw) -> Ollama:
+    """The client for a model tag: "<provider>/<model>" for a hosted API in PROVIDERS, deepseek-* for DeepSeek, else Ollama (local, or Ollama's -cloud tags)."""
+    hosted = provider_of(tag)
+    return OpenAICompat(*hosted, **kw) if hosted else Ollama(tag, **kw)
+
+def provider_of(tag: str) -> tuple[str, str] | None:
+    """(provider, model) for a hosted-API tag, None for an Ollama tag."""
+    provider, _, name = tag.partition("/")
+    if provider in PROVIDERS and name: return provider, name
+    return ("deepseek", tag) if tag.startswith("deepseek-") else None
+
 def _b64(image: Image.Image) -> str:
     buf = io.BytesIO(); fmt = "PNG" if max(image.size) < 1024 else "JPEG"
     image.save(buf, format=fmt, **({} if fmt == "PNG" else {"quality": 90}))

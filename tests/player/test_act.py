@@ -34,6 +34,20 @@ def test_a_bump_is_remembered_by_the_map_and_the_next_route_avoids_it(tmp_path, 
     assert s.map.route((0, -2)) is None or s.map.route((0, -2))[0] != "UP"
 
 
+def test_a_walk_that_ends_next_to_its_target_is_beside_and_says_it_is_not_on_it(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    env = Script(s, [view()] * 3, ["blocked"]).patch(monkeypatch)
+    wake = act.carry_out(env, s, card.Option(1, "place", "go", card.Dest("place", s.map.area, (0, -1)), "measured"))
+    assert env.pressed == ["UP"] and wake.kind == "beside" and "beside (target is a wall)" in wake.detail
+
+
+def test_a_step_that_a_bump_cuts_short_is_stopped_short_and_says_how_many_cells_it_moved(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    env = Script(s, [view()] * 6, ["moved", "moved", "blocked"]).patch(monkeypatch)
+    wake = act.carry_out(env, s, card.Option(1, "step", "step", None, "measured"), args={"dir": "UP", "n": 5})
+    assert env.pressed == ["UP"] * 3 and wake.kind == "stopped_short" and wake.detail.startswith("stopped short after 2 cells")
+
+
 def test_no_progress_wakes_after_eight_presses_without_a_new_cell(tmp_path, monkeypatch):
     option = card.Option(1, "buttons", "keys", None, "measured")
     _, _, few = go(tmp_path, monkeypatch, option, [view()] * 12, ["blocked"] * 12, ["UP"] * (act.NO_PROGRESS - 1))
@@ -99,14 +113,6 @@ def test_explore_stops_when_the_answer_is_a_screen_that_asks_for_a_choice(tmp_pa
 def exit_to_other(s):
     other = s.map._mint(); e = s.map.edge(s.map.area, (0, 0), "UP"); e.tally["cut"] += 1; e.to_area, e.to_pos = other, (0, 0)
     return other, e
-
-
-def test_an_exit_that_does_not_cut_ends_the_trip_with_route_failed_and_is_tallied(tmp_path, monkeypatch):
-    s = sensed(tmp_path); other, e = exit_to_other(s)
-    option = card.Option(1, "place", "go", card.Dest("place", other), "measured")
-    wake = act.carry_out(Script(s, [view()] * 2, ["moved"]).patch(monkeypatch), s, option)
-    assert wake.kind == "route_failed" and e.failed == 1 and e.tally["moved"] == 1
-    assert "failed 1 times" in next(o.text for o in card.options(s) if o.kind == "exit")
 
 
 def test_a_trip_walks_its_legs_across_areas_and_arrives_in_the_last(tmp_path, monkeypatch):
@@ -311,6 +317,14 @@ def test_an_a_press_through_three_overlapping_pages_is_one_conversation_record(t
     assert s.said[0]["speaker"] == "" and s.said[0]["area"] == s.map.area
 
 
+def test_pressing_a_facing_a_tracked_sprite_that_shows_text_confirms_it_as_a_person(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    s.map.see(view(), 2, tracks=[("t1", (4, 3))])  # a sprite on the cell above the player: (0, -1) in the map's numbers
+    env = Script(s, [view(), view(layout="box", glyphs=glyph_rows(r14="HELLO")), view()]).patch(monkeypatch)
+    act._Act(env, s).ask((0, 0), "UP")
+    assert s.map.track_kind["t1"] == ["person", "confirmed"] and s.map.tracked["t1"][0].kind == "person"
+
+
 def test_a_box_already_up_when_the_decision_starts_extends_the_record_it_belongs_to(tmp_path, monkeypatch):
     s = sensed(tmp_path)
     first = view(layout="box", glyphs=glyph_rows(r14="HELLO THERE"))
@@ -334,3 +348,143 @@ def test_the_outcome_is_the_first_signal_that_holds(tmp_path):
     assert act.then(s, act.Wake("finished"), area) == "put back where you started"
     s.refused_now, s.map.area = False, "a2"
     assert act.then(s, act.Wake("finished"), area) == "the screen changed to a new place"
+
+
+def test_an_action_list_stops_at_the_first_action_that_changes_the_situation(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    env = Script(s, [view(pos=(0, 0)), view(pos=(0, -1)), view(layout="box", glyphs=glyph_rows(r14="HELLO")), view(), view()], ["moved", "event"]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "step", "dir": "UP", "n": 3}, {"do": "press", "keys": ["DOWN"]}])
+    assert env.pressed == ["UP", "UP", "A"] and [w.kind for _, w, _ in out] == ["new_text"] and len(out) == 1  # the text the step opened ends the list: the press after it never ran
+
+
+def test_a_pick_moves_the_cursor_down_to_the_named_row_and_presses_A(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    env = Script(s, [view(layout="m", glyphs=glyph_rows(r2="▶NEW GAME", r4=" CONTINUE"))] * 3).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "pick", "row": "continue"}])
+    assert env.pressed == ["DOWN", "A"] and out[0][0] == 'pick "continue"' and out[0][1] is not None
+
+
+def test_a_pick_of_a_row_that_is_not_on_the_menu_is_skipped_unpressed(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    env = Script(s, [view(layout="m", glyphs=glyph_rows(r2="▶NEW GAME"))] * 3).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "pick", "row": "OPTIONS"}, {"do": "press", "keys": ["A"]}])
+    assert env.pressed == [] and out == [('pick "OPTIONS"', None, 'pick "OPTIONS": no such row')]
+
+
+def test_a_pick_on_a_world_screen_and_a_walk_with_no_drawn_map_are_skipped_unpressed(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    env = Script(s, [view()] * 3).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "pick", "row": "NEW GAME"}])
+    assert env.pressed == [] and out == [('pick "NEW GAME"', None, 'pick "NEW GAME": not on this screen')]
+    out = act.run_actions(env, s, [{"do": "walk_to", "x": 8, "y": -1}])
+    assert env.pressed == [] and out == [("walk_to (8,-1)", None, "walk_to (8,-1): no known path")]
+
+
+def _cell_rel(s, cell):
+    x0, y0 = s.map.shown["origin"]
+    return cell[0] - x0, cell[1] - y0
+
+
+def test_a_walk_to_a_wall_with_no_reachable_neighbour_is_skipped_with_that_reason(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.ascii()
+    target = (s.map.pos[0] + 3, s.map.pos[1]); s.map.shown["bumped"] = {target}
+    monkeypatch.setattr(s.map, "_search", lambda *a, **k: ({}, {tuple(s.map.pos): 0.0}))  # nothing reachable but the player's own cell, which is not beside the target
+    env = Script(s, [view()] * 3).patch(monkeypatch)
+    x, y = _cell_rel(s, target)
+    out = act.run_actions(env, s, [{"do": "walk_to", "x": x, "y": y}])
+    assert env.pressed == [] and out == [(f"walk_to ({x},{y})", None, f"walk_to ({x},{y}): nothing beside ({x},{y}) is reachable yet")]
+
+
+def test_a_walk_to_a_wall_the_player_already_stands_beside_says_so_without_pressing(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.ascii()
+    target = (s.map.pos[0], s.map.pos[1] - 1); s.map.shown["bumped"] = {target}
+    env = Script(s, [view()] * 3).patch(monkeypatch)
+    x, y = _cell_rel(s, target)
+    out = act.run_actions(env, s, [{"do": "walk_to", "x": x, "y": y}])
+    text, wake, line = out[0]
+    assert env.pressed == [] and wake.kind == "beside" and line == f"already beside ({x},{y}); 0 presses"
+
+
+def test_a_use_facing_nothing_that_opens_no_text_says_nothing_there_to_use(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.facing = "UP"
+    env = Script(s, [view()] * 3).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "use", "dir": "UP"}])
+    assert env.pressed == ["A"] and out[0][2].startswith("nothing there to use")
+
+
+def test_a_step_that_the_first_press_bumps_says_it_was_blocked_at_once_by_a_wall(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.ascii()
+    env = Script(s, [view()] * 3, ["blocked"]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "step", "dir": "UP", "n": 3}])
+    x, y = _cell_rel(s, (s.map.pos[0], s.map.pos[1] - 1))
+    assert env.pressed == ["UP"] and out[0][2] == f"blocked at once by a wall at ({x},{y}); 1 presses"
+
+
+def test_a_new_look_wake_does_not_end_a_movement_list(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    wakes = iter([act.Wake("unknown"), act.Wake("finished")])
+    monkeypatch.setattr(act, "carry_out", lambda *a, **k: next(wakes))
+    out = act.run_actions(None, s, [{"do": "walk_to", "x": 0, "y": -1}, {"do": "step", "dir": "UP", "n": 1}])
+    assert [w.kind for _, w, _ in out] == ["unknown", "finished"]
+
+
+def test_a_step_that_moves_says_where_it_left_the_player(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.ascii()
+    env = Script(s, [view(pos=(0, 0)), view(pos=(0, -1)), view(pos=(0, -1))], ["moved"]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "step", "dir": "UP", "n": 1}])
+    assert out[0][1].where == f"now at {s.map.at()} in {act._short(s.map, s.map.area)}"
+
+
+def test_a_step_that_the_first_press_bumps_says_where_the_wall_was(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.ascii()
+    env = Script(s, [view()] * 3, ["blocked"]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "step", "dir": "UP", "n": 3}])
+    x, y = _cell_rel(s, (s.map.pos[0], s.map.pos[1] - 1))
+    assert out[0][1].where == f"bumped a wall at ({x},{y})"
+
+
+def test_a_step_through_an_exit_names_the_letter_and_whether_the_place_is_new_or_back(tmp_path):
+    class Mp:
+        area, pos, anchor = "a2", (3, 4), {"a2": (0, 0)}
+        shown = {"exits": {"B": SimpleNamespace(area="a1", to_area="a2")}}
+        def describe(self, area): return f"{area} (indoors, 1 way out known, no name read yet)"
+        def at(self): return "(3,4)"
+    s = SimpleNamespace(map=Mp())
+    s.map.visits = [(1, "a1"), (5, "a2")]
+    assert act._where(s, "a1", (3, 5), ["UP"]) == "went through B to a2 (indoors), new place"
+    s.map.visits = [(1, "a2"), (3, "a1"), (5, "a2")]
+    assert act._where(s, "a1", (3, 5), ["UP"]) == "went through B back to a2 (indoors)"
+    s.map.shown = {"exits": {}}
+    assert act._where(s, "a1", (3, 5), ["UP"]) == "went up through an exit back to a2 (indoors)"
+
+
+def test_a_use_after_a_walk_presses_A_facing_the_way_the_walk_went(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.ascii()
+    x0, y0 = s.map.shown["origin"]
+    env = Script(s, [view(pos=(0, 0)), view(pos=(0, -1)), view(pos=(0, -1)), view(pos=(0, -1))], ["moved"]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "walk_to", "x": -x0, "y": -1 - y0}, {"do": "use", "dir": "UP"}])
+    assert env.pressed == ["UP", "A"] and [w.kind for _, w, _ in out] == ["arrived", "finished"]
+
+
+def test_a_step_tried_three_times_with_nothing_new_still_runs_on_the_list(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    monkeypatch.setattr(s.journal, "stuck", lambda: {card.act_key(s, "step", {"dir": "UP", "n": 1})})  # the old path's loop breaker would refuse it
+    env = Script(s, [view(pos=(0, 0)), view(pos=(0, -1))], ["moved"]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "step", "dir": "UP", "n": 1}])
+    assert env.pressed == ["UP"] and out[0][1].kind == "arrived"
+
+
+def test_a_skipped_step_into_a_wall_bumped_every_time_says_so_without_option_advice(tmp_path, monkeypatch):
+    s = sensed(tmp_path); s.map.ascii(); s.map.shown["bumped"] = {(0, -1)}
+    env = Script(s, [view()] * 2).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "step", "dir": "UP", "n": 1}])
+    assert env.pressed == [] and out[0][2] == "step UP 1: walking UP from here bumped every time"
+
+
+def test_recall_finds_a_game_text_by_a_word_presses_nothing_and_ends_the_list(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    s.texts.append("PROF. OAK'S LAB is north")
+    env = Script(s, [view()] * 3).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "recall", "query": "where is the oak lab"}, {"do": "press", "keys": ["UP"]}])
+    assert env.pressed == [] and len(out) == 1 and out[0][1].kind == "recalled" and out[0][2] == "1 hits"
+    assert s.recalled == ["text: PROF. OAK'S LAB is north"]

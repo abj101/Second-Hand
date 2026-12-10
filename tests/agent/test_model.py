@@ -289,3 +289,72 @@ def test_a_per_call_output_cap_goes_to_the_request_and_the_default_stays_for_oth
     monkeypatch.setattr(client, "_post", lambda p: sent.append(p) or StubResponse())
     client.ask("s", "u1", max_tokens=200); client.ask("s", "u2")
     assert [p["options"]["num_predict"] for p in sent] == [200, 4096]
+
+
+def test_deepseek_request_carries_json_mode_the_schema_and_images_as_data_urls():
+    schema = {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
+    png, jpeg = _b64(Image.new("RGB", (4, 4))), _b64(Image.new("RGB", (1200, 4)))
+    payload = {"model": "deepseek-flash", "format": schema, "think": False, "options": {"num_predict": 50, "temperature": 0.2, "num_ctx": 9},
+               "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "pick", "images": [png, jpeg]}]}
+    body = model_module.to_openai(payload, "deepseek")
+    assert body["response_format"] == {"type": "json_object"} and body["thinking"] == {"type": "disabled"} and body["max_tokens"] == 50
+    system, user = body["messages"]
+    assert system["content"].startswith("sys") and "json" in system["content"] and json.dumps(schema) in system["content"]
+    assert [p["type"] for p in user["content"]] == ["text", "image_url", "image_url"]
+    assert user["content"][1]["image_url"]["url"].startswith("data:image/png;base64,") and user["content"][2]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    no_image = model_module.to_openai({**payload, "format": "json", "messages": [payload["messages"][0], {"role": "user", "content": "pick"}]})
+    assert no_image["messages"][1]["content"] == "pick" and "schema" not in no_image["messages"][0]["content"]
+
+
+def test_deepseek_ask_reads_the_reply_and_its_token_counts(monkeypatch):
+    import httpx
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    sent, logs = [], []
+    def post(url, json, headers, timeout):
+        sent.append((url, json, headers))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"n": 2}'}}], "usage": {"prompt_tokens": 11, "completion_tokens": 4}})
+    monkeypatch.setattr(model_module.httpx, "post", post)
+    client = model_module.open_client("deepseek-flash", log=logs.append)
+    reply = client.ask("s", "u", schema={"type": "object"}, role="decide")
+    assert isinstance(client, model_module.OpenAICompat) and reply.data == {"n": 2} and (reply.prompt_tokens, reply.output_tokens) == (11, 4)
+    assert sent[0][0] == "https://api.deepseek.com/chat/completions" and sent[0][2]["Authorization"] == "Bearer test-key"
+    assert logs[0]["model"] == "deepseek-flash" and logs[0]["ok"]
+
+
+def test_deepseek_error_status_is_raised_with_its_text_and_a_missing_key_refuses(monkeypatch):
+    import httpx
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(model_module.httpx, "post", lambda *a, **k: httpx.Response(402, text="Insufficient Balance"))
+    with pytest.raises(RuntimeError, match="402.*Insufficient Balance"): model_module.open_client("deepseek-flash").ask("s", "u")
+    monkeypatch.delenv("DEEPSEEK_API_KEY")
+    with pytest.raises(ModelUnavailable, match="DEEPSEEK_API_KEY"): model_module.open_client("deepseek-flash")
+    assert type(model_module.open_client("gemma4:e4b")) is Ollama
+
+
+def test_provider_tags_route_to_their_api_with_their_key(monkeypatch):
+    import httpx
+    sent = []
+    monkeypatch.setattr(model_module.httpx, "post", lambda url, json, headers, timeout: sent.append((url, json, headers)) or
+                        httpx.Response(200, json={"choices": [{"message": {"content": '{"n": 1}'}}]}))
+    for provider, (base, key_var) in model_module.PROVIDERS.items():
+        monkeypatch.setenv(key_var, f"key-{provider}")
+    monkeypatch.setenv("OPENAI_COMPAT_BASE_URL", "http://localhost:1234/v1/")
+    for tag, url, model in (("openai/gpt-4o-mini", "https://api.openai.com/v1", "gpt-4o-mini"),
+                            ("anthropic/claude-x", "https://api.anthropic.com/v1", "claude-x"),
+                            ("gemini/gemini-y", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-y"),
+                            ("openrouter/meta/llama", "https://openrouter.ai/api/v1", "meta/llama"),
+                            ("compat/local-model", "http://localhost:1234/v1", "local-model")):
+        assert model_module.open_client(tag).ask("s", "u").data == {"n": 1}
+        assert sent[-1][0] == url + "/chat/completions" and sent[-1][1]["model"] == model
+        assert sent[-1][2]["Authorization"] == f"Bearer key-{tag.split('/')[0]}" and "thinking" not in sent[-1][1]
+    assert "max_completion_tokens" in sent[0][1] and "max_tokens" in sent[1][1]
+    assert model_module.provider_of("gemma4:e4b") is None and model_module.provider_of("hf.co/a/b") is None
+
+
+def test_a_hosted_tag_without_its_key_refuses_but_a_local_compat_server_needs_none(monkeypatch):
+    for _, key_var in model_module.PROVIDERS.values(): monkeypatch.delenv(key_var, raising=False)
+    monkeypatch.delenv("OPENAI_COMPAT_BASE_URL", raising=False)
+    with pytest.raises(ModelUnavailable, match="OPENAI_API_KEY"): model_module.open_client("openai/gpt-4o-mini")
+    with pytest.raises(ModelUnavailable, match="OPENAI_COMPAT_BASE_URL"): model_module.open_client("compat/m")
+    monkeypatch.setenv("OPENAI_COMPAT_BASE_URL", "http://localhost:1234/v1")
+    assert model_module.open_client("compat/m").key == ""

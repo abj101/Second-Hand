@@ -8,7 +8,6 @@ import json
 import time
 from pathlib import Path
 
-from bench.executor import DELTA
 from player.card import Dest, okey
 from player.review import _letters, _norm
 

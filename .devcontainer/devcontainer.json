@@ -1,0 +1,14 @@
+{
+  "name": "Second Hand",
+  "dockerComposeFile": "../compose.yaml",
+  "service": "agent",
+  "workspaceFolder": "/app",
+  "overrideCommand": true,
+  "forwardPorts": [8765],
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python"],
+      "settings": {"python.defaultInterpreterPath": "/usr/local/bin/python"}
+    }
+  }
+}

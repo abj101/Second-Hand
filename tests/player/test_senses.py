@@ -111,3 +111,16 @@ def test_score_position_starts_afresh_at_every_press_so_a_checkpoint_load_cannot
     result = senses.score_run("r", CORPUS(walk(window="diverged"), walk(window="diverged", resync=True), walk()))
     rows = result["rows"]
     assert (rows["all"]["position_ok"], rows["all"]["position_n"], rows["diverged"]["position_n"], rows["faithful"]["position_n"]) == (3, 3, 2, 1)
+
+
+def test_a_blank_cut_says_whether_the_world_was_walked_into_it_even_across_a_fade_jump():
+    import random
+    noise = Image.frombytes("RGB", (160, 144), random.Random(1).randbytes(160 * 144 * 3))  # a half-faded frame: no scroll fits it
+    s = senses.Senses()
+    s.listen(window(), 1); s.listen(window(16, 0), 2); s.listen(noise, 3); s.listen(Image.new("RGB", (160, 144), "white"), 4); s.listen(window(), 5)
+    view = s.view(window())
+    assert (view.area_cut, view.walked) == (True, True)
+    t = senses.Senses()
+    t.listen(window(), 1); t.listen(Image.new("RGB", (160, 144), "white"), 2); t.listen(window(), 3)
+    view = t.view(window())
+    assert (view.area_cut, view.walked) == (True, False)  # a menu pick straight into a picture: nothing scrolled

@@ -64,5 +64,8 @@ class Journal:
                 else:
                     parts = [*ex, *([f"{n}{'th' if 10 < n % 100 < 14 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')} time"] if n > 1 else [])]
                     got = "nothing new" + (f" ({', '.join(parts)})" if parts else "") + "."
-            out.append(f"#{e['n']} {e['option'][:90]}. Got: {got}")
+            at = e.get("at")  # where the action left the player, measured (act._where)
+            tail = f" {at[0].upper()}{at[1:]}." if at else ""
+            if e.get("wake") == "stopped_short": tail = f" {e.get('outcome', '').split(';')[0].capitalize()}." + tail
+            out.append(f"#{e['n']} {e['option'][:90]}. Got: {got}" + tail)
         return out[-k:]

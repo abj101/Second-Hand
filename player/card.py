@@ -1,21 +1,21 @@
 """The situation card and its options: only measured and game facts become options; at most 3 guesses, worded as guesses; `buttons` last."""
 from collections import Counter
 import re
-from types import SimpleNamespace
 from dataclasses import dataclass
 
 from PIL import ImageDraw
 
 from bench.executor import DELTA
-from player import know
-from player.review import COMPASS_WORDS
-from player.senses import COLS, PLAYER, ROWS
+from player import know, reflect
+from player.map import LABELLED, WALK
+from player.senses import COLS, ROWS
 
-KINDS = ("explore", "exit", "talk", "frontier", "thing", "place", "cell", "pick", "repeat", "type", "buttons", "press", "rim")
+KINDS = ("explore", "exit", "talk", "frontier", "thing", "place", "cell", "pick", "repeat", "type", "buttons", "press", "rim", "go", "step", "use")
+ACTS = ("go", "step", "use")  # world actions that carry their own arguments (x, y / dir, n / dir): one fixed option each, never left off, keyed by area only
 DEST = KINDS[1:6]  # the kinds that name a destination: one mechanism (act.travel) carries them out
-MAX_OPTIONS, CARD_CAP, KEEP, DESTS, THINGS = 16, 1700, 3, 5, 8  # KEEP: the last decisions the card never drops; DESTS: destination options at most besides things; THINGS: person/object/door/sign options at most
+MAX_OPTIONS, CARD_CAP, KEEP = 16, 2400, 3  # CARD_CAP: room for the map, which is never cut; KEEP: the last decisions the card never drops
+STATE_CAP = 9000  # the state text (`state`, --free), about 3,500 tokens: its map is never cut
 CELL = ("cell", "walk to a cell on the grid and press A (give \"cell\": a letter and a number from the gridded picture)", None, "measured")  # for what the code did not list
-CELLS = False  # the grid option, off: scripts/k_grid.py found the decider names A1 for any target (0 of 10 right); set True to offer it again
 COMPASS = {"UP": "north", "DOWN": "south", "LEFT": "west", "RIGHT": "east"}
 CURSOR = "▶"  # the menu cursor glyph; the letter table is seeded with its hash (it is never learned from the teacher: Letters.learn skips cursors)
 FROZEN, FREEZE_KEYS = 10, ("B", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT")  # decisions without a changed pixel that make the screen look frozen; the buttons then offered one by one
@@ -107,41 +107,10 @@ def cursor_at(s): return next(((r, c) for r, row in enumerate(s.view.glyphs) for
 def _dist(a, b): return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
 
-def _untried_there(mp, e): return len(mp.untried(e.to_area, e.to_pos))
-
-
-def ago(mp, area):
-    """', you left it N decisions ago' for an area the player was in before."""
-    return f"; you left it {mp.step - mp.left[area]} decisions ago" if area in mp.left else ""
-
-
 def _label(a):
     """What the player can call an area: the name game text gave it, else the commonest region name on its cells, else what it looks like."""
     region = Counter(a.names.values()).most_common(1)
     return a.name or (region[0][0] if region else None) or (f'the place that looks like "{a.caption}"' if a.caption else None)
-
-
-def _places(s, skip):
-    """Other areas the player can name and reach over recorded exits, nearest first, except those one exit already leads to."""
-    mp, out = s.map, []
-    for a in mp.areas.values():
-        trip = mp.trip(a.id) if a.id != mp.area and a.id not in skip and _label(a) else None
-        if trip:
-            legs = len(trip[1])
-            out.append((trip[0], ("place", f"go to {_label(a)} ({a.id}; {legs} area{'s' * (legs > 1)} away, {trip[0]} steps{ago(mp, a.id)})", Dest("place", a.id, name=_label(a)), "measured")))
-    return [o for _, o in sorted(out, key=lambda p: p[0])]
-
-
-def _checked(mp, d):
-    """Was the thing at Dest `d` ever tried: the interact button pressed facing it, or (a door, stairs) an exit crossed there."""
-    at = tuple(d.pos)
-    return any(e.area == d.area and e.dir in DELTA and ((e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]) == at and sum(e.asked.values()) or e.tries and tuple(e.pos) == at) for e in mp.edges.values())
-
-
-def _things(s, skip, wide=0):
-    """One option per person, object, door, stairs and sign believed on screen or remembered in this area, built from the records (know.things), THINGS at most."""
-    return [("thing", text, Dest("thing", t.area, tuple(t.pos), name=name, walk=t.kind in ("door", "stairs")), source) for text, name, source, t in know.things(s, wide or THINGS)
-            if okey("thing", Dest("thing", t.area, tuple(t.pos)), s) not in skip]
 
 
 def _leads(s):
@@ -155,54 +124,134 @@ def _leads(s):
     return out, rest
 
 
-def _world(s, skip=(), wide=0):
-    """(measured, explore, said, rim): at most DESTS destination options with handles D1... in listing order besides the things (THINGS at most), and `explore`. `skip`: option keys left off; `wide`: no caps (the step back's untested list)."""
-    mp = s.map; here = mp.pos
-    live = lambda group: [o for o in group if okey(o[0], o[2], s) not in skip]
-    left = {(u[1][0] + DELTA[u[2]][0], u[1][1] + DELTA[u[2]][1]) for u in mp.untried()}
-    ways = [("exit", f"go through the way out, {n} steps {COMPASS[mp.bearing(at, d)]} (from its look, not tried here)", Dest("exit", mp.area, at, d, name="the way out"), "measured") for n, at, d in mp.ways()[:wide or 1]]
-    explore = ("explore", f"walk the unknown parts of this room ({len(left)} unknown cells left): moves only, never presses A; stops at any text or menu", None, "measured") if left else None
-    best, exits, said, fronts = {}, [], [], []  # best: one exit per (way, place it leads to): the edge with the most cuts, then the nearest
-    for e in mp.exits(mp.area):  # a cut after A (a battle, a scripted warp) is not an exit one can walk through
-        k = (e.to_area, e.dir)
-        if e.dir in COMPASS and e.n >= best.get(k, e).n: best[k] = e
-    for e in sorted(best.values(), key=lambda e: _dist(e.pos, here))[:wide or 2]:
-        to = mp.region(e.to_area, e.to_pos) or e.to_area
-        exits.append(("exit", f"take the exit {COMPASS[e.dir]} at {_dist(e.pos, here)} steps away, to {to} ({e.to_area}; {_untried_there(mp, e) or 'nothing'} untried there; cut {e.n} of {e.tries} presses{ago(mp, e.to_area)}"
-                              + (f"; failed {e.failed} times" if e.failed else "") + ")", Dest("exit", e.area, e.pos, e.dir, name=to), e.source))
-    src = {(l["where"]["area"], tuple(l["where"]["pos"]), l["where"]["facing"]) for l in getattr(s, "objectives", []) if l.get("where")}  # a source a shown lead came from keeps its own line
-    leads, rest = _leads(s)
-    things = live(_things(s, skip, wide)); there = {(o[2].area, o[2].pos) for o in [*things, *leads]}
-    heard = [e for e in mp.edges.values() if e.area == mp.area and e.asked["text"] and (mp.area, (e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1])) not in there]  # a thing listed by name already says what it said
-    old = [e for e in heard if e.asked["text"] >= 2 and e.again >= e.asked["text"] - 1 and not e.opens and (e.area, tuple(e.pos), e.dir) not in src]  # read 2 or more times, the same text each time
-    for e in sorted((e for e in heard if e not in old), key=lambda e: _dist(e.pos, here))[:wide or 2]:
-        n, of = e.asked["text"] - e.again, sum(e.asked.values()) - e.again  # identical re-reads are not counted
-        if e.opens: said.append(("talk", f"open the menu facing {COMPASS[e.dir]} again, from {_dist(e.pos, here)} steps away (rows: {', '.join(e.opens[:3])}{', ...' * (len(e.opens) > 3)}; {n} of {of} presses opened it)", Dest("talk", e.area, e.pos, e.dir), "measured")); continue
-        shown = f'"{e.said[:70]}"' if e.said else "a message"
-        said.append(("talk", f"press A facing {COMPASS[e.dir]} from {_dist(e.pos, here)} steps away: pressing A there showed {shown}, {n} of {of}", Dest("talk", e.area, e.pos, e.dir), "measured"))
-    fold = []  # the one line for every source read again: it takes no destination slot (it replaces the lines the sources had)
-    if old:
-        e = min(old, key=lambda e: e.read_at)  # the least recently read
-        fold.append(("talk", f"re-read something already read here ({len(old)} place{'s' * (len(old) > 1)})", Dest("talk", e.area, e.pos, e.dir, bearing="reread"), "measured"))
-    for d, group in sorted(mp.frontier().items(), key=lambda p: p[1][0]):
-        fronts.append(("frontier", f"go to the frontier {COMPASS[d]} of here: {len(group)} unknown edge{'s' * (len(group) > 1)}, nearest {group[0][0]} steps", Dest("frontier", mp.area, group[0][1], group[0][2], d, f"the frontier {COMPASS[d]}"), "measured"))
-    exits, said, fronts, fold, ways = live(exits), live(said), live(fronts), live(fold), live(ways)
-    bare = not ways and not [t for t in things if not _checked(mp, t[2])] and not any(_untried_there(mp, e) for e in best.values())  # nothing to take and nothing to test: the room's own edge is all that is left
-    rim = ("rim", "walk the edge of the room: no way out is known yet", None, "measured") if bare and mp.rim() and okey("rim", None, s) not in skip else None
-    if explore and okey("explore", None, s) in skip: explore = None
-    if rest and fronts:  # an unmatched lead only orders the frontiers: its compass word first, else the one nearest where it was read
-        l = rest[0]; w = next((COMPASS_WORDS[x] for x in re.findall(r"[a-z]+", l["quote"].lower()) if x in COMPASS_WORDS), None); src = l.get("where")
-        near = lambda o: _dist(o[2].pos, src["pos"]) if src and src["area"] == mp.area else 0
-        fronts.sort(key=lambda o: (o[2].bearing != w, near(o)) if w else near(o))
-    places = live(_places(s, {e.to_area for e in best.values()}))
-    chosen = [*leads, *exits[:2], *ways, *fronts[:1], *places[:1], *said[:1], *places[1:2], *fronts[1:2], *said[1:]]
-    if wide: chosen = [*leads, *exits, *ways, *places, *fronts, *said]
-    chosen = list({id(o): o for o in chosen}.values())[:wide or DESTS] + things + fold  # the slots go in this order ...
-    listing = [o for group in (leads, exits, ways, places, things, fronts, said, fold) for o in group if any(o is c for c in chosen)]  # ... the listing follows the groups
-    for i, o in enumerate(listing, 1): o[2].handle = f"D{i}"
-    labelled = {id(o): (o[0], f"{o[2].handle}: {o[1]}", *o[2:]) for o in listing}
-    pick = lambda group: [labelled[id(o)] for o in group if id(o) in labelled]
-    return pick(leads) + pick(exits) + pick(ways) + pick(places) + pick(things) + pick(fronts), explore, pick(said) + pick(fold), rim
+GO = ("go", 'go: walk to a cell of the map (add "x" and "y"); a way-out letter takes you through it', None, "measured")
+STEP = ("step", 'step: walk "n" steps (1-9) in "dir" (UP, DOWN, LEFT or RIGHT); stops at a wall, a text or a new place', None, "measured")
+USE = ("use", 'use: face "dir" and press A once (talk, read or check what is there)', None, "measured")
+
+
+def _actions(s):
+    """A world screen's options: the leads the records can reach, each known way out by its map letter, then go, step, use and explore. The map (Map.ascii) is drawn here, so
+    the letters match it."""
+    mp = s.map; mp.ascii()
+    name = lambda e: mp.region(e.to_area, e.to_pos) or mp.areas[e.to_area].name or e.to_area
+    exits = [("exit", f"take way out {l} on the map, " + (f"back to {name(e)} (been there)" if e.to_area in mp.left else f"to {name(e)}"), Dest("exit", e.area, e.pos, e.dir, name=name(e)), e.source)
+             for l, e in (mp.shown or {}).get("exits", {}).items()]
+    left = mp.untried(); rim = [] if left else mp.rim()
+    explore = [("explore", f"explore: walk the unknown parts of this place ({len(left)} untried edges): moves only, never presses A", None, "measured")] if left else \
+              [("explore", f"explore: walk the edge of this place, pressing toward each side never tried ({len(rim)} edges, odd-looking cells first): moves only, never presses A", None, "measured")] if rim else []
+    return [*_leads(s)[0], *exits, *crossings(s), *named_things(s), GO, STEP, USE, *explore]
+
+
+def named_things(s):
+    """A talk option per named person, object or sign on the shown map, nearest first, at most 4: stand on the reachable cell beside it nearest the player and press A facing it."""
+    mp = s.map; sh = mp.shown
+    if not sh: return []
+    ax, ay = sh["origin"]; out = []
+    for c in sorted(sh["glyphs"], key=lambda c: _dist(c, mp.pos)):
+        k = mp.kind(mp.area, c)
+        if k[0] not in ("person", "object", "sign") or k[1] == "contradicted": continue
+        beside = [(_dist(n, mp.pos), n, d) for d, (dx, dy) in DELTA.items() if (n := (c[0] - dx, c[1] - dy)) in sh["walk"]]
+        if not beside: continue
+        _, n, d = min(beside)
+        says = "talk to the person" if k[0] == "person" else f"check the {k[0]}"
+        out.append(("talk", f"{says} at ({c[0] - ax},{c[1] - ay}): walk next to it, face it, press A", Dest("talk", mp.area, n, d), "measured"))
+        if len(out) == 4: break
+    return out
+
+
+CROSS = 2  # crossing options at most: one per '+' cell on the room's edge
+
+
+def crossings(s):
+    """One option per '+' cell (a mat, stairs) at the room's edge: walk onto it, then press once more toward the side that leads off the room and was never pressed from there.
+    Code picks the cell and the direction (a look that cut that way before first, then the nearest edge of the floor); the model picks the number. Cells a cut landed on (the way back) and the cell of the same look beside one (the other half of that mat) are left out."""
+    mp = s.map; sh = mp.shown
+    if not sh: return []
+    walk, back, (ax, ay) = sh["walk"], mp.arrivals(mp.area), sh["origin"]
+    xs, ys = [c[0] for c in walk], [c[1] for c in walk]
+    out = []
+    for c in sorted(sh["rare"], key=lambda c: _dist(c, mp.pos)):
+        if any(_dist(c, b) <= 1 and mp._look(mp.area, c) == mp._look(mp.area, b) for b in back) or not (c in walk or any((c[0] + dx, c[1] + dy) in walk for dx, dy in DELTA.values())): continue  # stairs nothing stood on yet are walked onto as a route's last step
+        sides = []
+        for d, (dx, dy) in DELTA.items():
+            ahead = (c[0] + dx, c[1] + dy)
+            if ahead in walk or mp.shut(mp.area, c, d) or mp.turned(mp.area, c, d) or (e := mp.edges.get((mp.area, c, d))) and e.tries: continue
+            edge = {"UP": c[1] - min(ys), "DOWN": max(ys) - c[1], "LEFT": c[0] - min(xs), "RIGHT": max(xs) - c[0]}[d]  # cells between it and the floor's edge that way
+            if edge == 0: sides.append((not mp.maybe_out(mp.area, c, d), d))
+        if not sides: continue
+        d = min(sides)[1]; at = f"({c[0] - ax},{c[1] - ay})"
+        hint = "; that look led out of a place when walked into this way before" if mp.maybe_out(mp.area, c, d) else ""
+        on = "you are on it, so " if c == tuple(mp.pos) else "walk onto it, then "
+        out.append(("exit", f"try the + at {at}: {on}keep walking {d} past the edge of the place (never tried from there{hint})", Dest("exit", mp.area, c, d, name=f"the + at {at}"), "measured"))
+    return out[:CROSS]
+
+
+def exit_at(shown, at):
+    """The lettered way out whose far cell is `at` on the last map (Map.ascii), or None."""
+    return next((e for e in (shown or {}).get("exits", {}).values() if (e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]) == tuple(at)), None)
+
+
+def blocked(s, at):
+    """What stands on `at` that a walk cannot enter ('wall', 'person', ...), or None: a cell bumped every time, or believed to be a kind the player cannot walk onto. An unknown cell is not blocked: the route decides."""
+    kind = s.map.believe(s.map.area, at)[0]
+    known = kind not in (*WALK, "unknown")
+    if known or at in (s.map.shown or {}).get("bumped", ()): return kind if known else "wall"
+    return None
+
+
+def beside(s, at):
+    """The cell beside `at` (up, down, left, right) the player reaches over known ground by the cheapest route, the player's own cell included; None when none is reachable."""
+    reach = s.map._search(s.map.area, avoid=(tuple(at),))[1]
+    near = [(reach[n], n) for n in ((at[0] + dx, at[1] + dy) for dx, dy in DELTA.values()) if n in reach]
+    return min(near)[1] if near else None
+
+
+def act_text(k, a):
+    """What a chosen world action did, for the journal: 'go to (3,7)', 'step DOWN 2', 'use facing UP'."""
+    return {"go": f"go to ({a.get('x')},{a.get('y')})", "step": f"step {a.get('dir')} {a.get('n')}", "use": f"use facing {a.get('dir')}"}[k]
+
+
+def act_key(s, k, a):
+    """Which go, step or use this is: the kind, the area and the cell it heads for (go: the map cell; step: where n steps lead; use: the cell faced), so the journal counts each target apart."""
+    mp = s.map; p = tuple(mp.pos)
+    if k == "go" and mp.shown and isinstance(a.get("x"), int) and isinstance(a.get("y"), int): x0, y0 = mp.shown["origin"]; at = (x0 + a["x"], y0 + a["y"])
+    elif k in ("step", "use") and a.get("dir") in DELTA: n = a.get("n", 1) if k == "step" and isinstance(a.get("n"), int) else 1; at = (p[0] + DELTA[a["dir"]][0] * n, p[1] + DELTA[a["dir"]][1] * n)
+    else: at = None
+    return f"{k} {mp.area} {at}"
+
+
+def dead_ends(s):
+    """[(last journal entry, picks)] of the go / step / use targets picked 3 or more times with nothing new in the last 3 (Journal.stuck), most picked first, at most 3."""
+    stuck, picks, last = s.journal.stuck(), s.journal.picks(), {}
+    for e in s.journal.entries:
+        if e.get("key") in stuck and e["key"].split(" ", 1)[0] in ACTS: last[e["key"]] = e
+    return sorted(((e, len(picks[k])) for k, e in last.items()), key=lambda p: -p[1])[:3]
+
+
+def args(s, option, data, loop=True):
+    """'' when a world action's arguments can run here, else why not (sent back to the decider once). Only what cannot run is refused: a cell off the map, bumped every time,
+    or with no known way there, a step into an edge that always bumped, a bad direction or count. A wall believed only from its look is not refused: pressing tests it."""
+    if option.kind not in ACTS: return ""
+    d = data.get("dir")
+    if loop and act_key(s, option.kind, data) in s.journal.stuck(): return f"{act_text(option.kind, data)} was tried 3 or more times with nothing new; pick another target or another option."  # the loop breaker for go / step / use
+    if option.kind in ("step", "use") and d not in DELTA: return 'dir must be UP, DOWN, LEFT or RIGHT.'
+    shown = s.map.shown
+    if option.kind == "step":
+        n = data.get("n")
+        if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 9: return "n must be a number of steps from 1 to 9."
+        ahead = (s.map.pos[0] + DELTA[d][0], s.map.pos[1] + DELTA[d][1])
+        return f"walking {d} from here bumped every time; pick another direction." if shown and ahead in shown["bumped"] else ""  # a wall only believed from its look is tried: a door can look like one
+    if option.kind == "go":
+        x, y = data.get("x"), data.get("y")
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (x, y)): return 'go needs "x" and "y": numbers from the map.'
+        (x0, y0), ((lx, hx), (ly, hy)) = shown["origin"], shown["range"]
+        if not (lx <= x <= hx and ly <= y <= hy): return f"({x},{y}) is off the map: x is {lx} to {hx}, y is {ly} to {hy}."
+        at = (x0 + x, y0 + y); g = shown["glyphs"].get(at)
+        if at == tuple(s.map.pos): return f"you are already at ({x},{y})."
+        if exit_at(shown, at): return ""  # a way-out letter: the walk goes through it
+        if blocked(s, at): return "" if beside(s, at) else f"nothing beside ({x},{y}) is reachable yet."  # a wall, a person: the walk goes beside it (act.to)
+        if s.map.route(at) is None: return f"no known way to ({x},{y}) yet: no floor you can reach touches it. Pick a cell next to floor, or step toward it."
+    return ""
 
 
 def _key(text): return "".join(c for c in text.upper() if c.isalpha())  # OCR noise ("DE? CANCEL" / "??DE? CANCEL") is one row
@@ -226,8 +275,7 @@ def _build(s, skip, wide):
         if s.watch and s.watch.label(s.view.layout) == "move":  # a move menu: each move can also be used round after round
             picks += [("repeat", f"use {p[2]['text']} until the battle ends or something new appears", p[2], "game") for p in picks if p[0] == "pick" and _key(p[2]["text"])]
         measured = [p for p in picks if okey(p[0], p[2], s) not in skip]
-    elif k == "world" and s.map.area:
-        measured, explore, said, rim = _world(s, skip, wide); extra = [CELL] if CELLS and not wide and okey("cell", None, s) not in skip else []
+    elif k == "world" and s.map.area: measured = _actions(s)  # every option here is open each decision: repeats are shown on the journal lines, not left off
     elif k == "picture": measured = [("press", "press A", "A", "measured"), ("press", "press B (back)", "B", "measured")]  # not a place: no cells, no things; B closes it
     else: measured = []
     if k == "world": said = [*said, *([rim] if rim else [])]
@@ -249,15 +297,15 @@ def options(s, wide=False):
         if plan and not todo: s.plan = None
         mine = {okey(t[0], t[2], s) for t in todo}
         def rank(p):
-            i, t = p; k = okey(t[0], t[2], s); got = picks.get(k, [])
-            return (k not in mine, k in stuck, t[0] == "buttons", bool(got) and not got[-1], i)
+            i, t = p; k = okey(t[0], t[2], s); got = [] if t[0] in ACTS else picks.get(k, [])  # the world actions keep their place: one key per area says nothing of where each went
+            return (k not in mine, k in stuck and t[0] not in ACTS, t[0] == "buttons", bool(got) and not got[-1], i)
         items = [t for _, t in sorted(enumerate([*todo, *(t for t in items if okey(t[0], t[2], s) not in mine)]), key=rank)]
         last = [t for t in items if t[0] == "buttons"] + [t for t in items if t[0] == "cell"]  # the grid pick goes after everything (the decider named the corner of the picture 24 times of 24)
         frozen_keys = [("press", f"press {k} (nothing on the screen has changed for {FROZEN} decisions)", k, "measured") for k in FREEZE_KEYS
                        if frozen(s) and k not in {x for e in s.journal.entries[-FROZEN:] for x in e.get("keys", [])} and not any(t[0] == "press" and t[2] == k for t in items)]  # frozen: each button not pressed in FROZEN decisions is an option of its own, first
         items = [*frozen_keys, *(t for t in items if t[0] not in ("buttons", "cell"))][:MAX_OPTIONS - len(last)] + last
         marks = getattr(s, "refused", {})
-        def stopped(t): return next((r["said"] for r in (marks.get((okey(t[0], t[2], s), s.map.area)),) if r), None)
+        def stopped(t): return None if t[0] in ACTS else next((r["said"] for r in (marks.get((okey(t[0], t[2], s), s.map.area)),) if r), None)
         if marks:  # an option the game stopped keeps its place in the listing but goes after every option it did not stop, saying why
             open_, shut = [], []
             for t in items:
@@ -284,6 +332,8 @@ def frozen(s):
 def untested(s):
     """[(kind, text, target, source)] never picked, for the step back: every option here; none left: the nearest places with untested edges; none: back to where the oldest open lead was read."""
     picks, mp = s.journal.picks(), s.map
+    if kind(s) == "world" and mp.area:  # the room view: the step back chooses among the concrete moves code can build here
+        return [o for o in _actions(s) if o[0] in ("exit", "explore") and not picks.get(okey(o[0], o[2], s))]
     near = know.lead_areas(s)  # untested items in the place where an open lead's target stands come first
     here = [(o.kind, o.text, o.target, o.source) for o in options(s, wide=True) if o.kind != "buttons" and not picks.get(okey(o.kind, o.target, s))]
     here.sort(key=lambda t: not (isinstance(t[2], Dest) and t[2].area in near and t[0] in ("thing", "guess", "talk")))
@@ -303,7 +353,7 @@ def untested(s):
 
 def tried(s, o, picks):
     """' (tried 4 times, nothing new the last 3)' for an option picked before; `picks`: journal.picks(cells=True). Ground explored is not something new: 'explored only'."""
-    got = picks.get(okey(o.kind, o.target, s))
+    got = None if o.kind in ACTS else picks.get(okey(o.kind, o.target, s))  # a go or a step is one key per area: the journal lines say where each one went
     if not got: return ""
     m = next((i for i, g in enumerate(reversed(got)) if g[0]), len(got))
     return f" (tried {len(got)} time{'s' * (len(got) > 1)}, " + ("gave something new last time)" if m == 0 else "explored only)" if got[-1][1] else f"nothing new the last {m})" if m > 1 else "nothing new)")
@@ -316,15 +366,28 @@ def turned_lines(s):
     return [f'{COMPASS[e.dir]} exit: turned back ("{" ".join(e.back.split())[:70]}")' for e in es]
 
 
-def card(s, options):
+def world_card(s, options):
+    """A world screen whose options include go / step / use: the card carries the map."""
+    return kind(s) == "world" and s.map.area and any(o.kind in ACTS for o in options)
+
+
+PICTURE_LINE = "The picture is the current screen; each cell is labelled with its x,y on the map below."
+
+
+def card(s, options, seen=False):
     last = s.texts[-1].replace("\n", " / ")[:120] if s.texts else None
     read = s.step - getattr(s, "text_at", s.step)
     picks, plan = s.journal.picks(cells=True), getattr(s, "plan", None)
     tail = ["Options:", *(f"{o.n}. {o.text[:230]}{tried(s, o, picks)}" for o in options)]
     journal = [l[:170] for l in s.journal.lines(6)]
     objs = know.lead_lines(s)
-    where, kn, ppl = know.where(s), know.known(s), know.people(s)
+    world = world_card(s, options)
+    where = (s.map.region() or s.map.areas[s.map.area].name or s.map.area) if world else know.where(s)
+    kn, ppl = [] if world else know.known(s), [] if world else know.people(s)  # a world card shows the map instead: no captions, only what was measured and what the game said
     know_lines, near_line = ["What you know:", *kn] if kn else [], ["Near you: " + "; ".join(ppl)] if ppl else []
+    room = [PICTURE_LINE, s.map.ascii()] if world and seen else [s.map.ascii()] if world else []  # seen: the picture went out with this card (map_grid)
+    plan_note = next((e.get("note") for e in reversed(s.journal.entries) if e.get("note") and e["note"] != "continue"), "") if s.journal.entries else ""  # the intent behind the last move
+    dead = "; ".join(f"{e['option'][:40]} ({n}x)" for e, n in dead_ends(s)) if world else ""
     order = getattr(s, "order", None)
     if order:
         goal, trip = order.option.target, s.map.trip(order.option.target.area)
@@ -332,7 +395,10 @@ def card(s, options):
     while True:
         n = plan and sum(okey(o.kind, o.target, s) in {okey(x[0], x[2], s) for x in plan.items} for o in options)
         head = [f"You are {getattr(s, 'name', '') or 'the player'}.", *([f"The screen has not changed for {FROZEN} decisions. The game may be frozen."] if options and frozen(s) else []), f"Where: {where}.", *([s.status] if s.status and (kind(s) != "menu" or s.layouts.get(s.view.layout) == "battle") else []), f"Goal: {(getattr(s, 'story', '') or s.goal)[:150]}", *([s.quest_line] if getattr(s, "quest_line", "") else []), *([order_line] if order else [])]
-        head += objs + know_lines + near_line
+        head += [f'The game said: "{t[:100]}"' for t in getattr(s, "told", [])[-1:]]  # an instruction with no name in it ("It's time to go!") is still the game talking
+        head += objs + know_lines + near_line + room
+        head += [f"Your last plan: {plan_note[:150]}"] if plan_note else []
+        head += [f"Tried with nothing new: {dead}. Do something else."] if dead else []
         if n: head.append(f"Plan (stepped back): {plan.why} Options 1-{n} are the plan.")
         if journal: head += ["Last decisions:", *journal]
         if last: head.append(f'Last text read {read} decisions ago: "{last}"')
@@ -345,6 +411,112 @@ def card(s, options):
         elif know_lines: know_lines = []
         elif objs: objs = objs[:-1]
         else: return text
+
+
+def skipped_run(entries):
+    """(action text, reason, count) of the action skipped 3 or more times in a row, the most recent such run; else None."""
+    run = []
+    for e in reversed(entries):
+        if e.get("wake") != "skipped" or run and e.get("key") != run[0].get("key"): break
+        run.append(e)
+    if len(run) < 3: return None
+    text, outcome = run[0]["option"], run[0].get("outcome", "")
+    return text, outcome.removeprefix(text + ": "), len(run)
+
+
+def unexplored(mp):
+    """'Unexplored: north 14 (nearest 5 steps), east 3 (nearest 2), south 0, west 0': the untried edges of this place by compass direction (frontier)."""
+    front = mp.frontier(); parts = []
+    for d, word in (("UP", "north"), ("RIGHT", "east"), ("DOWN", "south"), ("LEFT", "west")):
+        g = front.get(d, [])
+        parts.append(f"{word} {len(g)}" + (f" (nearest {round(g[0][0])} step{'s' * (round(g[0][0]) != 1)})" if g else ""))
+    return "Unexplored: " + ", ".join(parts)
+
+
+def _plan_brief(plan):
+    """The plan as the free state shows it: the goal, the doing step with its done-test, the next todo step, and the counts once any step is done or failed."""
+    steps = plan["steps"]
+    now = next((st for st in steps if st["status"] == "doing"), None)
+    start = next((i + 1 for i, st in enumerate(steps) if st["status"] == "doing"), 0)
+    nxt = next((st for st in steps[start:] if st["status"] == "todo"), None)
+    done, failed = sum(st["status"] == "done" for st in steps), sum(st["status"] == "failed" for st in steps)
+    out = [f"Plan: {plan['goal']}"]
+    if now: out.append(f"  > {now['id']} {now['text'][:100]} (done when: {reflect.done_text(now)})")
+    if nxt: out.append(f"  next: {nxt['id']} {nxt['text'][:100]}")
+    if done or failed: out.append(f"  ({done} steps done, {failed} failed)")
+    return out
+
+
+def state(s, seen=False):
+    """The text the list decider reads instead of options (`--free`): where, status, goal, what the game said, leads, the screen (the map and its things on a world
+    screen, the rows on a menu), the last actions, the plan of the last turn and the repeats the code can see. `seen`: the picture went out with it."""
+    k, last = kind(s), s.texts[-1].replace("\n", " / ")[:120] if s.texts else None
+    read = s.step - getattr(s, "text_at", s.step)
+    world = k == "world" and s.map.area
+    if world:  # the place by its name or its measured description, and how often the player has been in it
+        n = sum(1 for _, a in s.map.visits if a == s.map.area)
+        where = s.map.describe(s.map.area, s.map.pos) + (f", visited {n} time{'s' * (n != 1)}" if n else "")
+        circ = s.map.circling()
+        circle = [f"Going in circles: {circ[2]} visits between {s.map.describe(circ[0])} and {s.map.describe(circ[1])} with nothing new."] if circ else []
+    else: where, circle = know.where(s), []
+    fresh = len(s.journal.entries) - s.rolled  # the action lines reflect has not summarised yet: the only ones shown
+    objs, journal = know.lead_lines(s), [l[:100] for l in s.journal.lines(min(8, fresh))] if fresh > 0 else []  # 8 lines of 100 characters; the shrink below keeps 3
+    recalled, s.recalled = s.recalled, []  # the hits of a recall action: shown once
+    news, s.plan_news = s.plan_news, []  # the checks ignored and the steps dropped: shown once
+    plan = reflect.load_plan(s.map.folder)
+    goal = _plan_brief(plan) if plan["steps"] else [f"Goal: {(getattr(s, 'story', '') or s.goal)[:150]}"]  # the plan replaces the goal once reflect has written one
+    plan_note = next((e["note"] for e in reversed(s.journal.entries) if e.get("note") and e["note"] != "continue"), "")
+    dry = s.journal.dry()
+    repeats = [f"Your last {dry} actions gave nothing new."] if dry >= 3 else []
+    skipped = skipped_run(s.journal.entries)
+    if skipped: repeats.append(f"{skipped[0]} was skipped {skipped[2]} times: {skipped[1]}")
+    if world:
+        room = [PICTURE_LINE] if seen else []
+        room += [s.map.ascii(now=s.step), unexplored(s.map)]
+        seen_ways = s.map.areas[s.map.area].seen_exits  # the eyes' look at this place: (x, y, what) in the map's numbers (anchored, so they keep)
+        room += ["Ways out the eyes saw: " + "; ".join(f"({x},{y}) {what}" for x, y, what in seen_ways)] if seen_ways else []
+        ax, ay = s.map.shown["origin"]
+        cells = {s.map._cell(c, r) for c in range(COLS) for r in range(ROWS)}  # the map numbers: cell minus origin
+        things = [f"{t.kind if t.kind in LABELLED else 'unknown'} at ({t.pos[0] - ax},{t.pos[1] - ay})" + (" (guess)" if t.source == "guess" and t.kind in LABELLED else "")
+                  for t in s.map.things() if tuple(t.pos) in cells and t.source != "rare"]  # tracks and labelled cells only: an odd-looking cell is a '*' on the map, a sprite named 'wall' is unknown
+        room += ["Things on screen:", *things] if things else []
+    elif k == "menu":
+        room = ["Menu rows:", *(f'  "{text}"' + (" (cursor)" if cur else "") for _, _, text, cur in menu(s)[1])]
+    else: room = []
+
+    def text(journal, objs):
+        head = [f"You are {getattr(s, 'name', '') or 'the player'}.", f"Where: {where}.", *circle, *([s.status] if s.status and (k != "menu" or s.layouts.get(s.view.layout) == "battle") else []),
+                *goal, *([s.quest_line] if getattr(s, "quest_line", "") else [])]
+        head += [f'The game said: "{t[:100]}"' for t in getattr(s, "told", [])[-1:]]
+        head += objs + room + (["Last actions:", *journal] if journal else [])
+        head += ["Recalled:", *recalled] if recalled else []
+        head += [f"Your plan last turn: {plan_note[:150]}"] if plan_note else []
+        head += news + repeats
+        if last: head.append(f'Last text read {read} decisions ago: "{last}"')
+        head += turned_lines(s)
+        return "\n".join(head)
+
+    out = text(journal, objs)
+    while len(out) > STATE_CAP:  # per section, not one global cut: the map is never cut; recent lines shrink to 3 first, then the leads to 1
+        if len(journal) > 3: journal = journal[1:]
+        elif len(objs) > 1: objs = objs[:-1]
+        else: break
+        out = text(journal, objs)
+    return out
+
+
+def map_grid(frame, mp, k=3):
+    """The frame enlarged `k` times with every cell labelled by its x,y on the area's map: the numbers `Map.ascii` prints. `grid` when the map has not been drawn."""
+    if mp.shown is None: return grid(frame, k)
+    ax, ay = mp.shown["origin"]
+    img = frame.convert("RGB").resize((frame.width * k, frame.height * k)); draw = ImageDraw.Draw(img)
+    for c in range(COLS):
+        for r in range(ROWS):
+            x, y = mp._cell(c, r)
+            x0, y0, label = c * 16 * k, r * 16 * k, f"{x - ax},{y - ay}"
+            draw.rectangle((x0, y0, x0 + 16 * k, y0 + 16 * k), outline=(160, 160, 160))
+            draw.rectangle(draw.textbbox((x0 + 1, y0 + 1), label), fill="white"); draw.text((x0 + 1, y0 + 1), label, fill=(200, 0, 0))  # dark red on a white tag: legible on the Game Boy's white ground and dark walls alike
+    return img
 
 
 def target(o, s):

@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent.memory import Memory
 from PIL import Image
 
-FRAME = re.compile(r"\d{6}(_after\.png|_motion\.gif|\.png)")
+FRAME = re.compile(r"\d{6}\.png")
 STREAM_CHUNK = 4 << 20
 LIVE_FILE, LIVE_TEMP = "live-frame.bin", ".live-frame.tmp"
 LIVE_HEADER_MAX, LIVE_PNG_MAX, LIVE_MAX = 4096, 256 << 10, 4 + (4096) + (256 << 10)
@@ -148,7 +148,7 @@ class RunState:
         self._tail()
         try: self.notebook = json.loads((self.run / "memory" / "notebook.json").read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError): pass  # rewritten mid-run; keep last good copy
-        trace, calls = self.run / "trace.jsonl", self.run / "calls.jsonl"
+        calls = self.run / "calls.jsonl"
         # re-reads all memory jsonl per poll; switch to an offset tail if polls get slow on long runs.
         mem = Memory(self.run / "memory") if (self.run / "memory").exists() else None
         age = max(0.0, (time.monotonic() - header["captured_monotonic"]) * 1000) if header else None
@@ -177,7 +177,7 @@ class RunState:
         return out
 
     def _pending(self) -> dict | None:
-        """live.json: the step the agent has decided but not finished acting on (agent/loop.py Loop._live)."""
+        """live.json: the step a runner has decided but not finished acting on, if it writes one (player/ does not)."""
         try: return json.loads((self.run / "live.json").read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError): return None
 
@@ -263,7 +263,7 @@ def handler(follow: Follow):
                     ("X-Frame-Seq", str(header["frame_seq"])), ("X-Captured-Monotonic", str(header["captured_monotonic"])),
                     ("X-Frame-Age-Ms", str(age))))
             if url.path.startswith("/frames/") and (data := follow.current().frame(url.path[8:])) is not None:
-                return self._send(200, data, "image/gif" if url.path.endswith(".gif") else "image/png")
+                return self._send(200, data, "image/png")
             self._send(404, b"not found", "text/plain")
     return Handler
 
@@ -289,6 +289,7 @@ h3 span{font-weight:normal;font-size:10px}
 .out:before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--fg)}
 .out .k{font-size:10px;color:var(--muted);font-weight:bold}.out .big{font-size:16px;font-weight:bold;margin:2px 0;word-break:break-word}
 .kv{display:grid;grid-template-columns:84px minmax(0,1fr);overflow-wrap:anywhere;gap:3px 10px;align-content:start;margin-top:10px}.kv .k{color:var(--muted);text-transform:uppercase;font-size:10px;padding-top:1px}
+.kv .cardtxt{grid-column:1/-1;margin:0;white-space:pre-wrap;font:inherit;font-size:11px;max-height:340px;overflow:auto}
 .kv .g{grid-column:1/-1;margin-top:8px;padding-bottom:2px;border-bottom:1px solid var(--subtle);color:var(--muted);font-size:10px;font-weight:bold;letter-spacing:.06em}.kv .g:first-child{margin-top:0}
 .stage{display:flex}.stage>*{flex:1;min-width:0;min-height:0;height:100%}.stage [hidden]{display:none}
 #controls{display:grid;grid-template-columns:1fr 1fr;gap:4px 18px}.ctl{display:grid;grid-template-columns:58px 1fr 18px;gap:8px;align-items:center}
@@ -299,7 +300,7 @@ h3 span{font-weight:normal;font-size:10px}
 .v-surprise{text-decoration:underline}.v-fail,.v-failed{color:var(--fg);font-weight:bold}
 #goals div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);padding:1px 0}#goals .focus{color:var(--fg);font-weight:bold}#goals .done{text-decoration:line-through}
 button,select{background:var(--panel);color:var(--fg);border:1px solid var(--dim);padding:2px 8px;font:inherit;font-size:10px}
-#after{width:64px}#overlay{width:92px}
+#overlay{width:92px}
 canvas{display:block;width:100%;background:var(--bg);border:1px solid var(--dim)}
 #edges div{color:var(--muted);border-bottom:1px solid var(--subtle);padding:2px 0}
 footer{display:flex;justify-content:space-between;border-top:1px solid var(--fg);padding:10px 18px;color:var(--muted);font-size:10px}
@@ -309,7 +310,7 @@ footer{display:flex;justify-content:space-between;border-top:1px solid var(--fg)
 <button id="follow">FOLLOW LIVE</button><span id="badge" class="badge"><i></i><span>IDLE</span></span></header>
 <main>
 <!-- row-major 3x2 grid: top-row panels share one bottom seam -->
-<section class="grow"><h3>FRAME <span><button id="after">LIVE</button> <button id="overlay">OVERLAY OFF</button></span></h3><div class="stage"><canvas id="live" width="160" height="144"></canvas><img id="frame" alt="" hidden><canvas id="lens" hidden></canvas></div></section>
+<section class="grow"><h3>FRAME <span><button id="overlay">OVERLAY OFF</button></span></h3><div class="stage"><canvas id="live" width="160" height="144"></canvas><canvas id="lens" hidden></canvas></div></section>
 <section class="grow"><div id="card" class="out"><div class="k">MODEL OUTPUT</div><div class="big">WAITING FOR TRACE</div><div class="muted">start scripts/run_agent.py on this run</div></div><div id="detail" class="kv"></div></section>
 <section class="grow"><h3>MAP <select id="place"></select></h3><canvas id="map"></canvas></section>
 <div class="col"><section><h3>CONTROLS <span id="ckind"></span></h3><div id="controls"></div></section>
@@ -322,8 +323,6 @@ footer{display:flex;justify-content:space-between;border-top:1px solid var(--fg)
 const $=id=>document.getElementById(id), rows=[], esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const PAD=["UP","DOWN","LEFT","RIGHT","A","B","START","SELECT"], DIR={UP:"↑",DOWN:"↓",LEFT:"←",RIGHT:"→"};
 let pinned=null, chosenPlace=null, last={};
-// LIVE: newest current source frame; MOTION: the step's presses frame by frame (run_agent.py)
-const VIEWS=["LIVE","BEFORE","AFTER","MOTION"]; let after=0; const setView=v=>{after=v; $("after").textContent=VIEWS[v]; render()}; $("after").onclick=()=>setView((after+1)%4);
 let overlay=false; $("overlay").onclick=()=>{overlay=!overlay; $("overlay").textContent=overlay?"OVERLAY ON":"OVERLAY OFF"; render()};
 let frameEpoch=0, frameAbort=null, frameConnected=false, displayedSeq=-1, visible=true, frameBusy=false, frameWake=false;
 function resetFrames(){frameEpoch++; if(frameAbort) frameAbort.abort(); frameAbort=null; frameConnected=false; displayedSeq=-1; $("live").dataset.frameSeq=""; $("live").dataset.capturedMonotonic=""; $("live").getContext("2d").clearRect(0,0,160,144)}
@@ -370,27 +369,25 @@ function render(){
   const r=sel(), live=rows[rows.length-1];
   $("run").textContent=last.run||""; $("badge").className="badge"+(last.live?" live":""); $("badge").lastChild.textContent=last.live?"LIVE":"IDLE";
   $("fstat").textContent=live?`STEP ${String(live.step).padStart(5,"0")} / ${label(live.place).toUpperCase()}`:"STEP —"; $("fcalls").textContent=`${last.calls||0} MODEL CALLS`;
-  $("live").hidden=overlay||after!==0; $("frame").hidden=overlay||after===0; $("lens").hidden=!overlay;
-  if(r){ const src="/"+(after===3&&r.frame?r.frame.replace(".png","_motion.gif"):after===2&&r.after?r.after:r.frame); if(after&&!$("frame").src.endsWith(src)) $("frame").src=src;
-    const c=r.choice||{}, sk=r.skill||{}, p=r.plan, o=r.outcome||{}, a=r.act||{}, pr=r.pred||{}, j=v=>v==null?"":typeof v==="object"?JSON.stringify(v):String(v);
-    const ents=r.entities||[];
-    const groups=[  // only what the vision and act calls returned, plus the outcome and any replan
-      ["VISION",[["screen",r.screen+(r.perception_reused?" (cached look)":"")],["things",ents.map(e=>String(e.kind).toLowerCase()==="player"?"you":e.name||e.kind).join(", ")]]],
-      ["ACT",[["place",a.place],["action",j(a.action)],["typed",c.text],["expects",pr.effect],["notebook",a.ops?`${a.ops} edit${a.ops>1?"s":""}`:""],["why",c.why||a.why]]],
-      ["RESULT",[["saw",(o.effects||[]).join(", ")],["verdict",r.verdict],["moved to",r.next_place&&r.next_place!==r.place?label(r.next_place):""]]],
-      ["REPLAN",p?[["focus",p.focus],["why",p.why]]:[]]];
-    $("card").innerHTML=`<div class="k">MODEL OUTPUT</div><div class="big">${esc(`${c.verb||"wait"} ${c.target||""}`.toUpperCase())}</div>
-      <div class="muted">${r.pending?`ACTING...  /  ${esc(r.screen)}`:`${esc(String(r.verdict||"").toUpperCase())}  /  ${esc(r.screen)}  /  ${r.calls} CALLS  /  ${r.ms} MS`}</div>`;
-    $("detail").innerHTML=groups.map(([g,kv])=>{kv=kv.filter(([,v])=>v!==""&&v!=null);return kv.length?`<div class="g">${g}</div>`+kv.map(([k,v])=>`<div class="k">${esc(k)}</div><div>${esc(v)}</div>`).join(""):""}).join("");
+  $("live").hidden=overlay; $("lens").hidden=!overlay;
+  if(r){
+    const c=r.choice||{}, o=r.outcome||{}, wake=r.verdict||o.wake||"";
+    const dc=((last.call_rows||{})[r.step]||[]).filter(x=>x.role==="decide"), lc=dc[dc.length-1];  // the card the decider saw on this step and what it answered (the last try, after any refusal)
+    const acts=(r.actions||[]).map(a=>`${a.do} ${Object.values(a.args||{}).flat().join(" ")} -> ${a.wake}`.replace(/  +/g," ")).join("; ");  // --free: each action of the list and what it woke on
+    const groups=[["DECISION",[["did",c.text],["actions",acts],["why",c.why]]],["RESULT",[["saw",(o.effects||[]).join(", ")],["wake",wake]]]];
+    $("card").innerHTML=`<div class="k">MODEL OUTPUT</div><div class="big">${esc(String(c.text||`${c.verb||"wait"} ${c.target||""}`).toUpperCase())}</div>
+      <div class="muted">${r.pending?`ACTING...  /  ${esc(r.screen)}`:`${esc(String(wake).toUpperCase())}  /  ${esc(r.screen)}  /  ${r.calls} CALLS  /  ${r.ms} MS`}</div>`;
+    $("detail").innerHTML=groups.map(([g,kv])=>{kv=kv.filter(([,v])=>v!==""&&v!=null);return kv.length?`<div class="g">${g}</div>`+kv.map(([k,v])=>`<div class="k">${esc(k)}</div><div>${esc(v)}</div>`).join(""):""}).join("")
+      +(lc?`<div class="g">CARD SENT${dc.length>1?` (try ${dc.length})`:""}</div><pre class="cardtxt">${esc(lc.user||"")}</pre><div class="g">REPLY</div><pre class="cardtxt">${esc(typeof lc.response==="string"?lc.response:JSON.stringify(lc.response))}</pre>`:"");
     lens(r);
     const [keys,kind]=keysOf(r), n=k=>keys.filter(x=>x===k).length, most=Math.max(1,...PAD.map(n)); $("ckind").textContent=`${keys.length} ${kind}`;
     $("controls").innerHTML=PAD.map(k=>`<div class="ctl ${n(k)?"on":""}"><span>${n(k)?"> ":"  "}${k}</span><div class="bar"><i style="width:${100*n(k)/most}%"></i></div><span>${n(k)}</span></div>`).join("");}
   $("fcount").textContent=rows.length+" STEPS";
   const pend=pending(), pc=(pend&&pend.choice)||{};
-  $("feed").innerHTML=(pend?`<div class="${r===pend||r&&r.pending?"sel":""}">${r&&r.pending?">":" "} ${String(pend.step).padStart(4,"0")}  ${esc(label(pend.place))}  ${esc(pc.verb||"")} ${esc(pc.target||"")} -> acting...</div>`:"")+rows.slice(-300).reverse().map(x=>{const c=x.choice||{};return `<div data-s="${x.step}" class="${x.step===(r&&r.step)?"sel":""}">${x.step===(r&&r.step)?">":" "} ${String(x.step).padStart(4,"0")}  ${esc(label(x.place))}  ${esc(c.verb||"")} ${esc(c.target||"")} -> <span class="v-${esc(x.verdict)}">${esc(x.verdict)}</span>${x.plan?"  [REPLAN]":""}</div>`}).join("");
+  $("feed").innerHTML=(pend?`<div class="${r===pend||r&&r.pending?"sel":""}">${r&&r.pending?">":" "} ${String(pend.step).padStart(4,"0")}  ${esc(label(pend.place))}  ${esc(pc.verb||"")} ${esc(pc.target||"")} -> acting...</div>`:"")+rows.slice(-300).reverse().map(x=>{const c=x.choice||{};return `<div data-s="${x.step}" class="${x.step===(r&&r.step)?"sel":""}">${x.step===(r&&r.step)?">":" "} ${String(x.step).padStart(4,"0")}  ${esc(label(x.place))}  ${esc(c.text||`${c.verb||""} ${c.target||""}`)} -> <span class="v-${esc(x.verdict||(x.outcome||{}).wake)}">${esc(x.verdict||(x.outcome||{}).wake||"")}</span></div>`}).join("");
   goals(); map(r&&r.pending?rows[rows.length-1]:r);  // the pending step has no tile until it lands
 }
-$("feed").onclick=e=>{const d=e.target.closest("[data-s]"); if(d){pinned=+d.dataset.s; chosenPlace=null; after===0?setView(1):render();}};  // a pinned step shows its own frames, not the live stream
+$("feed").onclick=e=>{const d=e.target.closest("[data-s]"); if(d){pinned=+d.dataset.s; chosenPlace=null; render();}};
 const img=new Image(); img.onload=()=>lens(sel());
 function lens(r){ // the perception layer over a small copy of the frame: detected entities, the self box, the player fix
   const cv=$("lens"), ctx=cv.getContext("2d"); if(cv.width!==cv.clientWidth||cv.height!==cv.clientHeight){cv.width=cv.clientWidth;cv.height=cv.clientHeight}
@@ -455,8 +452,9 @@ poll();
 
 def main(argv=None):
     ap = argparse.ArgumentParser(); ap.add_argument("--run", type=Path); ap.add_argument("--runs", type=Path, default=Path(__file__).resolve().parents[1] / "runs"); ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1", help="address to listen on; 0.0.0.0 inside Docker so the host can reach it")
     ap.add_argument("--no-browser", action="store_true"); a = ap.parse_args(argv)
-    server = ThreadingHTTPServer(("127.0.0.1", a.port), handler(Follow(a.run, a.runs)))
+    server = ThreadingHTTPServer((a.host, a.port), handler(Follow(a.run, a.runs)))
     url = f"http://127.0.0.1:{a.port}/"; print(f"watching {a.run or f'newest run in {a.runs}'} at {url}", flush=True)
     if not a.no_browser: webbrowser.open(url)
     try: server.serve_forever()

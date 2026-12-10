@@ -74,7 +74,6 @@ class PyBoyEnv:
     """Deterministic headless environment for tests, evaluations and replay."""
 
     name: str
-    pointer = False
     frame_sink: Callable[[Image.Image], None] | None = None  # sees every emulated frame (live viewer); never feeds back into the game
 
     def __init__(self, rom: str | None = None, *, state: str | None = None, name: str = "pokemon_red") -> None:
@@ -111,8 +110,6 @@ class PyBoyEnv:
             if on_frame: on_frame(image)
             if self.frame_sink: self.frame_sink(image)
 
-    def click(self, at: list[float]) -> None:
-        raise NotImplementedError("PyBoy has no pointer input")
     def tick(self, frames: int = 1) -> None:
         if not self.frame_sink and not self._listeners: return self.pyboy.tick(frames)
         for _ in range(frames): self._tick()
@@ -139,7 +136,6 @@ class _Command:
 
 class _LivePyBoyEnv:
     name: str
-    pointer = False
 
     def __init__(self, host: LivePyBoyHost) -> None:
         self._host = host
@@ -147,7 +143,6 @@ class _LivePyBoyEnv:
 
     def inputs(self) -> tuple[str, ...]: return _INPUTS
     def listen(self, fn): self._host.listen(fn)
-    def click(self, at: list[float]) -> None: raise NotImplementedError("PyBoy has no pointer input")
 
     def snapshot(self) -> FrameSnapshot:
         with self._host._condition:

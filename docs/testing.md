@@ -1,6 +1,6 @@
 # Testing
 
-The suite is `tests/agent/` plus `tests/player/`, about 240 tests. It runs in under a minute on 12 cores with `-n auto`, it is hermetic (no network, no model, no ROM needed), and it covers `agent/`, `player/` and `bench/`. CI (`.github/workflows/tests.yml`) runs it on Linux and Windows for every PR.
+The suite is `tests/agent/` plus `tests/player/`, about 450 tests. It runs in under a minute on 12 cores with `-n auto`, it is hermetic (no network, no model, no ROM needed), and it covers `agent/`, `player/` and `bench/`. CI (`.github/workflows/tests.yml`) runs it on Linux and Windows for every PR.
 
 ## Running
 
@@ -43,4 +43,4 @@ Run `pytest -ra` to see what skipped and why.
 
 - When production code is deleted, delete its tests too. A test whose only caller is the code under test keeps dead code alive.
 - A test that skips everywhere, on CI and on every developer machine, is dead. Delete it or make its fixture reproducible.
-- The manual tools `scripts/check_*.py`, `eval_frames.py` and `make_fixture.py` have no tests. They are diagnostics that run against local `runs/` data, and are not part of the product.
+- The manual tools `scripts/check_cards.py`, `lab_freeze.py`, `putback_check.py`, `quest_events.py` and `see_test.py` have no tests. They are diagnostics that run against local `runs/` data, and are not part of the product.

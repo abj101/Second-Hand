@@ -3,11 +3,11 @@ from types import SimpleNamespace
 
 from PIL import Image
 
-from player import act, card, run, senses, watch
+from player import act, card, senses, watch
 from player.letters import Letters
 from player.watch import Reading, Watchers
 from tests.agent.fakes import StubModel
-from tests.player.screens import Script, glyph_rows, letters as table, sensed, view
+from tests.player.screens import Script, glyph_rows, sensed, view
 
 FIX = Path(__file__).parent / "fixtures"
 MAIN, MOVES = (Image.open(FIX / n).convert("RGB") for n in ("battle_main.png", "battle_moves.png"))

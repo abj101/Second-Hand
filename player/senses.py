@@ -59,6 +59,7 @@ def layout(frame):
 class View:
     cells: list; glyphs: list; layout: str
     pos: tuple; area_cut: bool  # area_cut: a blank screen was crossed since the last view
+    walked: bool = False  # the screen scrolled before that blank: the world was walked into it (a door, or a scripted walk), not a menu opening a picture
 
 
 class Senses:
@@ -69,12 +70,13 @@ class Senses:
     def listen(self, frame, seq): self.odometer(frame, seq)
 
     def view(self, frame):
-        cut = False
+        cut = walked = scrolled = False
         for part in self.odometer.take():
-            if part["cut"] == "blank": cut, self.px = True, [0, 0]; continue  # moves before the black screen belong to the old area
+            scrolled |= bool(part["moves"])  # a fade's half-lit frames close a "jump" part first: the walk can sit in an earlier part than the blank
+            if part["cut"] == "blank": cut, walked, scrolled, self.px = True, scrolled, False, [0, 0]; continue  # moves before the black screen belong to the old area
             for move in part["moves"]: self.px[0] += move[1]; self.px[1] += move[2]
         pos = tuple(-round(v / self.tile_px) for v in self.px)  # the picture scrolls against the walk
-        return View(cells(frame), glyphs(frame), layout(frame), pos, cut)
+        return View(cells(frame), glyphs(frame), layout(frame), pos, cut, cut and walked)
 
 
 # ---- scoring against RAM (python -m player.senses score [--corpus | RUN ...]) ----

@@ -21,6 +21,7 @@ benchmarks/infinite_mario/.cache/
 *.nds
 *.gba
 *.gb
+*.gbc
 *.nes
 *.cia
 *.3ds
@@ -55,6 +56,7 @@ node_modules/
 Thumbs.db
 .idea/
 .vscode/
+
 
 
 # Local scratch (audits, crops, preflight dumps, operator collect logs)

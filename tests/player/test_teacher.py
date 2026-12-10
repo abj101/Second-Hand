@@ -35,6 +35,13 @@ def test_teacher_answers_are_plain_values_for_the_caller_to_store_as_guesses():
     assert [kwargs["role"] for _, kwargs in model.seen] == ["read_text", "label_layout"]
 
 
+def test_kinds_keeps_only_the_listed_cells_and_the_kinds_the_game_can_hold():
+    model = RecordingModel([reply({"items": [{"cell": "3,4", "kind": "object"}, {"cell": "9,9", "kind": "person"}, {"cell": "5,5", "kind": "cake"}, {"cell": "6,6", "kind": "sign"}]})])
+    assert teacher.kinds(model, Image.new("RGB", (160, 144)), ["3,4", "5,5", "6,6"]) == {"3,4": "object", "6,6": "sign"}
+    assert model.seen[0][1]["role"] == "kinds"
+    assert teacher.kinds(RecordingModel([reply(None)]), Image.new("RGB", (160, 144)), ["3,4"]) == {}
+
+
 def test_a_malformed_reply_gives_an_empty_answer_not_an_error():
     frame = Image.new("RGB", (160, 144))
     model = RecordingModel([
@@ -57,3 +64,20 @@ def test_read_text_carries_the_200_token_cap_and_fill_blank_sends_no_image():
     assert kwargs["role"] == "fill_blank" and not (args[2] if len(args) > 2 else kwargs.get("images")) and "_ET_ GO" in args[1]
     assert teacher.fill_blank(model, "_ET_", 2) == []  # wrong count
     assert teacher.fill_blank(model, "_ET_", 2) == []  # an answer longer than 2 characters
+
+
+def test_place_keeps_a_valid_reply_and_drops_the_bad_exits_and_an_unknown_kind_is_other():
+    model = RecordingModel([reply({"kind": "indoors", "looks_like": "one two three four five six seven eight nine ten eleven twelve thirteen",
+                                   "exits": [{"x": 3, "y": 4, "what": "stairs down to the basement"}, {"x": True, "y": 1, "what": "door"}, {"x": 2, "what": "gap"},
+                                             {"x": 5, "y": 6, "what": 7}, "junk"]}),
+                            reply({"kind": "cave", "looks_like": "", "exits": [{"x": 1, "y": 1, "what": "door"}] * 7})])
+    got = teacher.place(model, Image.new("RGB", (480, 432)), "Pokémon Red")
+    assert got == {"kind": "indoors", "looks_like": "one two three four five six seven eight nine ten eleven twelve",
+                   "exits": [{"x": 3, "y": 4, "what": "stairs down to the"}, {"x": 5, "y": 6, "what": ""}]}
+    assert model.seen[0][1]["role"] == "place" and model.seen[0][0][0].startswith("The game is Pokémon Red. You look at one Game Boy screen.")
+    capped = teacher.place(model, Image.new("RGB", (480, 432)))
+    assert capped["kind"] == "other" and len(capped["exits"]) == 6 and not model.seen[1][0][0].startswith("The game is")
+
+
+def test_place_gives_none_when_there_is_no_dict_reply():
+    assert teacher.place(RecordingModel([reply(None)]), Image.new("RGB", (480, 432))) is None

@@ -30,39 +30,8 @@ def test_the_status_line_is_left_off_a_menu_screen(tmp_path):
     assert "HP 5" not in card.card(s, card.options(s))
 
 
-def test_an_edge_that_opened_a_menu_names_its_rows_and_survives_a_save_and_load(tmp_path):
-    s = sensed(tmp_path)
-    e = s.map.edge(s.map.area, (1, 0), "RIGHT"); e.tally["blocked"] += 1; e.asked["text"] += 1; e.opens = ["WITHDRAW", "DEPOSIT"]; e.again, e.read_at = 1, 7
-    text = [o.text for o in card.options(s) if o.kind == "talk"]
-    assert len(text) == 1 and "open the menu facing" in text[0] and "WITHDRAW, DEPOSIT" in text[0]
-    s.map.save(); m = Map.load(s.map.folder, folder=tmp_path / "again", looks=s.looks)
-    assert (m.edges[(s.map.area, (1, 0), "RIGHT")].opens, m.edges[(s.map.area, (1, 0), "RIGHT")].again, m.edges[(s.map.area, (1, 0), "RIGHT")].read_at) == (["WITHDRAW", "DEPOSIT"], 1, 7)
-
-
 def _read(s, at, d, n, again):
     e = s.map.edge(s.map.area, at, d); e.tally["blocked"] += 1; e.asked["text"] += n; e.again = again; e.said = "SAME"; return e
-
-
-def test_sources_read_again_with_identical_text_fold_into_one_line_and_a_lead_source_keeps_its_own(tmp_path):
-    s = sensed(tmp_path)
-    for at in ((1, 0), (-1, 0), (0, 1)): _read(s, at, "RIGHT" if at[0] == 1 else "LEFT" if at[0] else "DOWN", 3, 2)
-    talk = [o.text for o in card.options(s) if o.kind == "talk"]
-    assert [t for t in talk if "re-read something already read here (3 places)" in t] and not [t for t in talk if "pressing A there showed" in t]
-    s.objectives = [{"id": "L1", "status": "open", "quote": "q", "where": {"area": s.map.area, "pos": [1, 0], "facing": "RIGHT"}}]
-    talk = [o.text for o in card.options(s) if o.kind == "talk"]
-    assert any("pressing A there showed" in t for t in talk) and any("(2 places)" in t for t in talk)
-
-
-def test_identical_re_reads_do_not_count_in_the_n_of_m(tmp_path):
-    s = sensed(tmp_path); _read(s, (1, 0), "RIGHT", 3, 1); _read(s, (-1, 0), "LEFT", 1, 0)
-    assert any("1 of 1" not in t and "2 of 2" in t for t in [o.text for o in card.options(s) if o.kind == "talk"])
-
-
-def test_explore_says_how_many_are_left_and_is_not_offered_with_none(tmp_path, monkeypatch):
-    s = sensed(tmp_path)
-    assert any("unknown cells left)" in o.text for o in card.options(s) if o.kind == "explore")
-    monkeypatch.setattr(s.map, "untried", lambda *a, **k: [])
-    assert not [o for o in card.options(s) if o.kind == "explore"]
 
 
 def test_the_reviewer_asks_for_an_instruction_goal_not_a_report(monkeypatch):
@@ -95,3 +64,10 @@ def test_the_boot_scenario_succeeds_on_the_first_loaded_map_and_the_bedroom_on_l
     from bench.scenarios import BY_ID, succeeded
     assert not succeeded({"map": 38, "map_h": 0}, BY_ID["s0_boot"].success) and succeeded({"map": 38, "map_h": 4}, BY_ID["s0_boot"].success)
     assert not succeeded({"map": 38}, BY_ID["s1_bedroom"].success) and succeeded({"map": 37}, BY_ID["s1_bedroom"].success)
+
+
+def test_an_edge_that_opened_a_menu_keeps_its_rows_through_a_save_and_load(tmp_path):
+    s = sensed(tmp_path)
+    e = s.map.edge(s.map.area, (1, 0), "RIGHT"); e.tally["blocked"] += 1; e.asked["text"] += 1; e.opens = ["WITHDRAW", "DEPOSIT"]; e.again, e.read_at = 1, 7
+    s.map.save(); m = Map.load(s.map.folder, folder=tmp_path / "again", looks=s.looks)
+    assert (m.edges[(s.map.area, (1, 0), "RIGHT")].opens, m.edges[(s.map.area, (1, 0), "RIGHT")].again, m.edges[(s.map.area, (1, 0), "RIGHT")].read_at) == (["WITHDRAW", "DEPOSIT"], 1, 7)

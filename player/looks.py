@@ -41,7 +41,7 @@ class LookTable(Looks):
         label = row.get("label", "")
         if label == "same": return  # looks are never grouped
         head, sep, outcome = label.partition(":")
-        if head == "kind" and row.get("source") == "guess": return  # an old eye's guess: no guessed kind names anything any more
+        if head == "kind" and row.get("source") == "guess" and not row.get("asked"): return  # an old eye's guess: no guessed kind names anything any more (the teacher's answers carry `asked`)
         old = self.rows.get(row["id"]); self.rows[row["id"]] = row; self.version += 1
         if head in ACTIONS and sep:  # direction rows: last wins, so the count moves by the n difference
             table, key = (self.pairs, (row["under"], row["look"], head)) if "under" in row else (self.by_run, (row["look"], head))
@@ -83,6 +83,10 @@ class LookTable(Looks):
     def _pooled(self, look, action, under=None):
         return sum(self._by(look, action, under).values(), Counter())
 
+    def led_out(self, look, action):
+        """Presses of `action` toward `look` that cut, over every run: a look that led out of a place before (a door mat's black edge) may lead out again."""
+        return self._pooled(look, action)["cut"]
+
     def counts(self, look, action, under=None):
         """This run's outcomes once they total min_trials; until then everything every run recorded."""
         mine = +self._by(look, action, under).get(self.run, Counter())
@@ -102,6 +106,11 @@ class LookTable(Looks):
         wall/floor fact rows that walking and bumping wrote (those are blocked and moved counts under another name)."""
         rows = [r for r in self.kinds.get(look, []) if r["label"].startswith("kind:")] if teacher else self.kinds.get(look, [])
         return (rows[-1]["label"].removeprefix("kind:"), rows[-1].get("source", "measured")) if rows else None
+
+    def name_kind(self, look, kind, *, place, cell, step):
+        """The teacher's answer for a look: a `kind:` row, source guess, flagged `asked` so it survives a reload. The newest kind row wins in `label`."""
+        return self._append({"id": f"{look}|{self.run}|kind:{kind}|asked", "look": look, "label": f"kind:{kind}", "source": "guess", "asked": True, "run": self.run,
+                             "place": place, "cell": list(cell), "step": step})
 
     def tested(self, look):
         """Has this run pressed a direction toward a cell with this look? A look only an old guess named is not tested."""
