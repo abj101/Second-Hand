@@ -27,12 +27,6 @@ def add(s, text, step):
     with (Path(s.map.folder) / FILE).open("a", encoding="utf-8") as f: f.write(json.dumps(row(s, text, step), ensure_ascii=False) + "\n")
 
 
-def save(folder, rows):
-    """Rewrites the whole file: reflect's curation (merged, dropped, corrected notes)."""
-    Path(folder).mkdir(parents=True, exist_ok=True)
-    (Path(folder) / FILE).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
-
-
 def ranked(s, rows):
     """Every note in the order the state shows it, each once: this place's (newest first), then those sharing a word with a person or thing seen here, then the rest newest first."""
     here = {w for r in (s.records.recs.values() if s.records else ()) if r.spot and r.spot[0] == s.map.area for n in r.names for w in words(n)}

@@ -46,6 +46,14 @@ class Journal:
         idle, same = (Counter(e["key"] for e in self.entries if e.get("key") and e.get(f) and not e.get("cont")) for f in ("idle", "nochange"))
         return {k for k, p in self.picks().items() if len(p) >= 3 and not any(p[-3:])} | {k for k, c in idle.items() if c >= 2} | {k for k, c in same.items() if c >= 3}
 
+    def repeats(self, last=40, least=3):
+        """[(action, times, last outcome)] of the actions in the last `last` entries that ran `least` or more times and never gave anything new, most first: measured, for the planner."""
+        runs = {}
+        for e in self.entries[-last:]:
+            if "wake" in e: runs.setdefault(e["option"], []).append(e)
+        out = [(o, len(es), es[-1].get("outcome", "")) for o, es in runs.items() if len(es) >= least and not any(e.get("new") for e in es)]
+        return sorted(out, key=lambda r: -r[1])
+
     def dry(self):
         """Decisions since the last one that added something new."""
         return next((i for i, e in enumerate(reversed(self.entries)) if e.get("new")), len(self.entries))

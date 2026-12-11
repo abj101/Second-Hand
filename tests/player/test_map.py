@@ -3,6 +3,7 @@ import json
 from collections import Counter
 
 from bench.executor import DELTA
+from PIL import Image
 
 from player.looks import LookTable
 from player.map import Map
@@ -438,13 +439,13 @@ def test_a_track_the_player_walks_onto_loses_its_label_and_its_track(tmp_path):
     assert m.pos == (2, 0) and "t1" not in m.tracked and "t1" not in m.track_kind
 
 
-def test_a_tracked_guessed_person_is_drawn_p_question_mark_and_a_bare_p_once_confirmed(tmp_path):
+def test_a_tracked_guessed_person_is_drawn_unchecked_and_a_p_once_confirmed(tmp_path):
     m = Map(tmp_path)
     for step in range(3): m.see(view_at((0, 0)), step)
     m.see(view_at((0, 0), override={(6, 4): "SPRITE"}), 3)
     m.track_kind["t1"] = ["person", "guess"]
-    m.ascii(); assert m.shown["glyphs"][(2, 0)] == "p?"
-    m.confirm("a1", (2, 0)); m.ascii(); assert m.shown["glyphs"][(2, 0)] == "p"
+    m.ascii(); assert m.shown["glyphs"][(2, 0)] == "*1"
+    m.confirm("a1", (2, 0)); m.ascii(); assert m.shown["glyphs"][(2, 0)] == "p1"
 
 
 def test_a_sprite_standing_on_a_labelled_cell_is_listed_once_as_the_sprite(tmp_path):
@@ -459,7 +460,7 @@ def test_a_cell_where_A_showed_text_is_marked_bang_not_with_a_way_out_letter(tmp
     m = Map(tmp_path); m.see(view_at((0, 0)), 0)
     e = m.edge(m.area, (0, 0), "UP"); e.asked["text"] += 1; e.said = "door, is looking for you."
     text = m.ascii()
-    assert m.shown["glyphs"][(0, -1)] == "!" and not m.shown["exits"] and 'pressing A facing it showed "door, is looking for you."' in text
+    assert m.shown["glyphs"][(0, -1)] == "!1" and not m.shown["exits"] and 'pressing A facing it showed "door, is looking for you."' in text
 
 
 def test_each_arrival_is_logged_with_its_decision_and_the_log_survives_save_and_restore(tmp_path):
@@ -534,14 +535,13 @@ def test_describe_says_what_the_teacher_saw_and_counts_a_cut_arrival_as_a_way_ou
     assert m.describe("a1") == "a1 (1 way out known, the place you started in, no name read yet)"  # a1's only way out is the cut it made
 
 
-def test_an_old_map_file_without_kind_or_seen_exits_loads_with_none_and_empty(tmp_path):
-    m = chain(tmp_path); m.areas["a2"].kind, m.areas["a2"].seen_exits = "outdoors", [{"x": 0, "y": 1, "what": "a door"}]; m.save()
-    assert Map.load(tmp_path, "restore").areas["a2"].kind == "outdoors" and Map.load(tmp_path, "restore").areas["a2"].seen_exits == [{"x": 0, "y": 1, "what": "a door"}]
+def test_an_old_map_file_with_seen_exits_and_without_kind_loads(tmp_path):
+    m = chain(tmp_path); m.areas["a2"].kind = "outdoors"; m.save()
+    assert Map.load(tmp_path, "restore").areas["a2"].kind == "outdoors"
     doc = json.loads((tmp_path / "map.json").read_text(encoding="utf-8"))
-    for a in doc["areas"]: a.pop("kind"); a.pop("seen_exits")
+    for a in doc["areas"]: a.pop("kind"); a["seen_exits"] = [{"x": 0, "y": 1, "what": "a door"}]  # an older map: the eyes' guesses are ignored
     (tmp_path / "map.json").write_text(json.dumps(doc), encoding="utf-8")
-    loaded = Map.load(tmp_path, "restore")
-    assert loaded.areas["a2"].kind is None and loaded.areas["a2"].seen_exits == []
+    assert Map.load(tmp_path, "restore").areas["a2"].kind is None
 
 
 def test_the_way_back_to_the_place_a_cut_came_from_is_a_legend_line_when_no_letter_marks_it(tmp_path):
@@ -550,4 +550,79 @@ def test_the_way_back_to_the_place_a_cut_came_from_is_a_legend_line_when_no_lett
     m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 1)  # in a2 now, with no way out known
     text = m.ascii(now=1); ax, ay = m.shown["origin"]
     line = next(l for l in text.splitlines() if "the way back to" in l)
-    assert line == f"({0 - ax},{0 - ay}): the way back to {m.describe('a1')} (you came in here)"
+    assert line == f"({0 - ax},{0 - ay}): the way back to {m.describe('a1')} (you came in here; you came out walking DOWN, so going back is likely walking UP from here)"
+
+
+def test_the_frontier_files_an_untried_edge_under_the_side_its_unknown_lies_on_when_that_side_is_away_from_the_player(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    m.pos = (0, 0)
+    m.untried = lambda: [(6, (5, -1), "UP"), (6, (5, 0), "RIGHT"), (2, (0, 2), "UP")]  # a fence gap up and to the right; the east edge; a hole behind the player
+    front = m.frontier()
+    assert front["UP"] == [(6, (5, -1), "UP")] and front["RIGHT"] == [(6, (5, 0), "RIGHT")] and front["DOWN"] == [(2, (0, 2), "UP")]
+
+
+def test_the_place_picture_stitches_the_screens_seen_and_leaves_a_cell_never_seen_grey(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0, tracks=(("t1", (0, 0)),), frame=Image.new("RGB", (160, 144), (255, 255, 255)))  # the sprite's cell is never a tile
+    m.moved("RIGHT", "moved", view_at((5, 0)), 1, frame=Image.new("RGB", (160, 144), (255, 0, 0)))
+    img, origin = m.canvas()
+    assert origin == (-PLAYER[0] - 1, -PLAYER[1] - 1) and img.size == (17 * 16, 11 * 16)  # a border of one never-seen cell all round
+    assert img.getpixel((2, 2)) == (128, 128, 128) and img.getpixel((18, 18)) == (128, 128, 128)  # the border; world (-4,-4): the masked cell, seen by no screen
+    assert img.getpixel((34, 82)) == (255, 255, 255) and img.getpixel((114, 82)) == (255, 0, 0)  # world (-3,0) from the first screen, (2,0) from the second
+
+
+def test_a_way_back_from_a_place_never_drawn_is_not_listed(tmp_path):
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0)
+    ghost = m._mint()  # an area with no cells
+    e = m.edge(ghost, (0, 0), "DOWN"); e.tally["cut"] += 1; e.to_area, e.to_pos = "a1", (0, 0)
+    assert m.back_edges("a1") == []
+
+
+def test_a_view_seen_without_its_own_frame_stores_no_tiles_so_an_older_frame_is_never_pasted_on_the_place(tmp_path):
+    from PIL import Image
+    m = Map(tmp_path)
+    m.see(view_at((0, 0)), 0, frame=Image.new("RGB", (160, 144)))
+    n = len(m.areas["a1"].tiles)
+    m.moved("RIGHT", "moved", view_at((1, 0)), 1)  # no frame given with this view
+    assert n and len(m.areas["a1"].tiles) == n
+
+
+def test_the_way_in_is_the_landing_cell_and_the_door_behind_it_from_a_drawn_place(tmp_path):
+    from player.map import Edge
+    m = chain(tmp_path)
+    m.edges[("a1", (0, 0), "DOWN")].to_pos = (2, 1)  # walked DOWN out of a1, landed on (2,1) in a2
+    assert m.way_in("a2")[(2, 1)] == "a1" and m.way_in("a2")[(2, 0)] == "a1"  # the door is above the landing
+
+
+def test_a_planner_label_shows_in_the_description_and_survives_a_reload(tmp_path):
+    m = chain(tmp_path); m.areas["a2"].label = "Mom's house"; m.save()
+    assert 'you called it "Mom\'s house"' in Map.load(tmp_path, "restore").describe("a2")
+
+
+def test_map_numbers_start_at_zero_and_every_odd_cell_kind_and_exit_is_a_named_mark(tmp_path):
+    m = chain(tmp_path); text = m.ascii()
+    (lx, _), (ly, _) = m.shown["range"]
+    assert lx >= 0 and ly >= 0 and "-" not in text.split("\n")[1]  # the column numbers
+    assert all(m.shown["glyphs"][c].startswith(k[:1]) for k, c in m.shown["marks"].items())
+
+
+def test_the_cells_that_lead_elsewhere_are_the_exits_way_in_and_landing(tmp_path):
+    m = chain(tmp_path)
+    e = next(e for e in m.exits("a1") if e.dir == "DOWN")
+    assert (e.pos[0], e.pos[1] + 1) in m.danger("a1")
+    assert m.arrivals("a2") <= m.danger("a2")
+
+
+def test_the_trail_keeps_the_cells_stood_on_in_order_once_each(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0); m.see(view_at((0, 0)), 1)
+    m.moved("RIGHT", "moved", view_at((1, 0)), 2)
+    assert [c for _, c in m.trail][-2:] == [m.trail[-2][1], m.pos] and len(m.trail) == 2
+
+
+def test_the_door_walked_out_of_is_drawn_lt_and_walks_route_round_it(tmp_path):
+    m = chain(tmp_path)
+    m.edges[("a1", (0, 0), "DOWN")].to_pos = (2, 1)  # walked DOWN out of a1's door, landed on (2,1) in a2: the door is (2,0)
+    m.area = "a2"; m.areas["a2"].cells.setdefault((2, 0), "door")
+    m.ascii(); assert m.shown["glyphs"][(2, 0)][:1] == "<" and (2, 0) in m.danger("a2")  # a way back, not a thing to walk to

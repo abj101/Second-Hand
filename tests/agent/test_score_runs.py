@@ -106,3 +106,9 @@ def test_gate_fails_without_runs_on_both_arms():
     passed, checks = gate([], [_row()])
     assert not passed
     assert checks[0][0] == "runs present"
+
+
+def test_oak_counts_only_when_oaks_sprite_is_on_screen_not_for_walking_into_his_lab(tmp_path):
+    lab_only = [_truth(1, map_id=40, text_box=True)]
+    met = [{**_truth(1, map_id=0), "sprites": [{"slot": 1, "picture": 3, "y": 60, "x": 64}]}]
+    assert not score(_write(tmp_path / "lab", [_trace(1)], lab_only))["oak"] and score(_write(tmp_path / "met", [_trace(1)], met))["oak"]

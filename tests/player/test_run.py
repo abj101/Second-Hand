@@ -33,7 +33,7 @@ def reply(**data): return SimpleNamespace(data=data, ms=7.0, text="")
 
 def test_play_writes_the_files_the_viewer_reads(tmp_path, monkeypatch):
     env = fake(monkeypatch)
-    model = StubModel([reply(kinds=["floor"]), reply(caption="a room"), reply(do=2, note="go", dir="UP", n=1, expect="view_scrolled"), reply(do=2, note="again", dir="UP", n=1, expect="no_change")])  # 2: step
+    model = StubModel([reply(kinds=["floor"]), reply(caption="a room"), reply(do=2, note="go", dir="UP", n=1, expect="view_scrolled"), reply(kind="indoors", looks_like="a room"), reply(do=2, note="again", dir="UP", n=1, expect="no_change")])  # 2: step; the place is looked at again once the step shows new cells
     model.step = 0
     out = run.play(env, model, tmp_path / "v2_x", goal="Leave the house.", decisions=2)
     state = RunState(tmp_path / "v2_x").state(0)
@@ -194,10 +194,10 @@ def test_new_text_outside_a_battle_ends_the_order_and_the_next_decision_asks(tmp
     assert verbs == ["place", "continue", "place"] and model.calls == 2 + 2
 
 
-def test_the_place_is_asked_once_per_area_on_a_picture_and_stores_kind_look_and_exits(tmp_path):
+def test_the_place_is_asked_once_per_area_on_a_picture_and_stores_kind_and_look(tmp_path):
     from tests.player.screens import sensed
     s = sensed(tmp_path); area = s.map.areas[s.map.area]; cells = dict(area.cells)
-    model = StubModel([reply(kind="indoors", looks_like="a tiled room with a bed", exits=[{"x": 3, "y": 4, "what": "stairs down"}, {"x": True, "y": 1, "what": "door"}])])
+    model = StubModel([reply(kind="indoors", looks_like="a tiled room with a bed"), reply(kind="indoors", looks_like="a tiled room")])
     s.picture = None; area.cells = dict(list(cells.items())[:run.CAPTION_CELLS - 1])
     run._place(s, model, "Pokémon Red"); assert model.calls == 0 and area.caption is None
     area.cells = cells
@@ -205,7 +205,35 @@ def test_the_place_is_asked_once_per_area_on_a_picture_and_stores_kind_look_and_
     assert model.calls == 0 and area.caption is None  # no picture: not asked
     s.picture = Image.new("RGB", (480, 432))
     run._place(s, model, "Pokémon Red"); run._place(s, model, "Pokémon Red")
-    assert model.calls == 1 and area.kind == "indoors" and area.caption == "a tiled room with a bed" and area.seen_exits == [(3, 4, "stairs down")]
+    assert model.calls == 1 and area.kind is None and area.caption == "a tiled room with a bed"  # one look is not enough for the kind
+    area.cells = {**cells, **{(90 + i, 90): "new" for i in range(10)}}  # ten new cells: a second look
+    run._place(s, model, "Pokémon Red"); assert model.calls == 2 and area.kind == "indoors"
+
+
+def test_the_place_is_looked_at_again_once_it_has_grown_by_half_and_not_before(tmp_path):
+    from tests.player.screens import sensed
+    s = sensed(tmp_path); area = s.map.areas[s.map.area]
+    model = StubModel([reply(kind="indoors", looks_like="a room", exits=[]), reply(kind="indoors", looks_like="a room", exits=[]), reply(kind="outdoors", looks_like="grass", exits=[])])
+    area.kind_seen = "indoors"  # an earlier look said indoors
+    s.picture = Image.new("RGB", (480, 432)); area.cells = {(i, 0): "look" for i in range(run.CAPTION_CELLS)}
+    run._place(s, model, "Pokémon Red"); assert model.calls == 1 and area.looked_cells == run.CAPTION_CELLS
+    area.cells = {(i, 0): "look" for i in range(run.CAPTION_CELLS * 3 // 2 - 1)}
+    run._place(s, model, "Pokémon Red"); assert model.calls == 1 and area.kind == "indoors"
+    area.cells = {(i, 0): "look" for i in range(run.CAPTION_CELLS * 3 // 2)}
+    run._place(s, model, "Pokémon Red"); assert model.calls == 2 and area.kind == "indoors" and area.caption == "a room" and area.looked_cells == run.CAPTION_CELLS * 3 // 2
+    area.cells = {(i, 0): "look" for i in range(run.CAPTION_CELLS * 9 // 4)}
+    run._place(s, model, "Pokémon Red"); assert model.calls == 3 and area.kind == "indoors" and area.kind_seen == "outdoors"  # one look disagreeing does not change it
+
+
+def test_the_place_is_asked_on_the_plain_screen_never_the_labelled_picture(tmp_path, monkeypatch):
+    from tests.player.screens import sensed
+    from player import teacher
+    sent = []
+    monkeypatch.setattr(teacher, "place", lambda model, image, game="": sent.append(image) or None)
+    s = sensed(tmp_path); area = s.map.areas[s.map.area]; area.cells = {(i, 0): "look" for i in range(run.CAPTION_CELLS)}
+    place_pic = Image.new("RGB", (480, 432)); s.picture, s.place_picture = Image.new("RGB", (160, 144)), place_pic
+    run._place(s, None, "Pokémon Red")
+    assert len(sent) == 1 and sent[0] is not place_pic and sent[0].size == (s.frame.width * 3, s.frame.height * 3) and list(sent[0].getdata()) == list(s.frame.convert("RGB").resize(sent[0].size).getdata())
 
 
 def test_new_is_cells_areas_unread_texts_readouts_and_leads_but_not_a_repeated_or_unreadable_text(tmp_path):
@@ -257,6 +285,14 @@ def test_a_name_typed_at_name_entry_is_kept_and_loaded_on_resume(tmp_path, monke
     assert json.loads((tmp_path / "v3_t" / "memory" / "self.json").read_text(encoding="utf-8")) == {"name": "ABC", "from": "typed"}
     resume = StubModel([reply(kinds=["floor"]), reply(caption="a room"), reply(do=3, note="go", dir="UP", expect="view_scrolled")]); resume.step = 0
     assert run.play(fake(monkeypatch), resume, tmp_path / "v3_t", goal="g", decisions=1)["name"] == "ABC"  # the resume knows who it is
+
+
+def test_a_field_typed_after_the_player_has_a_name_does_not_rename_the_player(tmp_path, monkeypatch):
+    env = fake(monkeypatch)
+    typed = run.act.Wake("screen_changed", ["screen_changes"], ["A"], typed='text field changed: now "A"')  # a nickname field
+    monkeypatch.setattr(run.act, "carry_out", lambda *a, **k: typed)
+    model = StubModel([reply(kinds=["floor"]), reply(caption="a room"), reply(do=3, note="go", dir="UP", expect="view_scrolled")]); model.step = 0
+    assert run.play(env, model, tmp_path / "v3_n", goal="g", decisions=1, name="RED")["name"] == "RED"
 
 
 def test_without_a_name_the_player_is_unnamed_and_its_words_are_still_never_a_target(tmp_path):
@@ -330,6 +366,21 @@ def test_name_kinds_asks_an_unnamed_track_once_and_keeps_the_answer_on_its_track
     assert run._name_kinds(s, model) is False and model.roles == ["kinds"]
 
 
+def test_name_kinds_keeps_the_teacher_name_of_a_track_under_its_track_id_in_s_names(tmp_path):
+    from player.senses import COLS, PLAYER, ROWS
+    from tests.player.screens import FLOOR, sensed
+    s = sensed(tmp_path)
+    cells = [[FLOOR] * COLS for _ in range(ROWS)]
+    for step in range(3): s.map.see(view(cells=cells), step)
+    cells[PLAYER[1]][PLAYER[0] + 2] = "SPRITE"
+    s.map.see(view(cells=cells), 3)
+    model = KindModel()
+    model.ask = lambda system, user, images=(), schema=None, role="", **options: SimpleNamespace(
+        data={"items": [{"cell": c, "kind": "object", "name": "poke ball on table"} for c in user.split("Cells: ")[1].split(". Kind")[0].split("; ")]}, text="")
+    assert run._name_kinds(s, model) is True
+    assert s.names == {"track:t1": "poke ball on table"}
+
+
 def test_see_sends_the_map_picture_on_a_world_card_only_when_the_flag_is_on(tmp_path, monkeypatch):
     from player.card import Option
     sent = []
@@ -346,13 +397,13 @@ def test_see_sends_the_map_picture_on_a_world_card_only_when_the_flag_is_on(tmp_
     assert run.card.PICTURE_LINE not in off_text and run.card.PICTURE_LINE in on_text
 
 
-def free_play(monkeypatch, tmp_path, actions, name, decisions=1, remember=""):
+def free_play(monkeypatch, tmp_path, actions, name, decisions=1, remember="", goal="", place_name=""):
     """play(free=True) on the scripted world, the model's list fixed by the test; card.options must never be built on this path."""
     env = fake(monkeypatch)
     monkeypatch.setattr(run.card, "options", lambda s: (_ for _ in ()).throw(AssertionError("card.options built on the free path")))
     monkeypatch.setattr(run.card, "state", lambda s, seen=False: "STATE", raising=False)
-    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="": SimpleNamespace(actions=actions, note="plan", ms=5.0, remember=remember, serves="", check={}), raising=False)
-    model = StubModel([reply(caption="a room"), reply(episode="Started.", steps=[])]); model.step = 0  # the second reply: reflect at the run start
+    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="": SimpleNamespace(actions=actions, note="plan", ms=5.0, remember=remember, goal=goal, place_name=place_name), raising=False)
+    model = StubModel([reply(caption="a room")]); model.step = 0
     run.play(env, model, tmp_path / name, goal="g", decisions=decisions, free=True)
     return tmp_path / name
 
@@ -372,7 +423,7 @@ def test_a_skipped_action_presses_nothing_and_its_reason_is_on_the_journal_line_
     assert json.loads((folder / "presses.jsonl").read_text())["keys"] == []
     journal = Journal(folder / "memory" / "journal.jsonl")
     assert journal.entries[0]["wake"] == "skipped" and journal.entries[0]["effects"] == ["no_change"] and len(journal.entries) == 1
-    assert journal.lines() == ["#1 walk_to (8,-1). Got: walk_to (8,-1): (8,-1) is off the map: x is 0 to 2, y is 0 to 2. Now at (1,1) in a1 (no way out known yet)."]  # the map is drawn before the actions run (the decision's picture)
+    assert journal.lines() == ["#1 walk_to (8,-1). Got: walk_to (8,-1): (8,-1) is off the map: x is 3 to 5, y is 3 to 5. Now at (4,4) in a1 (no way out known yet)."]  # the map is drawn before the actions run (the decision's picture)
 
 
 def test_free_decisions_write_actions_instead_of_options_in_events(tmp_path, monkeypatch):
@@ -391,11 +442,16 @@ def test_a_free_decisions_remember_is_written_to_the_run_notes_at_its_step(tmp_p
     assert [(r["text"], r["step"]) for r in rows] == [("Oak is north of Pallet", 1)] and "place" in rows[0] and "pos" in rows[0]
 
 
-def test_a_free_run_reflects_on_its_first_decision_and_writes_the_plan(tmp_path, monkeypatch):
-    env = fake(monkeypatch)
-    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="": Decision(do=0, note="plan", keys=[], calls=1, ms=5.0, actions=[{"do": "press", "keys": ["UP"]}]))
-    model = StubModel([reply(caption="a room"), reply(episode="Started in the house.", goal="Find Oak", steps=[{"id": "g1", "text": "Leave the house", "done_when": "arrive in Pallet Town", "status": "doing"}])])
-    model.step = 0
-    run.play(env, model, tmp_path / "v10", goal="g", decisions=1, free=True)
-    plan = json.loads((tmp_path / "v10" / "memory" / "plan.json").read_text(encoding="utf-8"))
-    assert plan["goal"] == "Find Oak" and [(s["id"], s["status"]) for s in plan["steps"]] == [("g1", "doing")]
+def test_a_free_actor_gets_the_plain_screen_and_no_eyes_or_reviewer_call_runs(tmp_path, monkeypatch):
+    env = fake(monkeypatch); got = {}
+    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="": got.update(images=list(images), text=text) or Decision(do=0, note="plan", keys=[], calls=1, ms=5.0, actions=[{"do": "press", "keys": ["UP"]}]))
+    model = StubModel([]); model.step = 0  # any caption, kinds, place or review call would pop from an empty list
+    run.play(env, model, tmp_path / "v11", goal="g", decisions=2, free=True, see=True)
+    assert len(got["images"]) == 1 and got["images"][0].size == (480, 432) and run.card.PICTURE_LINE not in got["text"]  # the unmarked screen, 3x
+
+
+def test_a_free_actors_goal_and_place_name_are_kept_and_shown_on_the_next_state(tmp_path, monkeypatch):
+    texts = []
+    folder = free_play(monkeypatch, tmp_path, [{"do": "press", "keys": ["UP"]}], "v13", decisions=2, goal="Pick a ball on Oak's table", place_name="Oak's lab")
+    m = json.loads((folder / "memory" / "map.json").read_text(encoding="utf-8"))
+    assert any(a.get("label") == "Oak's lab" for a in m["areas"])

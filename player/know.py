@@ -1,4 +1,4 @@
-"""The card and the planner read the linked memory (player/records.py): leads resolved through records, the where-line with how sure, people and things by name or caption,
+"""The card reads the linked memory (player/records.py): leads resolved through records, the where-line with how sure, people and things by name or caption,
 and "what you know". Evidence only: a guess here adds a line or an option, never removes one. No model, no RAM."""
 from types import SimpleNamespace
 

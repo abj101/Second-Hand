@@ -2,7 +2,7 @@ import json
 from itertools import takewhile
 from types import SimpleNamespace
 
-from player import card, notes, reflect
+from player import card, notes
 from player.map import Thing
 from player.senses import COLS, PLAYER, ROWS
 from tests.player.screens import FLOOR, glyph_rows, sensed, view
@@ -110,7 +110,7 @@ def lead(i="L1", quote="PROF. OAK, next door, is looking for you", **kw):
 
 
 def test_the_card_drops_leads_then_old_journal_but_never_the_last_three_decisions(tmp_path, monkeypatch):
-    monkeypatch.setattr(card, "CARD_CAP", 1700)  # sized for a card without the map
+    monkeypatch.setattr(card, "CARD_CAP", 1800)  # sized for a card without the map
     s = sensed(tmp_path)
     s.objectives = [lead("L1", "Q" * 60), lead("L2", "R" * 60)]
     for i in range(6): s.journal.close(s.journal.open(i, "explore north: " + "x" * 120, "n"), wake="finished", effects=["view_scrolled"], outcome="o")
@@ -186,14 +186,48 @@ def test_map_grid_labels_each_screen_cell_with_its_map_coordinates_as_the_ascii_
         def rectangle(self, *a, **k): return self.draw.rectangle(*a, **k)
         def textbbox(self, *a, **k): return self.draw.textbbox(*a, **k)
         def text(self, xy, label, **k): texts.append(label); return self.draw.text(xy, label, **k)
+        def __getattr__(self, name): return getattr(self.draw, name)
     monkeypatch.setattr(card, "ImageDraw", SimpleNamespace(Draw=Spy))
     s = sensed(tmp_path)
     ascii_map = s.map.ascii(); ax, ay = s.map.shown["origin"]
     img = card.map_grid(s.frame, s.map)
     assert img.size == (s.frame.width * 3, s.frame.height * 3)
-    assert texts == [f"{s.map._cell(c, r)[0] - ax},{s.map._cell(c, r)[1] - ay}" for c in range(COLS) for r in range(ROWS)]
+    assert texts[:COLS * ROWS] == [f"{s.map._cell(c, r)[0] - ax},{s.map._cell(c, r)[1] - ay}" for c in range(COLS) for r in range(ROWS)]
     px, py = s.map.pos
     assert f"@ = you at ({px - ax},{py - ay})" in ascii_map and texts[4 * ROWS + 4] == f"{px - ax},{py - ay}"
+
+
+def spy_draw(monkeypatch):
+    """ImageDraw spy for overlay tests: (texts, lines) of what the card drew."""
+    from PIL import ImageDraw
+    texts, lines, real = [], [], ImageDraw.Draw
+    class Spy:
+        def __init__(self, img): self.draw = real(img)
+        def rectangle(self, *a, **k): return self.draw.rectangle(*a, **k)
+        def textbbox(self, *a, **k): return self.draw.textbbox(*a, **k)
+        def text(self, xy, label, **k): texts.append(label); return self.draw.text(xy, label, **k)
+        def __getattr__(self, name): return getattr(self.draw, name)
+        def line(self, xy, **k): lines.append(xy); return self.draw.line(xy, **k)
+    monkeypatch.setattr(card, "ImageDraw", SimpleNamespace(Draw=Spy))
+    return texts, lines
+
+
+def test_a_known_way_out_is_tagged_with_the_area_it_led_to(tmp_path, monkeypatch):
+    texts, _ = spy_draw(monkeypatch)
+    s = sensed(tmp_path)
+    add_exit(s, (1, 0), "UP", s.map._mint())
+    s.map.ascii()
+    card.map_grid(s.frame, s.map)
+    assert "->a2" in texts
+
+
+def test_a_bumped_cell_is_crossed_out(tmp_path, monkeypatch):
+    _, lines = spy_draw(monkeypatch)
+    s = sensed(tmp_path)
+    s.map.edge(s.map.area, (1, 0), "UP").tally["blocked"] += 2  # bumped into (1,-1) from below
+    s.map.ascii()
+    card.map_grid(s.frame, s.map)
+    assert (48 * 5, 48 * 3, 48 * 6, 48 * 4) in lines or (48 * 5, 48 * 4, 48 * 6, 48 * 3) in lines  # the X's two strokes across screen cell (5,3)
 
 
 def test_a_named_object_beside_the_player_is_offered_as_a_talk_option_from_the_walkable_cell_facing_it(tmp_path):
@@ -264,7 +298,7 @@ def test_state_shows_the_newest_plan_note_and_skips_continue(tmp_path):
     assert "Your plan last turn: walk to the lab door" in text and "old plan" not in text
 
 
-def test_state_lists_the_things_on_screen_in_map_numbers_and_marks_a_guess(tmp_path, monkeypatch):
+def test_state_lists_the_things_on_screen_in_map_numbers_and_leaves_out_a_guess(tmp_path, monkeypatch):
     s = sensed(tmp_path)
     s.map.ascii(); ax, ay = s.map.shown["origin"]
     near = Thing("a", s.map.area, (1, 0), "look", "person", "measured", 1)
@@ -272,8 +306,14 @@ def test_state_lists_the_things_on_screen_in_map_numbers_and_marks_a_guess(tmp_p
     far = Thing("c", s.map.area, (40, 40), "look", None, "measured", 1)
     monkeypatch.setattr(s.map, "things", lambda area=None: [near, guess, far])
     text = card.state(s)
-    assert "Things on screen:" in text and f"person at ({1 - ax},{-ay})" in text and f"sign at ({2 - ax},{-ay}) (guess)" in text
+    assert "Things on screen:" in text and f"person at ({1 - ax},{-ay})" in text and "sign at" not in text
     assert "unknown" not in text
+
+
+def test_state_on_a_menu_screen_shows_its_title_and_typed_field_above_the_rows(tmp_path):
+    s = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(r1="CHARMANDER", r2="  A", r3="NICKNAME", r12="  ▶YES", r14="   NO")))
+    text = card.state(s)
+    assert "Screen text:\n  CHARMANDER\n  A\n  NICKNAME\nMenu rows:" in text  # a name grid looks like any menu without its title (solo60_2 answered "NO" to it 9 times)
 
 
 def test_state_on_a_menu_screen_lists_its_rows_with_the_cursor_marked(tmp_path):
@@ -292,6 +332,18 @@ def test_state_lists_a_sprite_named_wall_as_unknown_and_leaves_odd_looking_cells
     assert f"unknown at ({1 - ax},{-ay})" in text and "wall at" not in text and f"({2 - ax},{-ay})" not in text.split("Things on screen:")[1]
 
 
+def test_state_lists_a_named_track_by_its_name_and_a_bare_tracked_sprite_as_unnamed(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    s.map.ascii(); ax, ay = s.map.shown["origin"]
+    named = Thing("t1", s.map.area, (1, 0), "look", "object", "guess", 1)
+    bare = Thing("t2", s.map.area, (2, 0), "look", None, "measured", 1)
+    s.map.tracked.update({"t1": [named, 0], "t2": [bare, 0]})
+    s.names["track:t1"] = "poke ball on table"
+    monkeypatch.setattr(s.map, "things", lambda area=None: [named, bare])
+    text = card.state(s)
+    assert "poke ball" not in text and f"unnamed sprite at ({2 - ax},{-ay}) mark *2" in text
+
+
 def test_the_free_state_has_no_notes_section_even_when_notes_are_saved(tmp_path):
     s = sensed(tmp_path)
     notes.add(s, "OLD TOWN HINT", 1)  # written here, now
@@ -307,35 +359,6 @@ def test_recalled_hits_show_once_on_the_next_state(tmp_path):
     assert "Recalled:" not in card.state(s)
 
 
-def test_state_lists_the_ways_out_the_eyes_saw_in_this_place_and_none_before_they_looked(tmp_path):
-    s = sensed(tmp_path)
-    assert "Ways out the eyes saw" not in card.state(s)
-    s.map.areas[s.map.area].seen_exits = [(4, 8, "door mat"), [1, 2, "stairs"]]  # tuples when fresh, lists after a map reload
-    assert "Ways out the eyes saw: (4,8) door mat; (1,2) stairs" in card.state(s)
-
-
-def test_state_shows_the_plan_as_goal_doing_step_with_its_done_test_next_todo_step_and_counts(tmp_path):
-    s = sensed(tmp_path)
-    steps = [{"id": "g1", "text": "Get a starter", "done_when": "party has a Pokemon", "status": "done"},
-             {"id": "g2", "text": "Find Oak", "done_when": "text names OAK", "status": "doing"},
-             {"id": "g3", "text": "Enter the gym", "done_when": "gym door opens", "status": "failed", "why": "the door is locked"},
-             {"id": "g4", "text": "Walk to Pewter", "done_when": "city named Pewter", "status": "todo"}]
-    reflect.save_plan(s.map.folder, {"goal": "Find Oak", "steps": steps, "failed": {}})
-    text = card.state(s)
-    assert "Goal:" not in text and "Plan: Find Oak" in text
-    assert "  > g2 Find Oak (done when: text names OAK)\n  next: g4 Walk to Pewter\n  (1 steps done, 1 failed)" in text
-    assert "Get a starter" not in text and "Enter the gym" not in text
-
-
-def test_state_shows_only_the_action_lines_reflect_has_not_summarised_and_no_episodes(tmp_path):
-    s = sensed(tmp_path)
-    for i in range(3): _close(s, f"explore {i}")
-    s.rolled = 2
-    eps = [{"text": f"ep{i}", "place": "far" if i else s.map.area, "step": i, "from": i, "to": i} for i in range(6)]
-    (s.map.folder / "episodes.jsonl").write_text("".join(json.dumps(e) + "\n" for e in eps), encoding="utf-8")
-    text = card.state(s)
-    assert "explore 2" in text and "explore 1" not in text and "explore 0" not in text
-    assert "Episodes:" not in text and "- ep5" not in text
 
 
 def test_state_names_unexplored_edges_by_direction_and_the_places_it_went_round_in(tmp_path):
@@ -351,3 +374,34 @@ def test_state_names_unexplored_edges_by_direction_and_the_places_it_went_round_
     assert "visited 2 times" in next(l for l in text.splitlines() if l.startswith("Where:"))
     s.map.visits = [(1, a2), (2, a1), (3, a3)]; s.step = 3
     assert "Going in circles" not in card.state(s)
+
+
+def test_pressed_outward_lists_per_side_where_a_press_out_bumped_and_where_none_was_tried(tmp_path):
+    s = sensed(tmp_path); m = s.map; card.state(s)
+    reach = m._search(m.area, cross=False)[1]; low = max(c[1] for c in reach); bottom = sorted(c for c in reach if c[1] == low)
+    m.edge(m.area, bottom[0], "DOWN").tally["blocked"] += 1
+    line = card.outward(m); ax, ay = m.shown["origin"]
+    south = line.split("south: ")[1].split(" |")[0]
+    y = bottom[0][1] - ay
+    assert f"bumped at ({bottom[0][0] - ax},{y})" in south and f"never at ({bottom[1][0] - ax}..{bottom[-1][0] - ax},{y})" in south  # every edge cell, neighbours as one range
+
+
+def test_outward_ranges_join_neighbours_and_a_mark_breaks_a_range():
+    assert card._runs([(1, 3, ""), (2, 3, ""), (3, 3, "+1"), (4, 3, ""), (6, 3, "")], False) == "(1..2,3),(3,3)+1,(4,3),(6,3)"
+    assert card._runs([(0, 1, ""), (0, 2, ""), (0, 3, "")], True) == "(0,1..3)"
+
+
+def test_places_lists_each_place_with_its_links_marked_back_or_forward(tmp_path):
+    from tests.player.test_map import chain
+    m = chain(tmp_path); text = "\n".join(card.places(m))
+    assert '  a1 "no name" [you started here, you are here]: -> a2 forward' in text
+    assert "-> a3 forward" in text and "-> a1 back, the way you first came in" in text
+    assert "a3 \"no name\": -> a2 back, the way you first came in; only known way out leads back" in text
+
+
+def test_state_shows_the_actors_own_goal_and_the_games_last_words_verbatim(tmp_path):
+    s = sensed(tmp_path)
+    s.texts = [f"line {i}" for i in range(12)]; s.own_goal = ("Pick a ball", 7)
+    text = card.state(s)
+    assert "Your goal (you set it at decision 7): Pick a ball" in text and "Goal:" not in text
+    assert '  "line 4"' in text and '  "line 11"' in text and '"line 3"' not in text  # the last SAID texts, oldest first

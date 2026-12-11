@@ -45,7 +45,7 @@ def _where(s, area, mpos, keys, status=""):
         return f"went {through} {'back to' if back else 'to'} {_short(mp, mp.area)}" + ("" if back else ", new place")
     a = mp.anchor.get(mp.area)
     if not a: return ""
-    if status == "beside": return f"stopped next to {mp.at()} in {_short(mp, mp.area)}, not on it"
+    if status == "beside": return f"stopped next to {mp.at()} in {_short(mp, mp.area)}, not on it, facing {mp.facing}"
     if tuple(mp.pos) == tuple(mpos) and keys and keys[-1] in DELTA:
         wall = (mp.pos[0] + DELTA[keys[-1]][0] - a[0], mp.pos[1] + DELTA[keys[-1]][1] - a[1])
         return f"bumped a wall at ({wall[0]},{wall[1]})"
@@ -123,7 +123,7 @@ class _Act:
         if sure and sure[1] >= .9 and sure[2] >= 5 and out != sure[0]: self.surprised = True  # a settled pair did something else
         if world or out == "cut":
             if ahead is not None and not s.map.boxed: s.looks.record(ahead, key, out, place=s.map.area, cell=s.map.pos, step=s.step, under=under)
-            s.map.moved(key, out, view, s.step)
+            s.map.moved(key, out, view, s.step, frame=s.frame)
         s.view = view
         if s.watch: s.readings = s.watch.read(s) if view.layout != "open" else []; self.watching()
         self.cut |= out == "cut" or view.area_cut
@@ -150,10 +150,11 @@ class _Act:
         for _ in range(WALK):
             if self.stalled(): return "stalled"
             if tuple(mp.pos) == tuple(goal): return "arrived"
-            path = mp.route(goal)
+            path = mp.route(goal, avoid=mp.danger() - {tuple(goal), tuple(mp.pos)}) or mp.route(goal)  # around stairs and mats when there is a way round
             if not path: return "no_route"
             out = self.press(path[0])
             if self.dead: return "blocked"
+            if out == "cut" and len(path) > 1: return "cut_on_way"  # a way out under the route, not the target: not arrived
             if out in ("event", "cut"): return out
             if out == "blocked" and len(path) == 1: return "beside"  # bumped into the target itself: now facing it
         return "cap"
@@ -325,7 +326,12 @@ class _Act:
 
     def step(self, d, n):
         """Up to `n` presses of `d`, stopping at a bump, a cut, a text or a menu. arrived: all n moved; stopped_short: some moved (`self.stepped` cells); else the press that stopped it."""
+        doors = self.s.map.danger() - self.s.map.arrivals(self.s.map.area)  # the cells a known way out walks into, and the door walked out of
         for _ in range(n):
+            ahead = (self.s.map.pos[0] + DELTA[d][0], self.s.map.pos[1] + DELTA[d][1])
+            if ahead in doors:  # a step is a straight walk, never a crossing: walk_to the way out's letter goes through it (one60_3 stepped into a house door 9 times)
+                x0, y0 = (self.s.map.shown or {}).get("origin", (0, 0)); mark = next((g for c, g in (self.s.map.shown or {}).get("glyphs", {}).items() if c == ahead), "")
+                self.word = f"stopped before a way out at ({ahead[0] - x0},{ahead[1] - y0}){' ' + mark if mark else ''}: walk_to it to go through"; return "stopped_short"
             out = self.press(d)
             if out == "moved": self.stepped += 1
             if out != "moved" or self.dead or kind(self.s) != "world": break
@@ -348,9 +354,10 @@ class _Act:
         if label := card.blocked(self.s, cell):
             stand = card.beside(self.s, cell)
             if stand is None: return "no_route"
-            if stand == tuple(self.s.map.pos): self.word = f"already beside ({x},{y})"; return "beside"
-            if (status := self.go(stand)) != "arrived": return status
-            self.word = f"beside (target is {label})"; return "beside"
+            if stand != tuple(self.s.map.pos) and (status := self.go(stand)) != "arrived": return status
+            d = next(k for k, v in DELTA.items() if (stand[0] + v[0], stand[1] + v[1]) == cell)
+            if self.s.map.facing != d: self.press(d)  # a press into a solid cell only turns the player: now facing the target, so a use or A reaches it
+            self.word = f"beside ({x},{y}) ({label}), facing {d} toward it"; return "beside"
         status = self.go(cell)
         return "arrived" if status in ("arrived", "cut") else status
 
@@ -457,7 +464,8 @@ def carry_out(env, sensed, option, keys=(), cell=None, args=None):
                                ("view_scrolled", act.moved), ("text_field_changed", fld)) if on] or ["no_change"]
     unknown = [l for l in s.looks.unknown([l for row in s.view.cells for l in row]) if l not in s.asked] if s.view.layout == "open" else []
     new_layout = s.view.layout != "open" and s.view.layout not in s.layouts
-    word = act.word or {"beside": "beside (target is a wall)", "stopped_short": f"stopped short after {act.stepped} cells"}.get(status, status)
+    word = act.word or {"beside": "beside (target is a wall)", "stopped_short": f"stopped short after {act.stepped} cells",
+                        "cut_on_way": "walked through a way out on the way, before reaching the target"}.get(status, status)
     detail = f"{word}; {len(act.keys)} presses" + (f"; {act.stop}" if act.stop else "") + (f"; {fld}" if fld else "") + (f"; read {len(act.read)} texts: " + " | ".join(t.replace("\n", " ")[:40] for t in act.read[:3]) if len(act.read) > 1 else "")
     if act.alarm: why = act.alarm
     elif len(unknown) >= UNKNOWN or new_layout: why = "unknown"
@@ -475,16 +483,17 @@ def carry_out(env, sensed, option, keys=(), cell=None, args=None):
     return Wake(why, effects, act.keys, detail, fld or act.info, _where(s, area, mpos, act.keys, status))
 
 
-ACTION = {"walk_to": "go", "step": "step", "use": "use", "press": "buttons", "explore": "explore", "type": "type", "pick": "pick"}  # the free list's verbs as the option kinds carry_out runs
-WORLD_ACTS = ("walk_to", "step", "use", "explore")
-MOVES = ("walk_to", "step", "explore")  # the movement verbs: an unknown wake (new looks) does not end their list
-ON_LIST = ("arrived", "finished", "done", "pressed")  # wakes that leave the situation as the list expects: the next action runs
+ACTION = {"walk_to": "go", "step": "step", "use": "use", "press": "buttons", "explore": "explore", "type": "type", "pick": "pick", "go": "place"}  # the free list's verbs as the option kinds carry_out runs
+WORLD_ACTS = ("walk_to", "step", "use", "explore", "go")
+MOVES = ("walk_to", "step", "explore", "go")  # the movement verbs: an unknown wake (new looks) does not end their list
+ON_LIST = ("arrived", "finished", "done", "pressed", "beside")  # wakes that leave the situation as the list expects: the next action runs (beside a sign or person: the use after it)
 
 
 def action_text(a):
     """'walk_to (3,4)', 'step DOWN 2', 'use UP', 'press A B', 'pick "NEW GAME"': how an action reads in the journal."""
     v = a.get("do")
-    return {"walk_to": f"walk_to ({a.get('x')},{a.get('y')})", "step": f"step {a.get('dir')} {a.get('n')}", "use": f"use {a.get('dir')}", "press": "press " + " ".join(a.get("keys") or []),
+    if v == "walk_to" and a.get("mark"): return f"walk_to {a['mark']}" + (f" ({a['x']},{a['y']})" if "x" in a else "")
+    return {"go": f"go {a.get('place')}", "walk_to": f"walk_to ({a.get('x')},{a.get('y')})", "step": f"step {a.get('dir')} {a.get('n')}", "use": f"use {a.get('dir')}", "press": "press " + " ".join(a.get("keys") or []),
             "explore": "explore", "type": f'type "{a.get("text")}"', "pick": f'pick "{a.get("row")}"', "recall": f'recall "{a.get("query")}"'}.get(v, str(v))
 
 
@@ -500,13 +509,23 @@ def run_actions(env, s, actions, unit=lambda text, key, run: run()):
             wake = Wake("recalled", ["no_change"], [], f"{len(s.recalled)} hits")
             unit(text, text, lambda: wake)
             return out + [(text, wake, wake.detail)]
+        why = ""
+        if verb == "walk_to" and a.get("mark"):  # a mark of the last map: its cell in the map's numbers
+            cell, (ax, ay) = ((s.map.shown or {}).get("marks") or {}).get(a["mark"]), (s.map.shown or {}).get("origin", (0, 0))
+            if cell: a = {**a, "x": cell[0] - ax, "y": cell[1] - ay}; text = action_text(a)
+            else: why = f"no mark {a['mark']} on the map"
         args = {x: a[x] for x in ("x", "y", "dir", "n") if x in a}
-        target, why = None, ""
-        if k is None: why = "no such action"
+        target = None
+        if why: pass
+        elif k is None: why = "no such action"
         elif verb in WORLD_ACTS and kind(s) != "world" or verb in ("pick", "type") and kind(s) == "world": why = "not on this screen"
         elif verb == "pick":
             target = next(({"row": r, "col": c, "text": name} for r, c, name, _ in menu(s)[1] if name.strip().upper() == str(a.get("row", "")).strip().upper()), None)
             why = "" if target else "no such row"
+        elif k == "place":
+            p = a.get("place")
+            target = card.Dest("place", p) if p in s.map.areas else None
+            why = ("no such place" if target is None else "you are already there" if p == s.map.area else "" if s.map.trip(p) else "no known route there")
         elif k in ("go", "step", "use"):
             option = card.Option(n, k, text, None, "measured")
             # what cannot run (never the old path's loop breaker: the journal lines show repeats). With no drawn map the walk is in the map's own cells, and runs only if a route reaches it

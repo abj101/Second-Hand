@@ -48,7 +48,7 @@ def view_at(at):
 
 
 def test_a_tested_wall_stands_against_the_net(tmp_path):
-    m = Map(tmp_path, Wall(), Fake(1.0)); m.see(view_at((0, 0)), 0, frame="shot")
+    m = Map(tmp_path, Wall(), Fake(1.0)); m.see(view_at((0, 0)), 0, frame=Image.new("RGB", (160, 144)))
     assert m.chance((1, 0)) == 1.0  # the net is sure it is walkable
     assert not m.passable("a1", (1, 0), "RIGHT") and (1, 0) not in m._search("a1", start=(0, 0))[1]  # a bump says otherwise
 
@@ -57,12 +57,12 @@ def test_a_low_chance_costs_a_route_but_never_blocks_it(tmp_path):
     v = View([[f"A{c},{r}" for c in range(COLS)] for r in range(ROWS)], [], "open", (0, 0), False)
     bare = Map(tmp_path / "a", Ground()); bare.see(v, 0)
     assert bare.route((2, 0)) is None  # unknown ground, no net: not walkable
-    m = Map(tmp_path / "b", Ground(), Fake(0.0)); m.see(v, 0, frame="shot")
+    m = Map(tmp_path / "b", Ground(), Fake(0.0)); m.see(v, 0, frame=Image.new("RGB", (160, 144)))
     assert m.route((2, 0)) == ["RIGHT", "RIGHT"]  # a chance of 0 costs the step extra and still lets the route through
 
 
 def test_untried_cells_come_in_the_order_the_net_likes_them(tmp_path):
-    m = Map(tmp_path, Ground(), Fake(lambda col, row: col / 9)); m.see(View([[f"A{c},{r}" for c in range(COLS)] for r in range(ROWS)], [], "open", (0, 0), False), 0, frame="shot")
+    m = Map(tmp_path, Ground(), Fake(lambda col, row: col / 9)); m.see(View([[f"A{c},{r}" for c in range(COLS)] for r in range(ROWS)], [], "open", (0, 0), False), 0, frame=Image.new("RGB", (160, 144)))
     order = m.untried("a1"); likes = [(m.chance((at[0] + (d == "RIGHT") - (d == "LEFT"), at[1] + (d == "DOWN") - (d == "UP"))) or 0) for _, at, d in order]
     assert len(order) == 4 and likes == sorted(likes, reverse=True) and order[0][2] == "RIGHT"  # east is what the net likes best
 

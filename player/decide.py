@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 
 BUTTONS = ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "START", "SELECT"]
 DIRS = BUTTONS[:4]
-VERBS = ("press", "walk_to", "step", "use", "explore", "pick", "type", "recall")
+VERBS = ("press", "walk_to", "step", "use", "explore", "pick", "type", "recall", "go")
 
 SYSTEM = ("You play a video game one decision at a time. Each turn you get a goal and a numbered list of options. "
           'Reply with only one JSON object: {"do": <option number>, "note": "one sentence why"}. '
@@ -18,45 +18,46 @@ ACT_SCHEMA = {**SCHEMA, "required": ["do", "note", "x", "y", "dir", "n"]}  # a c
 
 ACTION_LINES = ["Actions (a list of up to 5, run in order):",  # in the system prompt, not the state: the same start on every call (the prefix cache)
                 "  press keys: presses raw buttons in order, up to 6 of UP DOWN LEFT RIGHT A B START SELECT (B closes a menu).",
-                "  walk_to x y: walks over known floor to a map cell (a way-out letter's cell walks through it).",
+                "  walk_to mark (or x y): walks over known floor to a marked cell of the map (+1, p2, A; a way-out letter walks through it), round stairs and mats on the way. Prefer marks to x,y.",
+                "  go place: walks over known ways out to another place you have been (an id from the Places list), then stops there.",
                 "  step dir n: walks straight n steps (1-9) in dir (UP, DOWN, LEFT, RIGHT); stops at a wall, a text or a cut.",
                 "  use dir: faces dir and presses A once (talk, read, check: walk_to next to it first).",
-                "  explore: walks untested edges of this place (moves only, never presses A).",
+                "  explore: walks to the nearest untried edge of this place and presses out of it, one edge after another (moves only, never A): use it to search for a way out.",
                 "  pick row: picks the menu row with that text (menus only).",
                 "  type text: types a name on a name-entry screen, then confirms (name entry only).",
                 "  recall query: searches your notes, the game's texts and the names you know for the words given; presses nothing and ends the list (the hits show on the next state)."]
-LIST_SYSTEM = ("You play a video game. Carry out the plan's doing step; the planner changes the plan, not you. The picture and the Where line are measured: trust them over what you remember of the game. You get the game state and, when sent, a picture of the screen with each cell labelled x,y. "
+LIST_SYSTEM = ("You play a video game. Read the state, decide what to do next and do it. When the measured outcomes contradict what you expected (you stopped beside the target, bumped, or got nothing new 3 times), try another way instead of repeating it. The map, the Where line and the action results are measured: trust them over what you remember of the game. "
+               "You also get the current screen, unmarked: it shows the 10 x 9 cells around you, you are the character in column 5, row 5 from the top left, so a cell k columns right and j rows down of you on the screen is k, j from @ on the map. "
+               "Look at the screen to tell what each * mark and each place is: nobody else names them for you. You keep your own goal: set it from what the game said and change it when the game gives a new one. "
                'Reply with only one JSON object: {"note": "one sentence plan", "actions": [...]} with 1 to 5 actions, run in order. '
-               'Action forms: {"do":"press","keys":[1-6 of UP DOWN LEFT RIGHT A B START SELECT]}, {"do":"walk_to","x":int,"y":int}, '
+               'Action forms: {"do":"press","keys":[1-6 of UP DOWN LEFT RIGHT A B START SELECT]}, {"do":"walk_to","mark":"+1"} or {"do":"walk_to","x":int,"y":int}, {"do":"go","place":"a3"}, '
                '{"do":"step","dir":"UP|DOWN|LEFT|RIGHT","n":1-9}, {"do":"use","dir":"UP|DOWN|LEFT|RIGHT"}, {"do":"explore"}, '
                '{"do":"pick","row":"text of a menu row"}, {"do":"type","text":"NAME"}, {"do":"recall","query":"words"}. '
-               'Optional "remember": one fact under 100 characters worth keeping for later. '
-               'Optional "for": the plan step your actions serve (like "g3"); optional "check": {"done": [{"id", "quote": the game\'s words that show it, or the place you arrived in}], "failed": [{"id", "why"}]}. '
+               'Optional "remember": one fact under 100 characters worth keeping for later. Optional "goal": your goal in one sentence, when it is new or changed (shown back to you until you change it). '
+               'Optional "place_name": a short name for the place you are in, once you know what it is (shown wherever the place appears). '
                "The list stops early when something happens (text, a new place, a battle, a bump); then you see the new state. "
                + "\n".join(ACTION_LINES))
 LIST_SCHEMA = {"type": "object", "required": ["note", "actions"], "properties": {
-    "note": {"type": "string"}, "remember": {"type": "string"},
+    "note": {"type": "string"}, "remember": {"type": "string"}, "goal": {"type": "string"}, "place_name": {"type": "string"},
     "actions": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"type": "object", "required": ["do"], "properties": {
         "do": {"enum": list(VERBS)}, "keys": {"type": "array", "maxItems": 6, "items": {"enum": BUTTONS}},
         "x": {"type": "integer"}, "y": {"type": "integer"}, "dir": {"enum": DIRS}, "n": {"type": "integer"},
-        "row": {"type": "string"}, "text": {"type": "string"}, "query": {"type": "string"}}}},
-    "for": {"type": "string"},
-    "check": {"type": "object", "properties": {"done": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "quote": {"type": "string"}}}},
-                                              "failed": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "why": {"type": "string"}}}}}}}}
+        "row": {"type": "string"}, "text": {"type": "string"}, "query": {"type": "string"}, "mark": {"type": "string"}, "place": {"type": "string"}}}}}}
 
 
 @dataclass
 class Decision:
     do: int; note: str; keys: list[str]; calls: int; ms: float; cell: str = ""; args: dict | None = None; actions: list = field(default_factory=list)  # args: x, y, n, dir of a world action; actions: the list reply's, in order
     remember: str = ""  # the list reply's fact for the notes (under 100 characters), '' when none
-    serves: str = ""; check: dict = field(default_factory=dict)  # the list reply's plan step ("for") and its ticks and failures ("check"), when given
+    goal: str = ""; place_name: str = ""  # the list reply's own goal and its name for the place it is in, '' when not given
 
 CELL = re.compile(r"^[A-J][1-9]$")
 
 
 GAME_BRIEF = ("The game is Pokémon Red for the Game Boy, a top-down role-playing game. You walk a grid one cell at a time with UP, DOWN, LEFT and RIGHT. "
               "A talks to the person you face, reads a sign or confirms; B cancels or goes back; START opens the menu. Text boxes advance with A. "
-              "Walking onto a door mat or stairs, or off the edge of an outdoor map, takes you to another place. Battles and menus are chosen with the arrow keys and A.")
+              "Walking onto a door mat or stairs, or off the edge of an outdoor map, takes you to another place. Battles and menus are chosen with the arrow keys and A. "
+              'When the game asks for your name, pick the row "RED" (not NEW NAME).')
 BRIEFS = {"Pokémon Red": GAME_BRIEF, "Pokemon Red": GAME_BRIEF}  # --game value -> brief; an unknown game gets no brief (no lore)
 
 
@@ -113,7 +114,9 @@ def _action(a):
     if do == "press":
         keys = a.get("keys")
         return {"do": do, "keys": list(keys)} if isinstance(keys, list) and 1 <= len(keys) <= 6 and all(k in BUTTONS for k in keys) else None
+    if do == "walk_to" and isinstance(a.get("mark"), str) and a["mark"].strip(): return {"do": do, "mark": a["mark"].strip()}
     if do == "walk_to": return {"do": do, "x": a["x"], "y": a["y"]} if _int(a.get("x")) and _int(a.get("y")) else None
+    if do == "go": return {"do": do, "place": a["place"].strip()} if isinstance(a.get("place"), str) and a["place"].strip() else None
     if do == "step": return {"do": do, "dir": a["dir"], "n": min(9, max(1, a["n"]))} if a.get("dir") in DIRS and _int(a.get("n")) else None
     if do == "use": return {"do": do, "dir": a["dir"]} if a.get("dir") in DIRS else None
     if do == "explore": return {"do": do}
@@ -146,8 +149,6 @@ def act_list(model, state: str, images=(), game="") -> Decision | None:
         calls += 1; ms += reply.ms
         note, acts, problem = _listed(reply.data)
         if not problem:
-            remember = reply.data.get("remember")
-            serves, check = reply.data.get("for"), reply.data.get("check")
-            return Decision(do=0, note=note, keys=[], calls=calls, ms=ms, actions=acts, remember=remember.strip()[:100] if isinstance(remember, str) else "",
-                            serves=serves.strip()[:10] if isinstance(serves, str) else "", check=check if isinstance(check, dict) else {})
+            text = lambda k, cap: v.strip()[:cap] if isinstance(v := reply.data.get(k), str) else ""
+            return Decision(do=0, note=note, keys=[], calls=calls, ms=ms, actions=acts, remember=text("remember", 100), goal=text("goal", 150), place_name=text("place_name", 30))
     return None

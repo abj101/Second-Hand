@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from PIL import ImageDraw
 
 from bench.executor import DELTA
-from player import know, reflect
+from player import know
 from player.map import LABELLED, WALK
 from player.senses import COLS, ROWS
 
@@ -14,6 +14,7 @@ KINDS = ("explore", "exit", "talk", "frontier", "thing", "place", "cell", "pick"
 ACTS = ("go", "step", "use")  # world actions that carry their own arguments (x, y / dir, n / dir): one fixed option each, never left off, keyed by area only
 DEST = KINDS[1:6]  # the kinds that name a destination: one mechanism (act.travel) carries them out
 MAX_OPTIONS, CARD_CAP, KEEP = 16, 2400, 3  # CARD_CAP: room for the map, which is never cut; KEEP: the last decisions the card never drops
+SAID = 8  # the game's last texts the state quotes
 STATE_CAP = 9000  # the state text (`state`, --free), about 3,500 tokens: its map is never cut
 CELL = ("cell", "walk to a cell on the grid and press A (give \"cell\": a letter and a number from the gridded picture)", None, "measured")  # for what the code did not list
 COMPASS = {"UP": "north", "DOWN": "south", "LEFT": "west", "RIGHT": "east"}
@@ -230,7 +231,7 @@ def dead_ends(s):
 
 def args(s, option, data, loop=True):
     """'' when a world action's arguments can run here, else why not (sent back to the decider once). Only what cannot run is refused: a cell off the map, bumped every time,
-    or with no known way there, a step into an edge that always bumped, a bad direction or count. A wall believed only from its look is not refused: pressing tests it."""
+    or with no known way there, a bad direction or count. A wall believed only from its look is not refused: pressing tests it."""
     if option.kind not in ACTS: return ""
     d = data.get("dir")
     if loop and act_key(s, option.kind, data) in s.journal.stuck(): return f"{act_text(option.kind, data)} was tried 3 or more times with nothing new; pick another target or another option."  # the loop breaker for go / step / use
@@ -238,9 +239,7 @@ def args(s, option, data, loop=True):
     shown = s.map.shown
     if option.kind == "step":
         n = data.get("n")
-        if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 9: return "n must be a number of steps from 1 to 9."
-        ahead = (s.map.pos[0] + DELTA[d][0], s.map.pos[1] + DELTA[d][1])
-        return f"walking {d} from here bumped every time; pick another direction." if shown and ahead in shown["bumped"] else ""  # a wall only believed from its look is tried: a door can look like one
+        return "" if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 9 else "n must be a number of steps from 1 to 9."  # a step that bumped before still runs: a person moves, a press re-measures (one60_2 lost 12 decisions to this refusal)
     if option.kind == "go":
         x, y = data.get("x"), data.get("y")
         if not all(isinstance(v, int) and not isinstance(v, bool) for v in (x, y)): return 'go needs "x" and "y": numbers from the map.'
@@ -433,18 +432,62 @@ def unexplored(mp):
     return "Unexplored: " + ", ".join(parts)
 
 
-def _plan_brief(plan):
-    """The plan as the free state shows it: the goal, the doing step with its done-test, the next todo step, and the counts once any step is done or failed."""
-    steps = plan["steps"]
-    now = next((st for st in steps if st["status"] == "doing"), None)
-    start = next((i + 1 for i, st in enumerate(steps) if st["status"] == "doing"), 0)
-    nxt = next((st for st in steps[start:] if st["status"] == "todo"), None)
-    done, failed = sum(st["status"] == "done" for st in steps), sum(st["status"] == "failed" for st in steps)
-    out = [f"Plan: {plan['goal']}"]
-    if now: out.append(f"  > {now['id']} {now['text'][:100]} (done when: {reflect.done_text(now)})")
-    if nxt: out.append(f"  next: {nxt['id']} {nxt['text'][:100]}")
-    if done or failed: out.append(f"  ({done} steps done, {failed} failed)")
-    return out
+def _runs(cells, across):
+    """'(4..9,3),(12,3)+1': cells along one side, every one of them, neighbours on the same line joined into a range; a mark ends a range."""
+    out, run = [], []
+    def flush():
+        if not run: return
+        (x0, y0, _), (x1, y1, _) = run[0], run[-1]
+        out.append(f"({x0},{y0})" if len(run) == 1 else f"({x0},{y0}..{y1})" if across else f"({x0}..{x1},{y0})"); run.clear()
+    for x, y, mark in cells:
+        if run and not mark and (y == run[-1][1] + 1 and x == run[-1][0] if across else x == run[-1][0] + 1 and y == run[-1][1]): run.append((x, y, mark)); continue
+        flush()
+        if mark: out.append(f"({x},{y}){mark}")
+        else: run.append((x, y, mark))
+    flush()
+    return ",".join(out)
+
+
+def outward(mp):
+    """'Pressed outward: south: bumped at (2,8),(3,8); never at (-1,8)+,(0,8)+ | ...': per side of the place, the outermost reachable cells (one per column or row) and whether
+    a press out of that side was tried there (led out, bumped) or never; '+' marks a cell that looks unlike the rest. Measured, for judging a 'leave by that side' step."""
+    reach = mp._search(mp.area, cross=False)[1]
+    if not reach or not mp.shown: return ""
+    ax, ay = mp.shown["origin"]; rare = mp.shown.get("rare", set()); sides = []
+    for d, word in (("UP", "north"), ("DOWN", "south"), ("LEFT", "west"), ("RIGHT", "east")):
+        dx, dy = DELTA[d]; edge = {}
+        for c in reach:  # the outermost reachable cell of each column (north/south) or row (west/east)
+            k = c[0] if dx == 0 else c[1]; v = c[1] * dy + c[0] * dx
+            if k not in edge or v > edge[k][1]: edge[k] = (c, v)
+        led, bumped, never = [], [], []
+        for c, _ in sorted(edge.values(), key=lambda kv: kv[0][::-1] if dx else kv[0]):
+            g = mp.shown["glyphs"].get(c, ""); e = mp.edges.get((mp.area, c, d))
+            (led if e and e.n else bumped if e and e.tries else never).append((c[0] - ax, c[1] - ay, g if g[:1] == "+" else "+" if c in rare else ""))
+        part = [f"{w} at {_runs(cs, dx)}" for w, cs in (("led out", led), ("bumped", bumped), ("never", never)) if cs]
+        sides.append(f"{word}: " + "; ".join(part))
+    return "Pressed outward: " + " | ".join(sides)
+
+
+def places(mp):
+    """'Places (measured ...)': every place visited, first visit first, with its ways out and where each led, a link marked back when it is the way the place was first
+    entered (toward where you started), forward otherwise. The graph Map.trip walks for the go action."""
+    if not mp.visits: return []
+    order = list(dict.fromkeys(a for _, a in mp.visits))
+    parent, prev = {}, None
+    for _, a in mp.visits:
+        if a not in parent: parent[a] = prev
+        prev = a
+    short = lambda a: f'{a} "{mp.areas[a].name or mp.areas[a].label or (mp.areas[a].caption or "")[:30] or "no name"}"' + (f" ({mp.areas[a].kind})" if mp.areas[a].kind in ("indoors", "outdoors") else "")
+    lines = ['Places and how they connect (measured; {"do":"go","place":"aN"} walks there over these links):']
+    for a in order:
+        if a not in mp.areas or not mp.areas[a].cells and a != mp.area: continue
+        tos = list(dict.fromkeys(e.to_area for e in mp.exits(a) if e.to_area != a))
+        links = [f"-> {t} " + ("back, the way you first came in" if t == parent.get(a) else "forward") for t in tos]
+        tags = [*(["you started here"] if a == order[0] else []), *(["you are here"] if a == mp.area else [])]
+        lines.append(f"  {short(a)}{' [' + ', '.join(tags) + ']' if tags else ''}: " + ("; ".join(links) if links else "no way out found yet")
+                     + ("; only known way out leads back" if links and all(t == parent.get(a) for t in tos) else ""))
+    return lines
+
 
 
 def state(s, seen=False):
@@ -459,12 +502,11 @@ def state(s, seen=False):
         circ = s.map.circling()
         circle = [f"Going in circles: {circ[2]} visits between {s.map.describe(circ[0])} and {s.map.describe(circ[1])} with nothing new."] if circ else []
     else: where, circle = know.where(s), []
-    fresh = len(s.journal.entries) - s.rolled  # the action lines reflect has not summarised yet: the only ones shown
-    objs, journal = know.lead_lines(s), [l[:100] for l in s.journal.lines(min(8, fresh))] if fresh > 0 else []  # 8 lines of 100 characters; the shrink below keeps 3
+    objs, journal = know.lead_lines(s), [l[:100] for l in s.journal.lines(8)] if s.journal.entries else []  # 8 lines of 100 characters; the shrink below keeps 3
     recalled, s.recalled = s.recalled, []  # the hits of a recall action: shown once
-    news, s.plan_news = s.plan_news, []  # the checks ignored and the steps dropped: shown once
-    plan = reflect.load_plan(s.map.folder)
-    goal = _plan_brief(plan) if plan["steps"] else [f"Goal: {(getattr(s, 'story', '') or s.goal)[:150]}"]  # the plan replaces the goal once reflect has written one
+    own = getattr(s, "own_goal", None)
+    goal = [f"Your goal (you set it at decision {own[1]}): {own[0]}"] if own else [f"Goal: {(getattr(s, 'story', '') or s.goal)[:150]}"]
+    said = [t.replace("\n", " ")[:100] for t in s.texts[-SAID:]]  # the game's own words, verbatim: nobody else turns them into a goal
     plan_note = next((e["note"] for e in reversed(s.journal.entries) if e.get("note") and e["note"] != "continue"), "")
     dry = s.journal.dry()
     repeats = [f"Your last {dry} actions gave nothing new."] if dry >= 3 else []
@@ -472,27 +514,34 @@ def state(s, seen=False):
     if skipped: repeats.append(f"{skipped[0]} was skipped {skipped[2]} times: {skipped[1]}")
     if world:
         room = [PICTURE_LINE] if seen else []
-        room += [s.map.ascii(now=s.step), unexplored(s.map)]
-        seen_ways = s.map.areas[s.map.area].seen_exits  # the eyes' look at this place: (x, y, what) in the map's numbers (anchored, so they keep)
-        room += ["Ways out the eyes saw: " + "; ".join(f"({x},{y}) {what}" for x, y, what in seen_ways)] if seen_ways else []
+        room += [s.map.ascii(now=s.step), unexplored(s.map), *([o] if (o := outward(s.map)) else []), *places(s.map)]
         ax, ay = s.map.shown["origin"]
         cells = {s.map._cell(c, r) for c in range(COLS) for r in range(ROWS)}  # the map numbers: cell minus origin
-        things = [f"{t.kind if t.kind in LABELLED else 'unknown'} at ({t.pos[0] - ax},{t.pos[1] - ay})" + (" (guess)" if t.source == "guess" and t.kind in LABELLED else "")
-                  for t in s.map.things() if tuple(t.pos) in cells and t.source != "rare"]  # tracks and labelled cells only: an odd-looking cell is a '*' on the map, a sprite named 'wall' is unknown
+        names = getattr(s, "names", {})
+        def thing(t):  # the teacher's name when it gave one, else the kind; a tracked sprite with neither is an unnamed sprite
+            mk = s.map.shown["glyphs"].get(tuple(t.pos), "").rstrip("?")
+            track, at = t.id in s.map.tracked, f"at ({t.pos[0] - ax},{t.pos[1] - ay})" + (f" mark {mk}" if mk[:1].isalpha() or mk[:1] in "+!*" and len(mk) > 1 else "")
+            guess, name = " (guess)" if t.source == "guess" and t.kind in LABELLED else "", names.get(f"track:{t.id}" if track else f"look:{t.look}", "")
+            if name: return f"{name}{' [' + t.kind + ']' if t.kind in LABELLED else ''} {at}{guess}"
+            if track and t.kind is None: return f"unnamed sprite {at}"
+            return f"{t.kind if t.kind in LABELLED else 'unknown'} {at}{guess}"
+        things = [thing(t) for t in s.map.things() if tuple(t.pos) in cells and t.source != "rare" and not (t.source == "guess" and t.kind in LABELLED)]  # the eyes' guesses are not listed as things: they stay * marks  # tracks and labelled cells only: an odd-looking cell is a '*' on the map, a sprite named 'wall' is unknown
         room += ["Things on screen:", *things] if things else []
     elif k == "menu":
-        room = ["Menu rows:", *(f'  "{text}"' + (" (cursor)" if cur else "") for _, _, text, cur in menu(s)[1])]
+        entries = menu(s)[1]
+        other = [t for r in rows(s) if re.search(r"[A-Za-z]", t := " ".join(r.replace("?", " ").split())) and not any(" ".join(e[2].replace("?", " ").split()) in t for e in entries)]
+        room = [*(["Screen text:", *(f"  {t}" for t in other[:8])] if other else []), "Menu rows:", *(f'  "{text}"' + (" (cursor)" if cur else "") for _, _, text, cur in entries)]  # the title and the typed field: a name grid looks like any menu without them
     else: room = []
 
     def text(journal, objs):
         head = [f"You are {getattr(s, 'name', '') or 'the player'}.", f"Where: {where}.", *circle, *([s.status] if s.status and (k != "menu" or s.layouts.get(s.view.layout) == "battle") else []),
                 *goal, *([s.quest_line] if getattr(s, "quest_line", "") else [])]
-        head += [f'The game said: "{t[:100]}"' for t in getattr(s, "told", [])[-1:]]
+        head += [f'The game said ({read} decisions ago): "{t[:100]}"' for t in getattr(s, "told", [])[-1:]]
+        head += [f"What the game said last (oldest first; the last {read} decisions ago):", *(f'  "{t}"' for t in said)] if said else []
         head += objs + room + (["Last actions:", *journal] if journal else [])
         head += ["Recalled:", *recalled] if recalled else []
         head += [f"Your plan last turn: {plan_note[:150]}"] if plan_note else []
-        head += news + repeats
-        if last: head.append(f'Last text read {read} decisions ago: "{last}"')
+        head += repeats
         head += turned_lines(s)
         return "\n".join(head)
 
@@ -508,15 +557,56 @@ def state(s, seen=False):
 def map_grid(frame, mp, k=3):
     """The frame enlarged `k` times with every cell labelled by its x,y on the area's map: the numbers `Map.ascii` prints. `grid` when the map has not been drawn."""
     if mp.shown is None: return grid(frame, k)
+    img = frame.convert("RGB").resize((frame.width * k, frame.height * k))
+    return overlay(img, mp, {(c * 16 * k, r * 16 * k): mp._cell(c, r) for c in range(COLS) for r in range(ROWS)}, k)
+
+
+def overlay(img, mp, cells, k=3):
+    """Draw on `img` (a picture enlarged `k` times): each drawn cell's x,y on the area's map (the numbers `Map.ascii` prints), a tag `->` where a known way out led, an X on a bumped
+    cell. `cells`: {pixel origin: map cell} of each drawn cell."""
     ax, ay = mp.shown["origin"]
-    img = frame.convert("RGB").resize((frame.width * k, frame.height * k)); draw = ImageDraw.Draw(img)
-    for c in range(COLS):
-        for r in range(ROWS):
-            x, y = mp._cell(c, r)
-            x0, y0, label = c * 16 * k, r * 16 * k, f"{x - ax},{y - ay}"
-            draw.rectangle((x0, y0, x0 + 16 * k, y0 + 16 * k), outline=(160, 160, 160))
-            draw.rectangle(draw.textbbox((x0 + 1, y0 + 1), label), fill="white"); draw.text((x0 + 1, y0 + 1), label, fill=(200, 0, 0))  # dark red on a white tag: legible on the Game Boy's white ground and dark walls alike
+    draw, at = ImageDraw.Draw(img), {c: p for p, c in cells.items()}
+    seen = mp.areas[mp.area].cells
+    for (x0, y0), (x, y) in cells.items():
+        if (x, y) not in seen and cells is not None and len(cells) > COLS * ROWS: continue  # the place picture's never-seen cells (grey) carry no number
+        label = f"{x - ax},{y - ay}"
+        draw.rectangle((x0, y0, x0 + 16 * k, y0 + 16 * k), outline=(160, 160, 160))
+        draw.rectangle(draw.textbbox((x0 + 1, y0 + 1), label), fill="white"); draw.text((x0 + 1, y0 + 1), label, fill=(200, 0, 0))  # dark red on a white tag: legible on the Game Boy's white ground and dark walls alike
+    exits = {(e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]): e.to_area for e in mp.exits(mp.area) if e.dir in DELTA}
+    for c in mp.bumped(mp.area):
+        if c in at:
+            x0, y0 = at[c]; draw.line((x0, y0, x0 + 16 * k, y0 + 16 * k), fill=(200, 0, 0)); draw.line((x0 + 16 * k, y0, x0, y0 + 16 * k), fill=(200, 0, 0))
+    tags = {c: "<-" + (mp.areas[a].name or mp.areas[a].label or a)[:10] for c, a in mp.way_in(mp.area).items()}  # where the player came in: the landing and the door behind it
+    tags.update({c: "->" + (mp.areas[to].name or mp.areas[to].label or to)[:10] for c, to in exits.items()})
+    for c, tag in tags.items():
+        if c in at:
+            x0, y0 = at[c]
+            draw.rectangle(draw.textbbox((x0 + 1, y0 + 16 * k - 11), tag), fill="white"); draw.text((x0 + 1, y0 + 16 * k - 11), tag, fill=(0, 0, 200))
+    mid = lambda c: (at[c][0] + 8 * k, at[c][1] + 8 * k)
+    stood = mp.areas[mp.area].stood
+    for c, n in stood.items():  # heat: a blue dot, bigger the more times the player stood there
+        if c in at: r = min(2 + n, 3 * k); draw.ellipse((mid(c)[0] - r, mid(c)[1] - r, mid(c)[0] + r, mid(c)[1] + r), outline=(0, 90, 255))
+    trail = []
+    for area, c in reversed(mp.trail):  # the path since arriving here, oldest light, newest dark
+        if area != mp.area: break
+        trail.append(c)
+    trail = trail[:40][::-1]
+    for i, (a, b) in enumerate(zip(trail, trail[1:])):
+        if a in at and b in at: shade = int(220 - 200 * (i + 1) / max(1, len(trail) - 1)); draw.line((*mid(a), *mid(b)), fill=(255, shade, shade), width=3)
+    for c, g in mp.shown.get("glyphs", {}).items():  # the marks the map names (+1, p2): the same names on the picture
+        if c in at and len(g) > 1 and g[:1] != "@":
+            draw.rectangle(draw.textbbox((at[c][0] + 16 * k - 20, at[c][1] + 1), g), fill="yellow"); draw.text((at[c][0] + 16 * k - 20, at[c][1] + 1), g, fill=(0, 0, 0))
     return img
+
+
+def place_grid(mp, k=3):
+    """The whole place seen so far (`Map.canvas`), enlarged `k` times and overlaid as `map_grid` does; grey cells were never seen. None before any cell of the area has a picture."""
+    if mp.shown is None: mp.ascii()
+    got = mp.canvas()
+    if got is None: return None
+    img, (x0, y0) = got
+    cols, rows = img.width // 16, img.height // 16
+    return overlay(img.resize((img.width * k, img.height * k)), mp, {(c * 16 * k, r * 16 * k): (x0 + c, y0 + r) for c in range(cols) for r in range(rows)}, k)
 
 
 def target(o, s):

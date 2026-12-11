@@ -12,12 +12,12 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from PIL import ImageChops
+from PIL import Image, ImageChops
 
 from agent.env_pyboy import PyBoyEnv, find_rom
 from agent.model import open_client, provider_of
 from agent.observer import wait_settled
-from player import act, card, decide, eyes as eyemod, notes, reflect, teacher
+from player import act, card, decide, eyes as eyemod, notes, teacher
 from player.journal import Journal
 from player.letters import CURSORS, TOKENS, Letters
 from player.looks import LookTable
@@ -37,7 +37,7 @@ ORDER_ENDS = ("arrived", "beside", "stopped_short", "surprise", "route_failed", 
 class Sensed:
     env: object; senses: object; view: object; map: object; looks: object; letters: object; journal: object
     layouts: dict; texts: list; goal: str; step: int
-    frame: object = None; picture: object = None; unreached: tuple = None; asked: set = field(default_factory=set); unread: list = field(default_factory=list)
+    frame: object = None; picture: object = None; place_picture: object = None; unreached: tuple = None; asked: set = field(default_factory=set); unread: list = field(default_factory=list)
     objectives: list = field(default_factory=list)  # the reviewer's live instruction leads (the card reads them)
     reread: list = field(default_factory=list); fruitless: set = field(default_factory=set)  # (step, text) read again; unknown-glyph sets a read_text call taught nothing about
     text_at: int = 0  # the decision the last text was read
@@ -52,11 +52,11 @@ class Sensed:
     said: list = field(default_factory=list); said_tail: bool = False  # the conversations read, one stitched record each; whether the last box was left up
     quests: bool = False; refused_now: bool = False  # quests on: the card's one directive source; the last carry_out was refused by the game
     name: str = ""  # who the player is: typed at name entry or given at start (memory/self.json)
+    own_goal: tuple = None  # under --free: (the actor's own goal, the decision it set it)
     goal_key: str = ""  # the card key of what the focus quest points at (the option it tags)
     recalled: list = field(default_factory=list)  # the hits of the last recall action: the next state shows them once
     kind_asked: set = field(default_factory=set)  # the looks the teacher was asked the kind of this run (see mode)
-    rolled: int = 0  # under --free: the last journal entry reflect has summarised; the state shows the lines after it
-    plan_news: list = field(default_factory=list)  # under --free: lines about the plan (checks ignored, steps dropped), shown once
+    names: dict = field(default_factory=dict)  # "track:<id>" or "look:<look>" -> the short name the teacher gave it
 
 
 def runs_dir(): return Path(os.getenv("AVATAR_RUNS", "runs"))
@@ -165,9 +165,10 @@ def _name_kinds(s, model):
     mp = s.map; mp.ascii(); shown = mp.shown
     if not shown: return False
     ax, ay, todo, tracks = *shown["origin"], {}, {}
+    came = mp.way_in(mp.area)  # measured: the door the player came out of is not asked about (the namer called it a person)
     for c, g in shown["glyphs"].items():
         x, y, look = c[0] - mp.pos[0] + PLAYER[0], c[1] - mp.pos[1] + PLAYER[1], mp._look(mp.area, c)
-        if g in "*+" and 0 <= x < COLS and 0 <= y < ROWS and (x, y) not in mp.masked and look and look not in s.kind_asked and not s.looks.label(look, teacher=True): todo.setdefault(look, c)
+        if g[:1] in ("*", "+") and c not in came and 0 <= x < COLS and 0 <= y < ROWS and (x, y) not in mp.masked and look and look not in s.kind_asked and not s.looks.label(look, teacher=True): todo.setdefault(look, c)
     for ident, (t, _) in mp.tracked.items():
         x, y = t.pos[0] - mp.pos[0] + PLAYER[0], t.pos[1] - mp.pos[1] + PLAYER[1]
         if t.area == mp.area and 0 <= x < COLS and 0 <= y < ROWS and ident not in mp.track_kind and ident not in s.kind_asked: tracks[ident] = t.pos
@@ -176,20 +177,27 @@ def _name_kinds(s, model):
     s.kind_asked.update(key for _, key, _ in picks)
     named = {f"{c[0] - ax},{c[1] - ay}": (which, key, c) for which, key, c in picks}
     answers = teacher.kinds(model, card.map_grid(s.frame, mp), list(named))
-    for cell, kind in answers.items():
+    for cell, (kind, name) in answers.items():
         which, key, c = named[cell]
         if which == "look": s.looks.name_kind(key, kind, place=mp.area, cell=c, step=s.step)
         else: mp.track_kind[key] = [kind, "guess"]
+        if name: s.names[f"{which}:{key}"] = name
     return bool(answers)
 
 
 def _place(s, model, game):
-    """One teacher call per area with enough cells, on the decision's picture: its kind, what it looks like ('' when unanswered, so never asked twice) and the ways out it shows."""
+    """One teacher call per area with enough cells, on the place's picture (the screen when there is none): its kind and what it looks like ('' when unanswered, so never asked twice).
+    Asked again once the place has grown by half since the last look."""
     area = s.map.areas.get(s.map.area)
-    if area and area.caption is None and len(area.cells) >= CAPTION_CELLS and s.picture is not None:
-        got = teacher.place(model, s.picture, game) or {"kind": None, "looks_like": "", "exits": []}
-        area.kind, area.caption = got["kind"], got["looks_like"]
-        area.seen_exits = [(e["x"], e["y"], e["what"]) for e in got["exits"]]
+    picture = s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST) if hasattr(s.frame, "convert") else None  # the plain screen: on the labelled picture a town read as a tiled room (9/24 vs 23/24)
+    if not area or picture is None or s.picture is None: return  # a world screen only (s.picture is drawn for one)
+    cells = len(area.cells)
+    second = area.kind is None and area.kind_seen is not None and cells >= area.looked_cells + 10  # a second look, on a screen with new cells, to confirm the kind
+    if not (area.caption is None and cells >= CAPTION_CELLS or area.looked_cells and cells >= 1.5 * area.looked_cells or second): return
+    got = teacher.place(model, picture, game) or {"kind": None, "looks_like": ""}
+    if got["kind"] == area.kind_seen: area.kind = got["kind"]  # indoors / outdoors only once two looks agree
+    area.kind_seen, area.caption = got["kind"], got["looks_like"]
+    area.looked_cells = cells
 
 
 def _order(s, option, wake, order):
@@ -258,7 +266,6 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
     env.press = logged
     out, nones, stop = {"decisions": 0, "stop": "decisions", "name": ""}, 0, None
     heard, late, last = set(), None, None  # texts read before (letters only); late: (journal entry, snapshot at its end) still waiting for the observation its action led to
-    refl = reflect.Reflector()  # under --free: the slow loop's triggers and the plan checks
     try:
         for n in range(1, decisions + 1):
             s.step, model.step, calls, pressed[:] = n, n, getattr(model, "seq", 0), []
@@ -269,7 +276,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             if act.settle_text(env, s): _observe(s); s.watch.see(s, model)
             if len(s.texts) > seen[1]: s.text_at = n
             if s.view.layout == "open" and not s.map.boxed: _crops(s)
-            rv.records.see(s, model)
+            rv.records.see(s, None if free else model)  # under --free the actor sees the screen itself: no captions of sprite crops
             now = _snap(s, rv)
             if last and (now["closed"] > last["closed"] or now["readings"] != last["readings"]): s.map.epoch += 1  # the world may have changed: turned-back edges are testable again
             last = now
@@ -277,22 +284,23 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             stuck = bool(q and s.journal.dry() and s.journal.dry() % STEP_BACK == 0 and card.untested(s))
             if not q and not free and s.journal.dry() and s.journal.dry() % STEP_BACK == 0 and (items := card.untested(s)): rv.stepback(model, s, items)
             order = s.order if s.order and s.order.n < ORDER_CAP and card.kind(s) == "world" else None  # a standing order goes on without asking the decider
-            if see and not order and card.kind(s) == "world": _name_kinds(s, model)  # new kinds are named before the card and its picture are built, so both show them
-            if card.kind(s) == "world" and s.map.area and s.view.layout == "open": s.map.ascii(now=s.step); s.picture = card.map_grid(s.frame, s.map)  # the picture of this decision, measured after the kinds
-            else: s.picture = None
-            _place(s, model, game)  # the eyes read the picture: kind, look and ways out, once per area
-            if free: refl.before(model, s, rv, game)  # reflect, when due, before the state is built: its episode and plan show on this state
+            if see and not free and not order and card.kind(s) == "world": _name_kinds(s, model)  # new kinds are named before the card and its picture are built, so both show them
+            if card.kind(s) == "world" and s.map.area and s.view.layout == "open": s.map.ascii(now=s.step); s.picture = card.map_grid(s.frame, s.map); s.place_picture = card.place_grid(s.map)  # the pictures of this decision, measured after the kinds
+            else: s.picture = s.place_picture = None
+            if not free: _place(s, model, game)  # the eyes read the picture: kind, look and ways out, once per area (under --free the actor reads the screen)
             opts = [] if order or free else card.options(s)
             pick = next((o.n for o in opts if o.kind == "cell"), None)  # the gridded picture goes out only on a decision that offers the grid option
-            pictured = bool(see and card.kind(s) == "world" and s.map.area) if free else see and not pick and card.world_card(s, opts)  # the map picture, when the grid option is not on the card
+            pictured = False if free else see and not pick and card.world_card(s, opts)  # under --free the actor reads text only: its picture changed no choice (11 of 12 points)  # the map picture, when the grid option is not on the card
             text = card.state(s, seen=pictured) if free else "" if order else card.card(s, opts, seen=pictured)
             s.frame.save(folder / "frames" / f"{n:06d}.png")
             fought = health(s.readings, "enemy") is not None  # a battle is on screen or was fought in this decision: its text is not a lead
             images = [] if free else [card.grid(s.frame)] if pick else [card.map_grid(s.frame, s.map)] if pictured else []
-            if free: d = decide.act_list(model, text, [s.picture] if pictured and s.picture is not None else [], game=game)
+            if free: d = decide.act_list(model, text, [s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST)], game=game)  # one brain: the plain screen with the measured state
             else: d = None if order else decide.decide(model, text, len(opts), images, pick, check=lambda data: card.args(s, opts[data["do"] - 1], data), acts=any(o.kind in card.ACTS for o in opts), game=game)
             if free and d is not None and not d.actions: d = None  # an empty list is no reply
             if free and d is not None and d.remember: notes.add(s, d.remember, n)  # the model's fact, at the place it was said
+            if free and d is not None and d.goal: s.own_goal = (d.goal, n)
+            if free and d is not None and d.place_name and s.map.area in s.map.areas: s.map.areas[s.map.area].label = d.place_name
             row = {"step": n, "screen": card.kind(s), "place": (s.map.area and s.map.region()) or s.map.area, "tile": list(s.map.pos), "frame": f"frames/{n:06d}.png"}
             late = None; wake = None; actions = []
             note = "continue" if order else d.note if d else ""
@@ -332,7 +340,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
                 fought |= wake.kind == "battle_end"
                 if wake.typed and (m := re.search(r'now "([^"]*)"', wake.typed)):
                     s.typed |= {x for x in re.split(r"\W+", m.group(1).upper()) if len(x) >= 3}
-                    if typed_name := " ".join(m.group(1).split()): write_name(mem, typed_name, "typed"); named(s, typed_name)  # the name entry: the last value before it closed
+                    if (typed_name := " ".join(m.group(1).split())) and not s.name: write_name(mem, typed_name, "typed"); named(s, typed_name)  # the first name entry only: a later field (a nickname) is not the player's name
                 if len(s.texts) > seen[1]: s.text_at = n
                 for t in s.texts[seen[1]:]:  # the game naming the player ("So your name is RED!") is as good as the name typed
                     if (m := GIVEN.search(" ".join(t.split()))) and m.group(1) != getattr(s, "name", ""): write_name(mem, m.group(1), "game"); named(s, m.group(1))
@@ -342,8 +350,8 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
                 if not free: s.order = _order(s, option, wake, order or s.order)
                 row.update(choice={"verb": verb, "target": target, "why": note, "text": what}, outcome={"effects": wake.effects, "wake": wake.kind})
                 if free: row["actions"] = actions
-            if free: refl.after(s, d)  # the decision's for and check: steps ticked, failed, or ignored
-            rv.records.hear(s); rv.step(model, s, fought)
+            rv.records.hear(s)
+            if not free: rv.step(model, s, fought)  # under --free the actor reads the game's words itself and keeps its own goal
             then = act.then(s, wake, area0) if d or order else "moved on"  # the outcome of the option this decision carried out
             for rec in s.said:
                 if rec.get("at") == n and not rec.get("then"): rec["then"] = then

@@ -7,14 +7,14 @@ from player.looks import LookTable
 from tests.player.screens import FLOOR, Script, sensed, set_kind, view
 
 
-def test_a_cell_the_teacher_named_an_object_is_drawn_as_a_guessed_lowercase_o_and_an_unnamed_one_with_a_star(tmp_path):
+def test_a_cell_the_teacher_only_guessed_is_drawn_unchecked_with_a_star(tmp_path):
     from player.senses import COLS, PLAYER, ROWS
     cells = [[FLOOR] * COLS for _ in range(ROWS)]
     cells[PLAYER[1]][PLAYER[0] + 1] = "OBJ"
     s = sensed(tmp_path, view(cells=cells))
     s.looks.name_kind("OBJ", "object", place="a1", cell=(1, 0), step=1)
     s.map.ascii()
-    assert s.map.shown["glyphs"][(1, 0)] == "o?"  # a guess until A or a move confirms it
+    assert s.map.shown["glyphs"][(1, 0)] == "*1"  # a guess is not a fact until A or a move confirms it
 
 
 def wall(s, at, look="w"):
@@ -36,7 +36,7 @@ def room(tmp_path):
 
 def test_the_map_draws_walls_floor_the_player_exits_and_read_things_and_names_nothing_from_a_caption(tmp_path):
     s = room(tmp_path); text = s.map.ascii(); g = s.map.shown["glyphs"]
-    assert (g[(0, 0)], g[(1, 0)], g[(-2, 0)], g[(0, 4)], g[(1, -2)], g[(-1, 1)]) == ("@", "#", "p", "A", "!", ".")  # the person a game label named: lowercase
+    assert (g[(0, 0)], g[(1, 0)], g[(-2, 0)], g[(0, 4)], g[(1, -2)], g[(-1, 1)]) == ("@", "#", "p1", "A", "!1", ".")  # the person a game label named: lowercase
     assert s.map.shown["origin"] == (-4, -4) and "@ = you at (4,4)" in text
     assert "A (4,8): way out to PALLET, walking DOWN from (4,7) crossed 1 of 1 times" in text and '! (5,2): pressing A facing it showed "Crammed full of books!"' in text
     s.map.areas[s.map.area].caption = "a cozy bedroom"
@@ -50,7 +50,7 @@ def test_a_cell_never_seen_inside_the_map_is_unknown_and_a_floor_cell_unlike_the
     for d in ("UP", "DOWN", "LEFT", "RIGHT"):
         for _ in range(3): s.looks.record("w", d, "blocked", place="p", cell=(0, 0), step=0)
     s.map.ascii(); g = s.map.shown["glyphs"]
-    assert g[(3, 3)] == "?" and g[(0, 4)] == "+" and g[(-4, -4)] != "+"
+    assert g[(3, 3)] == "?" and g[(0, 4)] == "+1" and g[(-4, -4)][:1] != "+"
 
 
 def test_a_world_card_always_offers_go_step_and_use_even_after_they_gave_nothing_new(tmp_path):
@@ -76,7 +76,7 @@ def test_only_what_cannot_run_is_refused_and_the_reason_is_given(tmp_path):
     check = lambda k, **a: card.args(s, opts[k], a)
     assert "off the map" in check("go", x=40, y=0) and "already at" in check("go", x=4, y=4) and check("go", x=5, y=4) == ""  # a wall by its look only: the walk tests it
     e = s.map.edge(s.map.area, (0, 0), "RIGHT"); e.tally["blocked"] += 2; s.map.ascii()
-    assert check("go", x=5, y=4) == "" and "bumped every time" in check("step", dir="RIGHT", n=2)
+    assert check("go", x=5, y=4) == "" and check("step", dir="RIGHT", n=2) == ""  # a step is pressed: the press re-measures
     assert check("go", x=4, y=8) == "" and check("go", x=2, y=4) == ""  # the way out, and beside the person
     assert "1 to 9" in check("step", dir="DOWN", n=0) and check("step", dir="DOWN", n=3) == ""
     assert "dir must be" in check("use", dir="north") and check("use", dir="UP") == ""

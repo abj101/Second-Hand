@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.truth_pokered import MAP_NAMES  # noqa: E402
 
-OAK_MAP = 40
+OAK_PICTURE = 3  # pokered SPRITE_OAK: Oak on screen, in his lab or on the escort
 COLUMNS = ["arm", "run", "decisions", "maps", "oak", "party_at", "invalid", "skipped", "pingpongs", "repeated", "plan_closed", "reflects/dec", "tok/decide"]
 
 
@@ -49,7 +49,7 @@ def score(run_dir):
         name = MAP_NAMES.get(t["map"], str(t["map"]))
         if not maps or maps[-1] != name:
             maps.append(name)
-    oak = any(t["map"] == OAK_MAP or (t["map"] == 0 and t["text_box"]) for t in truth)
+    oak = any(sp.get("picture") == OAK_PICTURE for t in truth for sp in t.get("sprites") or [])  # met Oak, not just walked into his lab
     party_at = next((t["step"] for t in truth if t["party"]), None)
 
     # free path: an action row with wake "skipped"; old path rows carry no actions, so their share is 0

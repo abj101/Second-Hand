@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from player import act, card, reflect
+from player import act, card
 from player.map import Map, _Area
 from tests.agent.fakes import StubModel
 from tests.player.screens import Script, sensed, view
@@ -24,18 +24,12 @@ class Recording(StubModel):
         self.sent.append(repr((args, kwargs))); return super().ask(*args, **kwargs)
 
 
-def test_the_decide_and_reflect_prompts_carry_the_game_brief_and_no_lore(tmp_path):
+def test_the_decide_prompt_carries_the_game_brief_and_no_lore(tmp_path):
     from player.decide import GAME_BRIEF  # missing today
 
     from player import decide
     base = decide._system("base", "Pokémon Red")
     assert GAME_BRIEF in base and "places, people and story" not in base
-
-    model = Recording([reply({"episode": "Started in the house.", "steps": []})])
-    s = sensed(tmp_path)
-    reflect.reflect(model, s, "start", "Pokémon Red")
-    sent = "".join(model.sent)
-    assert GAME_BRIEF in sent and "places, people" not in sent
 
 
 def test_walk_to_a_wall_cell_walks_beside_it_and_says_beside(tmp_path, monkeypatch):
@@ -69,16 +63,3 @@ def test_the_house_door_that_leads_back_to_pallet_is_marked_as_the_way_you_came_
     where = next(l for l in lines if l.startswith("Where:"))
     assert where.strip() != "Where: a2." and ("way out" in where or s.map.areas["a2"].name)  # never a bare id
 
-
-def test_a_step_done_by_new_place_closes_when_the_player_enters_an_unseen_area(tmp_path):
-    s = sensed(tmp_path)  # starts in area a2
-    reflect.save_plan(s.map.folder, {"goal": "Leave the house", "steps": [
-        {"id": "g1", "text": "Leave this place", "status": "doing", "done": {"new_place": True}, "since": 0}], "failed": {}})
-    s.map.areas["a9"] = _Area("a9")  # an area the map has never seen
-    s.map.area = "a9"
-
-    reflect.Reflector().after(s, None)
-
-    step = next(st for st in reflect.load_plan(s.map.folder)["steps"] if st["id"] == "g1")
-    assert step["status"] == "done"
-    assert any(n.startswith("Done: g1") for n in s.plan_news)

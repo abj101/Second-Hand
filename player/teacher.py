@@ -50,13 +50,15 @@ def label_layout(model, frame, readouts=()):
 
 
 def kinds(model, image, cells):
-    """{cell: kind} for the listed "x,y" cells of the labelled screen: only cells that were listed and kinds in KINDS are kept; {} when there is no reply."""
-    user = "What is at each listed cell of this labelled Game Boy screen? Cells: " + "; ".join(cells) + ". Kind: one of " + ", ".join(KINDS) + "."
+    """{cell: (kind, name)} for the listed "x,y" cells of the labelled screen: only cells that were listed and kinds in KINDS are kept; name is at most 4 words, "" when missing; {} when there is no reply."""
+    user = ("What is at each listed cell of this labelled Game Boy screen? Cells: " + "; ".join(cells) + ". Kind: one of " + ", ".join(KINDS) +
+            ". name: a short name of what it is (at most 4 words).")
     schema = {"type": "object", "required": ["items"], "properties": {"items": {"type": "array", "items": {"type": "object", "required": ["cell", "kind"],
-              "properties": {"cell": {"type": "string"}, "kind": {"enum": list(KINDS)}}}}}}
+              "properties": {"cell": {"type": "string"}, "kind": {"enum": list(KINDS)}, "name": {"type": "string"}}}}}}
     data = _ask(model, "kinds", "Name what is on each listed cell of a Game Boy screen.", user, [image], schema)
     items = data.get("items") if data else None
-    return {i["cell"]: i["kind"] for i in items if isinstance(i, dict) and i.get("cell") in cells and i.get("kind") in KINDS} if isinstance(items, list) else {}
+    return {i["cell"]: (i["kind"], " ".join(i["name"].split()[:4]) if isinstance(i.get("name"), str) else "") for i in items
+            if isinstance(i, dict) and i.get("cell") in cells and i.get("kind") in KINDS} if isinstance(items, list) else {}
 
 
 def caption(model, frame, what="place"):
@@ -71,14 +73,12 @@ PLACE_KINDS = ("indoors", "outdoors", "other")
 
 
 def place(model, image, game=""):
-    """{kind, looks_like, exits} for the labelled screen: kind in PLACE_KINDS ("other" when not), looks_like at most 12 words, at most 6 exits with int x,y and a what of at most 4 words; None when there is no reply."""
-    system = (f"The game is {game}. " if game else "") + ("You look at one Game Boy screen. Each cell is labelled x,y. Report only what you see: is this place indoors or outdoors, "
-              "what it looks like in at most 12 words, and the cells that look like a way out (a door, stairs, a mat, a gap in a wall or fence, an open map edge). Do not guess the story.")
-    schema = {"type": "object", "required": ["kind", "looks_like", "exits"], "properties": {"kind": {"enum": list(PLACE_KINDS)}, "looks_like": {"type": "string"},
-              "exits": {"type": "array", "items": {"type": "object", "required": ["x", "y", "what"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "what": {"type": "string"}}}}}}
-    data = _ask(model, "place", system, "Where is this place and what are its ways out?", [image], schema)
+    """{kind, looks_like} for the labelled place picture: kind in PLACE_KINDS ("other" when not), looks_like at most 12 words; None when there is no reply.
+    No ways out: the eyes' guesses were mostly wrong (a bed read as stairs) and cost tens of decisions; ways out come from presses and the picture's ->aN tags."""
+    system = (f"The game is {game}. " if game else "") + ("You look at one Game Boy place. Report only what you see: is this place indoors or outdoors, "
+              "and what it looks like in at most 12 words. The picture is the current screen. Do not guess the story.")
+    schema = {"type": "object", "required": ["kind", "looks_like"], "properties": {"kind": {"enum": list(PLACE_KINDS)}, "looks_like": {"type": "string"}}}
+    data = _ask(model, "place", system, "Where is this place and what does it look like?", [image], schema)
     if data is None: return None
-    text, raw = data.get("looks_like"), data.get("exits")
-    exits = [{"x": e["x"], "y": e["y"], "what": " ".join(e["what"].split()[:4]) if isinstance(e.get("what"), str) else ""} for e in (raw if isinstance(raw, list) else [])
-             if isinstance(e, dict) and type(e.get("x")) is int and type(e.get("y")) is int][:6]
-    return {"kind": data.get("kind") if data.get("kind") in PLACE_KINDS else "other", "looks_like": " ".join(text.split()[:12]) if isinstance(text, str) else "", "exits": exits}
+    text = data.get("looks_like")
+    return {"kind": data.get("kind") if data.get("kind") in PLACE_KINDS else "other", "looks_like": " ".join(text.split()[:12]) if isinstance(text, str) else ""}
