@@ -1,137 +1,141 @@
 # Second Hand
 
-An agent that plays Pokémon Red from the screen alone. It sees pixels, decides with a language model, and presses buttons in the [PyBoy](https://github.com/Baekalfen/PyBoy) emulator. RAM is read only to score runs, never to play. It runs on a small local model (`gemma4:e4b` via Ollama) or on any hosted model with an OpenAI-compatible API: OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Groq, or your own server.
+An AI agent that plays video games from the screen alone: it looks at pixels, asks a language model what to do, and presses buttons. No game data, no map tables, no memory reading.
 
-## How it works
+It plays **Game Boy games** through the [PyBoy](https://github.com/Baekalfen/PyBoy) emulator and is developed on **Pokémon Red**. It runs on a small local model (Ollama) or any hosted model.
 
-One decision at a time (`player/run.py`):
+## Quick start
 
-1. **Observe.** Wait for the screen to settle and cut it into a 10×9 grid of 16 px cells. Text boxes and menus are found by their borders.
-2. **Remember.** Update the map, the people and things seen, the game text read, and the open leads.
-3. **Offer.** Code writes a short situation text and up to 16 numbered options: walk to an exit, talk to a person, explore, pick a menu row, press a button.
-4. **Decide.** The model replies with strict JSON naming one option. It never presses keys itself.
-5. **Act.** Code carries the option out (path-finding, key presses, reading text) and stops on anything new: arrival, a wall, text, a battle.
+You need Python 3.11+ (or Docker) and your own Game Boy ROM.
 
-The rules behind it:
+```bash
+git clone https://github.com/abj101/Second-Hand.git
+cd Second-Hand
+python -m venv .venv
+. .venv/bin/activate                 # Windows: .venv\Scripts\activate
+pip install -r requirements.txt -e ".[dev]"
 
-- **Only measured facts become options.** An exit exists because a press crossed a scene cut there; a wall because a press was blocked.
-- **Ask the model once, read with code after.** A new font glyph or screen layout is named by one model call, then recognised by code.
-- **Generic.** No Pokémon tables, map data or RAM in play. Everything is learned from pixels, presses and game text.
+mkdir Rom                            # put your .gb file in Rom/
+ollama pull gemma4:e4b-it-q4_K_M     # the default local model (https://ollama.com)
 
-Every model call goes through `ask()` in `agent/model.py` and is logged to `calls.jsonl`.
+python scripts/watch_run.py &        # live viewer at http://127.0.0.1:8765
+python -m player.run --boot --run first_run --decisions 50
+```
 
-## Setup
+Open http://127.0.0.1:8765 to watch it play: the screen, each decision and why, the buttons pressed and the map it builds.
 
-Three steps: add the ROM, pick a model, then install with Docker or locally.
+## Choose a model
 
-### 1. Add the ROM
-
-The game is not included. You need your own legally obtained copy of **Pokémon Red (English, Game Boy, `.gb`)**.
-
-1. Make a folder named `Rom` at the repo root (next to this README).
-2. Put the ROM in it, for example `Rom/Pokemon Red.gb`. Any name ending in `.gb` works; if there are several, the first in alphabetical order is used.
-3. Or keep it anywhere and set `POKERED_ROM` to its full path (local runs only; Docker always reads `Rom/`).
-
-`Rom/`, ROMs and save states are gitignored, so they never get committed, and Docker reads the ROM from your checkout without copying it into the image.
-
-### 2. Pick a model
-
-Copy the settings template; it is gitignored, so your keys stay on your machine:
+Copy the template and add a key (`.env` is gitignored):
 
 ```bash
 cp .env.example .env
 ```
 
-Then choose one row, fill in its key in `.env`, and pass its tag with `--model`:
-
-| model | key in `.env` | `--model` example |
+| Provider | Key in `.env` | `--model` |
 |---|---|---|
-| Ollama, local (default) | none: install [Ollama](https://ollama.com), then `ollama pull gemma4:e4b-it-q4_K_M` | none, or any Ollama tag |
+| Ollama (local, default) | none | omit, or any Ollama tag |
 | OpenAI | `OPENAI_API_KEY` | `openai/gpt-4o-mini` |
 | Anthropic | `ANTHROPIC_API_KEY` | `anthropic/<model>` |
-| Google Gemini | `GEMINI_API_KEY` | `gemini/<model>` |
-| DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-flash` or `deepseek/<model>` |
+| Gemini | `GEMINI_API_KEY` | `gemini/<model>` |
+| DeepSeek | `DEEPSEEK_API_KEY` | `deepseek/<model>` |
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter/<vendor>/<model>` |
 | Groq | `GROQ_API_KEY` | `groq/<model>` |
-| Any other OpenAI-compatible server (LM Studio, vLLM, Together, ...) | `OPENAI_COMPAT_BASE_URL` (e.g. `http://localhost:1234/v1`) and, if it needs one, `OPENAI_COMPAT_API_KEY` | `compat/<model>` |
+| Any OpenAI-compatible server | `OPENAI_COMPAT_BASE_URL` (+ `OPENAI_COMPAT_API_KEY`) | `compat/<model>` |
 
-The part after the first `/` is sent to the provider as the model name, so use the name from that provider's model list. A model that can read images works best, since some calls send screenshots. The provider table is `PROVIDERS` in `agent/model.py`; adding a provider is one line there.
-
-Docker reads `.env` by itself. For a local run, load it into your shell first:
+Load `.env` before a local run (Docker does it for you):
 
 ```bash
-set -a; . ./.env; set +a                     # bash / zsh
+set -a; . ./.env; set +a
 ```
-
 ```powershell
-Get-Content .env | Where-Object { $_ -match '^\w+=.' } | ForEach-Object { $k, $v = $_ -split '=', 2; Set-Item "env:$k" $v }
+Get-Content .env | ? { $_ -match '^\w+=.' } | % { $k, $v = $_ -split '=', 2; Set-Item "env:$k" $v }
 ```
 
-### Docker (recommended)
-
-Needs only Docker. Your checkout is mounted at `/app`, so code edits apply without a rebuild.
-
-```bash
-docker compose build
-docker compose up -d viewer                     # live viewer at http://localhost:8765
-docker compose run --rm agent python scripts/run_agent.py --boot --run my_run --decisions 50
-docker compose run --rm test                    # the test suite
-docker compose run --rm agent bash              # a dev shell
-```
-
-The container reaches Ollama on your machine at `host.docker.internal:11434`; set `DOCKER_OLLAMA_URL` to use another server. On Linux, build once with `HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose build` so files in `runs/` belong to you. VS Code can "Reopen in Container" (`.devcontainer/`).
-
-### Local
-
-Python 3.11+.
-
-```bash
-python -m venv .venv
-. .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r requirements.txt -e ".[dev]"
-```
+Models that read images work best. Adding a provider is one line in `PROVIDERS` in `agent/model.py`.
 
 ## Run
 
 ```bash
-python scripts/watch_run.py                                          # live viewer, http://127.0.0.1:8765
-python scripts/run_agent.py --boot --run my_run --decisions 50       # play from a fresh boot
-python scripts/run_agent.py --boot --run my_run --live               # also open the emulator window
-python scripts/run_agent.py --state some.state --run my_run          # start from a saved state
-python scripts/run_agent.py --boot --run my_run --model openai/gpt-4o-mini   # a hosted model
+python -m player.run --boot --run NAME                     # start from power-on
+python -m player.run --state saved.state --run NAME        # start from a save state
 ```
 
-Run these from the repo root, where `Rom/` and `runs/` are looked up.
+| Flag | What it does |
+|---|---|
+| `--run NAME` | output folder `runs/NAME/` (required) |
+| `--decisions N` | stop after N decisions (default 100) |
+| `--model TAG` | model to use (table above) |
+| `--live` | real-time emulator, streamed to the viewer |
+| `--game "Name"` | tell the model which game it is playing |
+| `--goal "..."` | a goal to work toward (default: make progress) |
+| `--free` | the model plans a list of actions (walk to, use, pick, type) instead of choosing one option |
 
-Each run writes to `runs/<name>/`: `trace.jsonl` (one row per decision), `presses.jsonl`, `calls.jsonl`, `frames/` and `memory/`. The viewer follows whichever run changed last.
+Run from the repo root. Each run writes `runs/NAME/`: `trace.jsonl` (decisions), `calls.jsonl` (every model call), `presses.jsonl`, `frames/` and `memory/`.
+
+For Pokémon Red, `python scripts/run_agent.py` takes the same flags and also logs the game's real state (from RAM) next to each decision, to score runs. The agent itself never sees it.
+
+## Other games
+
+**Another Game Boy game:** put its ROM in `Rom/` (or set `POKERED_ROM=/path/to/game.gb`) and pass `--game "Its Name"`. The screen reading assumes a top-down, tile-based game with the player in the middle of the screen, like Pokémon. Other layouts need work in `player/senses.py`.
+
+**A game in a window (PC games, other emulators):** not supported yet. The agent talks to the game through one small object, so a window adapter is a self-contained addition:
+
+```python
+class Env:
+    def screenshot(self) -> PIL.Image.Image: ...     # the current frame
+    def press(self, key: str, frames: int = 8): ...   # "UP" "DOWN" "LEFT" "RIGHT" "A" "B" "START" "SELECT"
+    def tick(self, frames: int = 1): ...              # let time pass
+    def listen(self, fn): ...                         # call fn(image, seq) on every new frame
+```
+
+`PyBoyEnv` in `agent/env_pyboy.py` is the reference version.
+
+## Docker
+
+```bash
+cp .env.example .env
+docker compose build
+docker compose up -d viewer                                   # http://localhost:8765
+docker compose run --rm agent python -m player.run --boot --run NAME
+docker compose run --rm test
+```
+
+Your checkout is mounted, so edits apply without a rebuild. The container uses Ollama on your machine (`host.docker.internal:11434`; override with `DOCKER_OLLAMA_URL`). On Linux, build with `HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose build`.
+
+## How it works
+
+Every decision is one loop in `player/run.py`:
+
+1. **See:** wait for the screen to settle, cut it into 16 px cells, find text boxes and menus by their borders.
+2. **Remember:** update the map, people and things seen, the text read and the open leads.
+3. **Offer:** code writes the situation and a numbered list of things it *knows* can be done: walk to an exit, talk to someone, pick a menu row.
+4. **Decide:** the model answers in strict JSON. It never presses keys itself.
+5. **Act:** code walks the path or presses the keys, and stops as soon as something new happens.
+
+Two rules keep it honest. Only measured facts become options: an exit exists because the player crossed it, and a wall because a press was blocked. And the model is asked once: a new letter or screen layout is named by one call, then recognised by code.
+
+## Troubleshooting
+
+- **`Set POKERED_ROM or place a .gb ROM in Rom/`**: no ROM found. Put a `.gb` file in `Rom/` at the repo root.
+- **`refusing to start: ... GPU memory is already in use`**: another model is loaded on your GPU. Free it, or use a hosted `--model`.
+- **Ollama errors**: check that Ollama is running and `ollama list` shows the model.
 
 ## Repo layout
 
-| folder | what |
+| Folder | Contents |
 |---|---|
-| `player/` | the agent: see, decide, act, remember (`player/run.py` is the loop) |
-| `agent/` | emulator wrapper (PyBoy), model clients, screen odometer |
-| `bench/` | saved game states with pass/fail checks, for repeatable tests |
-| `scripts/` | runner, live viewer, offline experiments and checks |
-| `tests/` | the test suite |
-| `docs/` | spec, testing rules and design decisions |
-
-## Tests
-
-```bash
-python -m pytest
-```
-
-Runs in parallel (`-n auto` is the default). Tests that need the ROM or past runs skip themselves when those are missing, as in CI. Rules for new tests are in [docs/testing.md](docs/testing.md): hermetic, fast, named for the behaviour they check.
+| `player/` | the agent: see, remember, decide, act |
+| `agent/` | emulator wrapper, model clients |
+| `bench/` | saved states with pass/fail checks |
+| `scripts/` | runner, live viewer, evaluation tools |
+| `tests/` | test suite (`python -m pytest`; ROM-dependent tests skip themselves) |
+| `docs/` | spec and testing rules |
 
 ## Contributing
 
-1. Branch from `main`.
-2. Every change ships with tests that follow [docs/testing.md](docs/testing.md); `python -m pytest` must pass.
-3. Keep changes small and generic: no game-specific tables or RAM reads in the agent.
-4. Never commit a ROM, a save state, a `.env` or an API key; keys are read only from environment variables. `.gitignore` covers them; check `git status` before you commit.
-5. Open a pull request describing what changed and how you checked it. CI runs the suite on Linux and Windows.
+Pull requests are welcome. Keep the agent generic (no game-specific tables or memory reads), add tests that follow [docs/testing.md](docs/testing.md), and make sure `python -m pytest` passes. Never commit ROMs, save states or `.env`.
 
 ## License
 
-[MIT](LICENSE). Pokémon is a trademark of Nintendo, Game Freak and Creatures; this project ships no game data.
+[MIT](LICENSE). Pokémon is a trademark of Nintendo, Game Freak and Creatures. This project ships no game data.
