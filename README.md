@@ -79,17 +79,18 @@ For Pokémon Red, `python scripts/run_agent.py` takes the same flags and also lo
 
 **Another Game Boy game:** put its ROM in `Rom/` (or set `POKERED_ROM=/path/to/game.gb`) and pass `--game "Its Name"`. The screen reading assumes a top-down, tile-based game with the player in the middle of the screen, like Pokémon. Other layouts need work in `player/senses.py`.
 
-**A game in a window (PC games, other emulators):** not supported yet. The agent talks to the game through one small object, so a window adapter is a self-contained addition:
+**A game in a window (other emulators, PC games; Windows):** start the game, then point the agent at its window by a piece of its title:
 
-```python
-class Env:
-    def screenshot(self) -> PIL.Image.Image: ...     # the current frame
-    def press(self, key: str, frames: int = 8): ...   # "UP" "DOWN" "LEFT" "RIGHT" "A" "B" "START" "SELECT"
-    def tick(self, frames: int = 1): ...              # let time pass
-    def listen(self, fn): ...                         # call fn(image, seq) on every new frame
+```bash
+python -m player.run --window "mGBA" --run my_run --game "Pokemon Red"
 ```
 
-`PyBoyEnv` in `agent/env_pyboy.py` is the reference version.
+- **Keys.** The default map is mGBA's (arrows, `A=x`, `B=z`, `START=enter`, `SELECT=backspace`). Change any button with `--keys "A=a,B=s"`. Key names are letters, digits, `up down left right enter backspace space tab esc shift ctrl alt`.
+- **Input.** Keys are posted to the window, so the game plays in the background and never takes focus. A game that ignores those (most DirectInput or raw-input PC games) needs `--input focus`, which types as a real keyboard and brings the game to the front before every press.
+- **Screen.** The window is read even when other windows cover it (minimised does not work), and scaled to 160x144 with nearest-neighbour. Set the emulator to a whole-number scale (2x, 3x, ...). If the window shows a border or a menu bar inside the game area, cut it with `--crop x,y,w,h`. `python -m agent.env_window "mGBA"` saves `window.png` (the window) and `window_160.png` (what the agent sees) so you can pick the numbers.
+- **Limits.** `--state` and `--live` are PyBoy-only. `--boot` presses START and A until the first text box. The screen reading is the Game Boy one, so it expects a 160x144 top-down game.
+
+The agent talks to the game through one small object (`screenshot`, `press`, `tick`, `listen`). `PyBoyEnv` in `agent/env_pyboy.py` and `WindowEnv` in `agent/env_window.py` are the two versions, and another one (another OS, another input path) only has to provide those four methods.
 
 ## Docker
 

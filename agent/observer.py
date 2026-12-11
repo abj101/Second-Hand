@@ -65,7 +65,7 @@ def wait_settled(env, *, quiet: int = 24, max_frames: int = 600, memory: int = 2
             acc = tail if crossed else total; acc[:] = [acc[i] + shift[i] for i in (0, 1)]
             if not crossed: last_dir = ("RIGHT" if shift[0] < 0 else "LEFT") if shift[0] else ("DOWN" if shift[1] < 0 else "UP")
     result = lambda frame, settled, waited, blank, stamp=None: Settle(frame, settled, waited, blank, stamp, tuple(total), last_dir, tuple(tail), arrival)
-    quiet = max(1, quiet)
+    quiet, max_frames = max(1, quiet), min(max_frames, getattr(env, "settle_frames", max_frames))  # a real-time env caps the wait in its own frames
     snapshot = getattr(env, "snapshot", None)
     wait_frame = getattr(env, "wait_frame", None)
     if callable(snapshot) and callable(wait_frame):

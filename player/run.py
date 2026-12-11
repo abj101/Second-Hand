@@ -1,5 +1,6 @@
 """The runner: observe, decide, act, journal, one decision at a time, writing the files the live viewer reads.
-  python -m player.run --state PATH | --boot --run NAME [--decisions N] [--model TAG] [--live] [--goal TEXT]"""
+  python -m player.run --state PATH | --boot --run NAME [--decisions N] [--model TAG] [--live] [--goal TEXT]
+  python -m player.run --window TITLE [--boot] [--keys A=x,B=z] [--crop X,Y,W,H] [--input post|focus] --run NAME   (a game in a desktop window, Windows)"""
 import argparse
 import difflib
 import json
@@ -15,6 +16,7 @@ from pathlib import Path
 from PIL import Image, ImageChops
 
 from agent.env_pyboy import PyBoyEnv, find_rom
+from agent.env_window import WindowEnv, parse_crop, parse_keys
 from agent.model import open_client, provider_of
 from agent.observer import wait_settled
 from player import act, card, decide, eyes as eyemod, notes, teacher
@@ -256,7 +258,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
     last_area, dead_run = None, 0
     env.listen(s.senses.listen); s.senses.listen(env.screenshot(), 0)
     publisher = None
-    if isinstance(env, PyBoyEnv):  # headless runs feed the viewer's live frame too (--live hosts publish their own)
+    if isinstance(env, (PyBoyEnv, WindowEnv)):  # headless and window runs feed the viewer's live frame too (--live hosts publish their own)
         from scripts.watch_run import FramePublisher
         from agent.env_pyboy import FrameSnapshot
         publisher, gen = FramePublisher(folder), str(time.monotonic())
@@ -417,8 +419,12 @@ def run_continuous(host, publisher, work):
 def main(argv=None, on_decision=None):
     """on_decision(env, folder, n, row), if given, runs after every decision and may return True to stop."""
     ap = argparse.ArgumentParser()
-    where = ap.add_mutually_exclusive_group(required=True)
+    where = ap.add_mutually_exclusive_group()
     where.add_argument("--state", type=Path); where.add_argument("--boot", action="store_true")
+    ap.add_argument("--window", help="play the game in the desktop window whose title contains this text, instead of a ROM in PyBoy")
+    ap.add_argument("--keys", default="", type=parse_keys, help="with --window: the window's key for each pad button, e.g. A=x,B=z,START=enter (default: mGBA's map)")
+    ap.add_argument("--input", choices=("post", "focus"), default="post", help="with --window: post keys to the window in the background (default), or type them as a real keyboard into the focused window, for games that ignore posted keys")
+    ap.add_argument("--crop", type=parse_crop, help="with --window: the game screen inside the window's client area, x,y,w,h in pixels (default: the whole client area)")
     ap.add_argument("--run", required=True); ap.add_argument("--decisions", type=int, default=100)
     ap.add_argument("--model", default=MODEL); ap.add_argument("--live", action="store_true")
     ap.add_argument("--goal", default="Make progress in the game.")
@@ -427,6 +433,8 @@ def main(argv=None, on_decision=None):
     ap.add_argument("--game", default="", help="the game's name; the model is told it and may use what it knows about the game")
     ap.add_argument("--free", action="store_true", help="the model gets the game state and replies with a list of actions (walk_to, step, use, press, explore, pick, type)")
     a = ap.parse_args(argv)
+    if a.window and (a.state or a.live): ap.error("--window plays the window as it is: no --state or --live")
+    if not (a.window or a.state or a.boot): ap.error("one of --state, --boot or --window is required")
     used = 0 if provider_of(a.model) else gpu_used_mb()  # a hosted API needs no local GPU
     if used > GPU_LIMIT_MB:
         print(f"refusing to start: {used} MB of GPU memory is already in use (limit {GPU_LIMIT_MB} MB); another model session may be running", file=sys.stderr)
@@ -446,7 +454,7 @@ def main(argv=None, on_decision=None):
         except BaseException: publisher.close(); raise
         run_continuous(host, publisher, work)
     else:
-        env = PyBoyEnv(find_rom(), state=state)
+        env = WindowEnv(a.window, keys=a.keys, crop=a.crop, input=a.input) if a.window else PyBoyEnv(find_rom(), state=state)
         try: work(env)
         finally: env.close()
     return 0
