@@ -1,6 +1,6 @@
 # Second Hand
 
-An AI agent that plays video games from the screen alone: it looks at pixels, asks a language model what to do, and presses buttons. No game data, no map tables, no memory reading.
+An agent harness that enables multi-modal models to play video games.
 
 It plays **Game Boy games** through the built-in [PyBoy](https://github.com/Baekalfen/PyBoy) emulator, or a game running in **any window** on Windows (see [Other games](#other-games)). It is developed on **Pokémon Red** and runs on a small local model (Ollama) or any hosted model.
 
