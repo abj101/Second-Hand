@@ -2,7 +2,7 @@
 
 An AI agent that plays video games from the screen alone: it looks at pixels, asks a language model what to do, and presses buttons. No game data, no map tables, no memory reading.
 
-It plays **Game Boy games** through the [PyBoy](https://github.com/Baekalfen/PyBoy) emulator and is developed on **Pokémon Red**. It runs on a small local model (Ollama) or any hosted model.
+It plays **Game Boy games** through the built-in [PyBoy](https://github.com/Baekalfen/PyBoy) emulator, or a game running in **any window** on Windows (see [Other games](#other-games)). It is developed on **Pokémon Red** and runs on a small local model (Ollama) or any hosted model.
 
 ## Quick start
 
