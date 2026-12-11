@@ -4,7 +4,7 @@ import pytest
 from PIL import Image
 
 from agent.observer import wait_settled
-from agent.env_window import KEYS, SIZE, VK, WindowEnv, parse_crop, parse_keys
+from agent.env_window import KEYS, SIZE, VK, WindowEnv, grabber, parse_crop, parse_keys
 from player import run
 from tests.agent.fakes import GridEnv
 
@@ -71,12 +71,57 @@ def test_main_plays_the_named_window_with_its_key_map_and_refuses_a_save_state(t
     monkeypatch.setenv("AVATAR_RUNS", str(tmp_path))
     for name, value in (("gpu_used_mb", lambda: 0), ("open_model", lambda tag, folder: None), ("_boot", lambda env: seen.append("boot")),
                         ("WindowEnv", lambda title, **k: SimpleNamespace(title=title, close=lambda: None, **k)), ("PyBoyEnv", lambda *a, **k: 1 / 0),
-                        ("play", lambda env, *a, **k: seen.append((env.title, env.keys["B"], env.crop, env.input)) or {})):
+                        ("play", lambda env, *a, **k: seen.append((env.title, env.keys["B"], env.crop, env.input, env.mute)) or {})):
         monkeypatch.setattr(run, name, value)
     assert run.main(["--window", "mGBA", "--keys", "B=a", "--crop", "0,20,480,432", "--run", "w", "--decisions", "1"]) == 0
-    assert seen == [("mGBA", "a", (0, 20, 480, 452), "post")]
-    run.main(["--window", "Game", "--input", "focus", "--run", "w", "--decisions", "1"])
-    assert seen[-1] == ("Game", "z", None, "focus")
+    assert seen == [("mGBA", "a", (0, 20, 480, 452), "post", False)]
+    run.main(["--window", "Game", "--input", "focus", "--mute", "--run", "w", "--decisions", "1"])
+    assert seen[-1] == ("Game", "z", None, "focus", True)
     with pytest.raises(SystemExit): run.main(["--window", "mGBA", "--state", "x.state", "--run", "w"])
     with pytest.raises(SystemExit): run.main(["--run", "w"])
     assert "--window" in capsys.readouterr().err
+
+
+def test_mute_waits_for_the_games_sound_then_mutes_it_once_and_gives_it_back_on_close():
+    calls, sessions = [], [0, 1]  # no audio session at start; the game opens one before the first press
+    muter = lambda on: (calls.append(on), sessions.pop(0) if on and sessions else 1)[1]
+    env = WindowEnv("fake", fps=10_000, mute=True, muter=muter, grab=lambda: Image.new("RGB", SIZE), send=lambda vk, up: None, focus=lambda: None)
+    env.press("A", 1); env.press("A", 1)
+    env.close()
+    assert calls == [True, True, False]
+
+
+def test_without_mute_the_games_sound_is_never_touched():
+    calls = []
+    env = WindowEnv("fake", fps=10_000, muter=calls.append, grab=lambda: Image.new("RGB", SIZE), send=lambda vk, up: None, focus=lambda: None)
+    env.press("A", 1); env.close()
+    assert calls == []
+
+
+def test_watch_streams_the_window_between_presses_and_stops_at_close():
+    import threading, time
+    seen, enough = [], threading.Event()
+    env = WindowEnv("fake", fps=1000, grab=lambda: Image.new("RGB", SIZE), send=lambda vk, up: None, focus=lambda: None)
+    env.watch(lambda image, seq: (seen.append((image.size, seq)), len(seen) >= 5 and enough.set()))
+    assert enough.wait(5)  # frames arrive with no press or tick from the agent
+    env.close(); time.sleep(0.05); n = len(seen); time.sleep(0.05)
+    assert len(seen) == n and seen[:5] == [(SIZE, k) for k in range(1, 6)]
+
+
+def test_capture_takes_the_fast_path_only_after_it_matched_the_full_render_on_a_real_frame():
+    blank, game = Image.new("RGB", SIZE), GridEnv().screenshot()
+    calls, frames = [], [blank, game]
+    def grab(fast):
+        calls.append(fast); full = frames[0]
+        return full if not fast else full.copy()
+    grab_one = grabber(grab)
+    assert grab_one() == blank and calls == [False]  # a flat frame proves nothing: no fast try
+    frames.pop(0); grab_one(); grab_one()
+    assert calls == [False, False, True, True]  # matched on the real frame, then fast only
+
+
+def test_a_window_the_fast_copy_sees_black_stays_on_the_full_render():
+    game, calls = GridEnv().screenshot(), []
+    grab_one = grabber(lambda fast: (calls.append(fast), Image.new("RGB", SIZE) if fast else game)[1], tries=3)
+    for _ in range(5): assert grab_one() == game
+    assert calls == [False, True] * 3 + [False, False]

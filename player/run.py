@@ -1,6 +1,6 @@
 """The runner: observe, decide, act, journal, one decision at a time, writing the files the live viewer reads.
   python -m player.run --state PATH | --boot --run NAME [--decisions N] [--model TAG] [--live] [--goal TEXT]
-  python -m player.run --window TITLE [--boot] [--keys A=x,B=z] [--crop X,Y,W,H] [--input post|focus] --run NAME   (a game in a desktop window, Windows)"""
+  python -m player.run --window TITLE [--boot] [--keys A=x,B=z] [--crop X,Y,W,H] [--input post|focus] [--mute] --run NAME   (a game in a desktop window, Windows)"""
 import argparse
 import difflib
 import json
@@ -262,7 +262,8 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
         from scripts.watch_run import FramePublisher
         from agent.env_pyboy import FrameSnapshot
         publisher, gen = FramePublisher(folder), str(time.monotonic())
-        env.listen(lambda image, seq: publisher.publish(FrameSnapshot(gen, seq, time.monotonic(), image)))
+        feed = lambda image, seq: publisher.publish(FrameSnapshot(gen, seq, time.monotonic(), image))
+        env.watch(feed) if isinstance(env, WindowEnv) else env.listen(feed)  # a window plays on between presses, so it is watched, not ticked
     press, pressed = env.press, []
     def logged(key, *a, **k): pressed.append(key); return press(key, *a, **k)
     env.press = logged
@@ -424,6 +425,7 @@ def main(argv=None, on_decision=None):
     ap.add_argument("--window", help="play the game in the desktop window whose title contains this text, instead of a ROM in PyBoy")
     ap.add_argument("--keys", default="", type=parse_keys, help="with --window: the window's key for each pad button, e.g. A=x,B=z,START=enter (default: mGBA's map)")
     ap.add_argument("--input", choices=("post", "focus"), default="post", help="with --window: post keys to the window in the background (default), or type them as a real keyboard into the focused window, for games that ignore posted keys")
+    ap.add_argument("--mute", action="store_true", help="with --window: mute the game's sound while the agent plays (restored at the end)")
     ap.add_argument("--crop", type=parse_crop, help="with --window: the game screen inside the window's client area, x,y,w,h in pixels (default: the whole client area)")
     ap.add_argument("--run", required=True); ap.add_argument("--decisions", type=int, default=100)
     ap.add_argument("--model", default=MODEL); ap.add_argument("--live", action="store_true")
@@ -454,7 +456,7 @@ def main(argv=None, on_decision=None):
         except BaseException: publisher.close(); raise
         run_continuous(host, publisher, work)
     else:
-        env = WindowEnv(a.window, keys=a.keys, crop=a.crop, input=a.input) if a.window else PyBoyEnv(find_rom(), state=state)
+        env = WindowEnv(a.window, keys=a.keys, crop=a.crop, input=a.input, mute=a.mute) if a.window else PyBoyEnv(find_rom(), state=state)
         try: work(env)
         finally: env.close()
     return 0

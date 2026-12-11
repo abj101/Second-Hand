@@ -82,12 +82,14 @@ For Pokémon Red, `python scripts/run_agent.py` takes the same flags and also lo
 **A game in a window (other emulators, PC games; Windows):** start the game, then point the agent at its window by a piece of its title:
 
 ```bash
-python -m player.run --window "mGBA" --run my_run --game "Pokemon Red"
+python -m player.run --window "mGBA" --mute --run my_run --game "Pokemon Red"
 ```
 
 - **Keys.** The default map is mGBA's (arrows, `A=x`, `B=z`, `START=enter`, `SELECT=backspace`). Change any button with `--keys "A=a,B=s"`. Key names are letters, digits, `up down left right enter backspace space tab esc shift ctrl alt`.
 - **Input.** Keys are posted to the window, so the game plays in the background and never takes focus. A game that ignores those (most DirectInput or raw-input PC games) needs `--input focus`, which types as a real keyboard and brings the game to the front before every press.
 - **Screen.** The window is read even when other windows cover it (minimised does not work), and scaled to 160x144 with nearest-neighbour. Set the emulator to a whole-number scale (2x, 3x, ...). If the window shows a border or a menu bar inside the game area, cut it with `--crop x,y,w,h`. `python -m agent.env_window "mGBA"` saves `window.png` (the window) and `window_160.png` (what the agent sees) so you can pick the numbers.
+- **Sound.** `--mute` mutes the game for the run (only that window's program, as the Windows volume mixer would) and gives the sound back at the end.
+- **Live view.** The window is captured at the game's frame rate for the whole run, also while the model is thinking, and the viewer always shows the newest frame as it was captured.
 - **Limits.** `--state` and `--live` are PyBoy-only. `--boot` presses START and A until the first text box. The screen reading is the Game Boy one, so it expects a 160x144 top-down game.
 
 The agent talks to the game through one small object (`screenshot`, `press`, `tick`, `listen`). `PyBoyEnv` in `agent/env_pyboy.py` and `WindowEnv` in `agent/env_window.py` are the two versions, and another one (another OS, another input path) only has to provide those four methods.

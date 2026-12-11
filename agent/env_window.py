@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import sys
+import threading
 import time
 from ctypes import wintypes
 from typing import Callable
@@ -51,19 +52,38 @@ class WindowEnv:
     settle_frames = 120  # wait_settled's cap: 2 s at 60 fps; the default 600 frames is 10 real seconds on a screen that never goes still
 
     def __init__(self, title: str, *, keys: dict[str, str] | None = None, crop: tuple[int, int, int, int] | None = None, fps: float = 60.0,
-                 input: str = "post", grab: Callable | None = None, send: Callable | None = None, focus: Callable | None = None) -> None:
+                 input: str = "post", mute: bool = False, grab: Callable | None = None, send: Callable | None = None, focus: Callable | None = None,
+                 muter: Callable[[bool], int] | None = None) -> None:
         self.name, self.keys, self.crop, self.period = title, keys or dict(KEYS), crop, 1 / fps
-        if grab is None or send is None or focus is None:
+        if grab is None or send is None or focus is None or (mute and muter is None):
             hwnd = _find(title)
+            muter = muter or (lambda on, pid=_pid(hwnd): _mute(pid, on))
             post = input == "post"
-            grab = grab or (lambda: _grab(hwnd))
+            grab = grab or grabber(lambda fast: _grab(hwnd, fast))
             send = send or ((lambda vk, up: _post(hwnd, vk, up)) if post else _send)
             focus = focus or ((lambda: None) if post else (lambda: _focus(hwnd)))
         self._grab, self._send, self._focus = grab, send, focus
-        self._seq, self._listeners, self._next = 0, [], time.monotonic()
+        self._seq, self._listeners, self._next, self._stop = 0, [], time.monotonic(), threading.Event()
+        self._muter, self._muted = (muter, False) if mute else (None, True)
+        self._mute_now()
+
+    def _mute_now(self) -> None:
+        """The game's sound is muted once its process has an audio session; until then every press tries again."""
+        if not self._muted: self._muted = self._muter(True) > 0
 
     def inputs(self) -> tuple[str, ...]: return PAD
     def listen(self, fn): self._listeners.append(fn)
+
+    def watch(self, fn) -> None:
+        """Call fn(image, seq) from a thread of its own at the game's frame rate until close(), whatever the agent is doing:
+        the game runs on while the model thinks, and a viewer fed from here shows it as it happens."""
+        def loop():
+            seq, due = 0, time.monotonic()
+            while not self._stop.is_set():
+                try: fn(self.screenshot(), seq := seq + 1)
+                except Exception as e: print(f"window watch stopped: {e}", file=sys.stderr, flush=True); return  # the window closed
+                due = max(due + self.period, time.monotonic()); self._stop.wait(due - time.monotonic())
+        threading.Thread(target=loop, name="window-watch", daemon=True).start()
 
     def screenshot(self) -> Image.Image:
         image = self._grab().convert("RGB")
@@ -84,6 +104,7 @@ class WindowEnv:
 
     def press(self, key: str, frames: int = 8, on_frame: Callable[[Image.Image], None] | None = None) -> None:
         if key not in PAD: raise ValueError(f"Unsupported pad input: {key}")
+        self._mute_now()
         self._focus()
         vk = VK[self.keys[key]]
         self._send(vk, False)
@@ -95,7 +116,9 @@ class WindowEnv:
 
     def save(self, path: str) -> None: raise NotImplementedError("a window game has no save states here; use the game's own save")
     load = save
-    def close(self) -> None: pass
+    def close(self) -> None:
+        self._stop.set()
+        if self._muter and self._muted: self._muter(False)  # give the game its sound back
 
 
 # ---- the Windows boundary (ctypes, no extra packages) ----
@@ -113,7 +136,7 @@ def _dlls():
                                  (user32, "GetWindowTextLengthW", [H], I), (user32, "GetWindowTextW", [H, wintypes.LPWSTR, I], I), (user32, "IsWindowVisible", [H], wintypes.BOOL),
                                  (gdi32, "CreateCompatibleDC", [H], H), (gdi32, "CreateCompatibleBitmap", [H, I, I], H), (gdi32, "SelectObject", [H, H], H),
                                  (gdi32, "DeleteObject", [H], wintypes.BOOL), (gdi32, "DeleteDC", [H], wintypes.BOOL),
-                                 (gdi32, "GetDIBits", [H, H, U, U, H, H, U], I)):
+                                 (gdi32, "GetDIBits", [H, H, U, U, H, H, U], I), (gdi32, "BitBlt", [H, I, I, I, I, H, I, I, wintypes.DWORD], wintypes.BOOL)):
         getattr(dll, name).argtypes, getattr(dll, name).restype = args, res
     try: user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2: client rects in real pixels
     except (AttributeError, OSError): pass
@@ -154,8 +177,10 @@ def _focus(hwnd: int) -> None:
         raise RuntimeError("the game window does not have focus; click it and run again")
 
 
-def _grab(hwnd: int) -> Image.Image:
-    """The window's client area as the window draws it, covered or not (~17 ms; a desktop copy would show whatever is on top)."""
+def _grab(hwnd: int, fast: bool = False) -> Image.Image:
+    """The window's client area as the window draws it, covered or not. PrintWindow asks the compositor for a full render
+    (GPU-drawn windows too) and waits for its next frame, ~17 ms; fast copies the window's own surface (BitBlt, ~1 ms),
+    which a GPU-drawn window can leave black. A desktop copy would show whatever is on top, so neither reads the screen."""
     user32, gdi32, _ = _dlls()
     rect = wintypes.RECT()
     if not user32.GetClientRect(hwnd, ctypes.byref(rect)): raise LookupError("the game window is gone")
@@ -163,13 +188,35 @@ def _grab(hwnd: int) -> Image.Image:
     screen = user32.GetDC(None); mem = gdi32.CreateCompatibleDC(screen); bmp = gdi32.CreateCompatibleBitmap(screen, w, h)
     try:
         gdi32.SelectObject(mem, bmp)
-        if not user32.PrintWindow(hwnd, mem, 3): raise OSError("PrintWindow failed")  # PW_CLIENTONLY | PW_RENDERFULLCONTENT (GPU-drawn windows too)
+        if fast:
+            window = user32.GetDC(hwnd)
+            try: ok = gdi32.BitBlt(mem, 0, 0, w, h, window, 0, 0, 0x00CC0020)  # SRCCOPY
+            finally: user32.ReleaseDC(hwnd, window)
+            if not ok: raise OSError("BitBlt failed")
+        elif not user32.PrintWindow(hwnd, mem, 3): raise OSError("PrintWindow failed")  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
         info = (ctypes.c_uint32 * 10)(40, w, -h & 0xFFFFFFFF, 1 | (32 << 16), 0, 0, 0, 0, 0, 0)  # BITMAPINFOHEADER, top-down 32 bpp
         buf = ctypes.create_string_buffer(w * h * 4)
         gdi32.GetDIBits(mem, bmp, 0, h, buf, info, 0)
         return Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1)
     finally:
         gdi32.DeleteObject(bmp); gdi32.DeleteDC(mem); user32.ReleaseDC(None, screen)
+
+
+def grabber(grab: Callable[[bool], Image.Image], tries: int = 20) -> Callable[[], Image.Image]:
+    """grab(fast) -> a grab that takes the fast path once it has shown the same picture as the full render on a frame that is not
+    one flat colour (a blank frame proves nothing); after `tries` mismatches (a GPU-drawn window, or a game that kept moving
+    between the two) it stays on the full render, which is always right, only slower."""
+    state = {"fast": None, "left": tries}
+    def grab_one():
+        if state["fast"]: return grab(True)
+        full = grab(False)
+        if state["fast"] is None and any(lo != hi for lo, hi in full.getextrema()):
+            if grab(True).tobytes() == full.tobytes(): state["fast"] = True
+            else:
+                state["left"] -= 1
+                if not state["left"]: state["fast"] = False
+        return full
+    return grab_one
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -195,6 +242,52 @@ def _send(vk: int, up: bool) -> None:
     flags = 0x0008 | (0x0002 if up else 0) | (0x0001 if vk in EXTENDED else 0)  # SCANCODE | KEYUP | EXTENDEDKEY
     event = _INPUT(1, _INPUT._U(ki=_KEYBDINPUT(0, user32.MapVirtualKeyW(vk, 0), flags, 0, 0)))
     if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_INPUT)) != 1: raise OSError(ctypes.get_last_error(), "SendInput was blocked")
+
+
+def _pid(hwnd: int) -> int:
+    pid = wintypes.DWORD(); _user32().GetWindowThreadProcessId(hwnd, ctypes.byref(pid)); return pid.value
+
+
+def _guid(text: str):
+    g = (ctypes.c_byte * 16)(); ctypes.oledll.ole32.CLSIDFromString(text, ctypes.byref(g)); return g
+
+
+def _com(ptr, index: int, *args):
+    """Call method `index` of a COM interface pointer (its vtable slot); a failed HRESULT raises OSError. Pass ctypes instances, not byref()."""
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    return ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *[type(a) for a in args])(vtbl[index])(ptr, *args)
+
+
+def _mute(pid: int, on: bool) -> int:
+    """Mute (or unmute) every audio session of process `pid` on every active output device, as the volume mixer does; returns
+    how many. A process gets a session only once it plays sound, so 0 can mean 'not yet'."""
+    ole32, P = ctypes.oledll.ole32, ctypes.c_void_p
+    try: ole32.CoInitializeEx(None, 2)  # apartment-threaded: the audio session objects answer QueryInterface only there
+    except OSError: pass  # this thread is already initialised in another mode, which works as well
+    held, done = [], 0
+    def get(ptr, index, *args):
+        res = P(); _com(ptr, index, *args, ctypes.pointer(res)); held.append(res); return res
+    try:
+        enum = P(); held.append(enum)
+        ole32.CoCreateInstance(_guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), None, 23, _guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}"), ctypes.byref(enum))
+        devices = get(enum, 3, ctypes.c_int(0), wintypes.DWORD(1))                         # EnumAudioEndpoints(eRender, ACTIVE)
+        count = wintypes.UINT(); _com(devices, 3, ctypes.pointer(count))
+        for d in range(count.value):
+            device = get(devices, 4, wintypes.UINT(d))
+            manager = get(device, 3, ctypes.pointer(_guid("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")), wintypes.DWORD(23), P())  # Activate(IAudioSessionManager2)
+            sessions = get(manager, 5)                                                      # GetSessionEnumerator
+            n = ctypes.c_int(); _com(sessions, 3, ctypes.pointer(n))
+            for i in range(n.value):
+                control = get(sessions, 4, ctypes.c_int(i))
+                control2 = get(control, 0, ctypes.pointer(_guid("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")))  # QueryInterface(IAudioSessionControl2)
+                owner = wintypes.DWORD(); _com(control2, 14, ctypes.pointer(owner))           # GetProcessId
+                if owner.value != pid: continue
+                volume = get(control, 0, ctypes.pointer(_guid("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")))  # QueryInterface(ISimpleAudioVolume)
+                _com(volume, 5, wintypes.BOOL(on), P()); done += 1                          # SetMute(on, no event context)
+    finally:
+        for ptr in reversed(held):
+            if ptr: _com(ptr, 2)                                                            # Release
+    return done
 
 
 if __name__ == "__main__":

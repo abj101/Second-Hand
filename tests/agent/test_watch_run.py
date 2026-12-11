@@ -295,3 +295,23 @@ def test_a_free_trace_row_reaches_the_page_with_its_actions_and_the_page_shows_e
     (tmp_path / "trace.jsonl").write_text(json.dumps({"step": 1, "choice": {"verb": "walk_to", "text": "walk_to (3,4); use UP"}, "actions": acts}) + "\n", encoding="utf-8")
     assert RunState(tmp_path).state(0)["rows"][0]["actions"] == acts
     assert '["actions",acts]' in PAGE
+
+
+def test_a_request_never_waits_for_a_slow_rescan_and_the_newer_run_shows_once_it_lands(tmp_path, monkeypatch):
+    import threading
+    from scripts import watch_run
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir(); (old / "trace.jsonl").write_text("", encoding="utf-8"); os.utime(old / "trace.jsonl", (1, 1))
+    follow = Follow(None, tmp_path)
+    assert follow.current().run == old
+    gate, real = threading.Event(), watch_run.read_live_frame
+    monkeypatch.setattr(watch_run, "read_live_frame", lambda run: (gate.wait(5), real(run))[1])  # a rescan as slow as a Docker bind mount
+    new.mkdir(); (new / "trace.jsonl").write_text("", encoding="utf-8"); os.utime(new / "trace.jsonl", (9, 9))
+    follow._rescan_at = 0
+    started = time.monotonic()
+    assert follow.current().run == old and follow.current().run == old  # served from the last scan while the new one runs
+    assert time.monotonic() - started < 1
+    gate.set()
+    deadline = time.monotonic() + 5
+    while follow._selection != new and time.monotonic() < deadline: time.sleep(0.01)
+    assert follow.current().run == new

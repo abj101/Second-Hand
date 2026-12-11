@@ -209,14 +209,21 @@ class Follow:
     """Pinned run or most recently active run, considering trace and source-frame progress."""
     def __init__(self, run: Path | None, root: Path) -> None:
         self.pinned, self.root, self.states, self.activity, self.observed = run, Path(root), {}, {}, {}
-        self._selection, self._rescan_at = None, 0
+        self._selection, self._rescan_at, self._scanning = None, 0, threading.Lock()
 
     def current(self) -> RunState:
+        """The run to show. A request never waits for a rescan (all runs are stat'ed and read: slow over a Docker bind mount), only the first."""
         if self.pinned: run = self.pinned
         else:
+            if self._selection is None: self._scan()
+            elif time.monotonic() >= self._rescan_at and self._scanning.acquire(blocking=False):
+                threading.Thread(target=self._scan, args=(True,), daemon=True).start()
+            run = self._selection
+        return self.states.setdefault(run.resolve(), RunState(run))
+
+    def _scan(self, locked: bool = False) -> None:
+        try:
             mono_now = time.monotonic()
-            if self._selection is not None and mono_now < self._rescan_at:
-                return self.states.setdefault(self._selection.resolve(), RunState(self._selection))
             candidates, wall_now = set(), time.time()
             if self.root.exists(): candidates.update(p.parent for p in self.root.glob("*/trace.jsonl"))
             if self.root.exists(): candidates.update(p.parent for p in self.root.glob(f"*/{LIVE_FILE}"))
@@ -231,9 +238,10 @@ class Follow:
                 elif trace != old_trace: self.activity[key] = max(self.activity.get(key, 0), trace)
                 if marker and marker != old_marker: self.activity[key] = max(self.activity.get(key, 0), source_time)
                 self.observed[key] = trace, marker
-            run = max(candidates, key=lambda p: self.activity.get(p.resolve(), 0)) if candidates else self.root
-            self._selection, self._rescan_at = run, mono_now + .25
-        return self.states.setdefault(run.resolve(), RunState(run))
+            self._selection = max(candidates, key=lambda p: self.activity.get(p.resolve(), 0)) if candidates else self.root
+            self._rescan_at = time.monotonic() + .25
+        finally:
+            if locked: self._scanning.release()
 
 
 def handler(follow: Follow):
