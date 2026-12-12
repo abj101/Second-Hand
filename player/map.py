@@ -548,8 +548,10 @@ class Map:
         if area not in self.areas: return []
         a, reach, out = self.areas[area], self._search(area)[1], []
         share = Counter(a.cells.values())
+        empty = {(e.pos[0] + DELTA[e.dir][0], e.pos[1] + DELTA[e.dir][1]) for e in self.edges.values()  # A pressed facing it showed nothing: tried, not odd any more
+                 if e.area == area and e.dir in DELTA and e.asked["none"] and not e.asked["text"]}  # (w_mark 3/3 starters vs 1/3: the model went back to such marks up to 20 times)
         for at, look in a.cells.items():
-            if share[look] > 2 or at in a.walked or self.believe(area, at)[0] in WALK or self.kind(area, at)[0] in LABELLED: continue
+            if share[look] > 2 or at in a.walked or at in empty or self.believe(area, at)[0] in WALK or self.kind(area, at)[0] in LABELLED: continue
             near = [reach[n] for dx, dy in DELTA.values() if (n := (at[0] + dx, at[1] + dy)) in reach]
             if near: out.append((min(near) + 1, at, look))
         return sorted(out)[:cap]
@@ -683,7 +685,7 @@ class Map:
                 if self.believe(area, ahead)[0] == "unknown": out.append((0, steps, at, d))
                 elif self.maybe_out(area, at, d): out.append((1000 * near_back(at) + share.get(self._look(area, at), 99), steps, at, d))  # a look that led out before: the rarest cell stood on (a mat) first, the mat the player came in on last
         likes = lambda u: self.chance((u[2][0] + DELTA[u[3]][0], u[2][1] + DELTA[u[3]][1])) or 0
-        return [(n, at, d) for _, n, at, d in sorted(out, key=lambda u: (-likes(u), u[0], u[1]))]
+        return [(n, at, d) for _, n, at, d in sorted(out, key=lambda u: (u[0], u[1], -likes(u)))]  # nearest first, the net breaks ties (likes first walked 20 steps south past an edge 5 away)
 
     def last_pos(self, area):
         """Where the player last stood in `area` (its own position when there), else a cell it stood on, else None."""
@@ -712,7 +714,7 @@ class Map:
                 e = self.edges.get((area, at, d)); ahead = self._look(area, (at[0] + dx, at[1] + dy))
                 if under and ahead and not (e and e.tries) and (x := self.looks.expect(ahead, d, under=under, pair_only=True)) and x[0] == "cut": out.append((steps, at, d))
         likes = lambda u: self.chance((u[1][0] + DELTA[u[2]][0], u[1][1] + DELTA[u[2]][1])) or 0
-        return sorted(out, key=lambda u: (-likes(u), u[0]))
+        return sorted(out, key=lambda u: (u[0], -likes(u)))
 
     def rim(self, area=None):
         """[(rarity, cell, direction)] of the room's edge: cells the player can reach with a side that is not floor and was never pressed from there, the look stood on that fewest cells share first

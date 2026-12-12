@@ -282,3 +282,11 @@ def test_steering_is_the_start_instructions_then_the_live_file_lines(tmp_path):
     assert run.steering(tmp_path, ["Do not nickname your Pokémon."]) == ["Do not nickname your Pokémon."]
     (tmp_path / run.STEER).write_text("Go north first.\n\n# a comment\n", encoding="utf-8")  # written by the user while the agent runs
     assert run.steering(tmp_path, ["Do not nickname your Pokémon."]) == ["Do not nickname your Pokémon.", "Go north first."]
+
+
+def test_said_lines_drop_scrolled_rows():
+    """A scrolling box repeats its last row as the next box's first: once only, packed, verbatim."""
+    from player.card import said_lines
+    boxes = ["OAK: It's unsafe!\nWild POKéMON live", "Wild POKéMON live\nin tall grass!", "Here are 3\nPOKéMON!"]
+    assert said_lines(boxes) == ["OAK: It's unsafe! Wild POKéMON live in tall grass! Here are 3 POKéMON!"]
+    assert said_lines(["a" * 60, "b" * 60], n=1) == ["b" * 60]
