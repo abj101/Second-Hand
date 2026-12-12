@@ -30,22 +30,6 @@ def test_a_glyph_is_confident_after_two_agreeing_votes_and_never_with_a_disagree
     assert Letters(tmp_path / "l.jsonl").char("a") is None  # the file reloads into the same votes
 
 
-def test_learn_aligns_a_reading_with_a_text_row_and_votes_each_position(tmp_path):
-    t = Letters(tmp_path / "l.jsonl")
-    cast = t.learn(grid(r14="|Hello there!      |", r16="|Bye|"), "Hello there!", step=1)
-    assert cast == 9  # the 9 distinct (glyph, char) pairs of the 18 columns of the seed row 14; the line does not fit row 16
-    t.learn(grid(r14="|Hello there!      |"), "Hello there!", step=2)
-    assert [t.char(f"g{c}") for c in "Helo !"] == list("Helo !") and t.char("gz") is None
-
-
-def test_learn_refuses_a_line_whose_length_differs_by_more_than_two(tmp_path):
-    t = Letters(tmp_path / "l.jsonl")
-    assert t.learn(grid(r14="|Hello there!      |"), "Hello there! and then some more", step=1) == 0  # cold start: longer than the 18 columns
-    two_frames(t, r14="|Hello there!      |")
-    warm = grid(r5="  tqwxyzke  ")
-    assert t.learn(warm, "tqwxyzkeabcdefg", step=3) == 0 and t.learn(warm, "tqwxyzke", step=4) == 6  # blank known: the row is a candidate; unknown glyphs are pinned between known ones
-
-
 def test_read_returns_known_rows_exactly_and_marks_unknown_glyphs(tmp_path):
     t = Letters()
     for c in "HI ": t.vote(f"g{c}", c, source="guess", step=1); t.vote(f"g{c}", c, source="guess", step=2)

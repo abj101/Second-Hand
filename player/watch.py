@@ -138,7 +138,7 @@ class Watchers:
     def see(self, s, model):
         """The teacher's first sight of a layout (its kind and its readouts in one call), then one call per batch of new candidates, at most NAMINGS per layout."""
         layout = s.view.layout
-        if layout == "open": s.readings, s.status = [], ""; return
+        if layout == "open": s.readings, s.status, s.battle = [], "", False; return
         fresh = [c for c in candidates(s) if not any(same(c, k) for k in self.asked[layout])]
         new = layout not in s.layouts
         if new or fresh and self.calls[layout] < NAMINGS:
@@ -151,15 +151,20 @@ class Watchers:
                     w = {**fresh[n - 1], "owner": owner, "label": lab, "miss": 0}; self.named[layout].append(w)
                     self._log("watchers.jsonl", {"layout": layout, "kind": w["kind"], "where": w["where"], "owner": owner, "label": lab, "source": "guess", "step": s.step})
         self.owners(s, model)
+        s.battle = s.layouts.get(layout) == "battle" and len(self.pair(layout)[1]) == 2  # the teacher's guess, held only with its measured sign: two health bars drawn alike
         s.readings = self.read(s); s.status = status(s.readings, self.drops)
+
+    def pair(self, layout):
+        """(the health bars named on this layout, the two of them drawn alike or []): the two sides' bars share a width; the rest are box borders the teacher took for bars."""
+        health = [w for w in self.named[layout] if w["kind"] == "bar" and w["label"] == "health" and not w.get("dropped")]
+        widths = Counter(w["where"][2] - w["where"][0] for w in health)
+        return health, next(([w for w in health if w["where"][2] - w["where"][0] == n] for n, c in widths.items() if c == 2), [])
 
     def owners(self, s, model):
         """Which of two health bars is the player's: asked as a two-way question on the two bars alone, because the naming call (a dozen readouts at once) swaps them.
         The health numbers in each bar's panel take their bar's owner. Once per layout."""
         layout = s.view.layout
-        health = [w for w in self.named[layout] if w["kind"] == "bar" and w["label"] == "health" and not w.get("dropped")]
-        widths = Counter(w["where"][2] - w["where"][0] for w in health)  # the two sides' bars are drawn alike: a width held by exactly two bars is the pair, the rest are box borders the teacher took for bars
-        pair = next(([w for w in health if w["where"][2] - w["where"][0] == n] for n, c in widths.items() if c == 2), [])
+        health, pair = self.pair(layout)
         if len(pair) != 2 or self.calls[layout, "owner"]: return
         for w in health:
             if w not in pair: self._drop(layout, w, "not one of the two matching health bars")

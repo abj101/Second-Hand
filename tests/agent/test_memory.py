@@ -1,6 +1,6 @@
 import json
 
-from agent.memory import OUTCOME_CAP, Looks, Memory, normalize_kind
+from agent.memory import OUTCOME_CAP, Looks, Memory
 
 
 def test_looks_load_deduplicates_and_reports_mixed_evidence(tmp_path):
@@ -54,14 +54,6 @@ def test_looks_carry_look_is_set_by_a_carried_label_and_survives_reload(tmp_path
     assert "a" in Looks(path, "next").carry_looks
 
 
-def test_normalize_kind_folds_spaces_and_ui():
-    from agent.memory import normalize_kind
-    assert normalize_kind("dialogue box") == "dialogue_box"
-    assert normalize_kind("Menu Items") == "menu_item"
-    assert normalize_kind("ui") == "ui_element"
-    assert normalize_kind("exit: door") == "exit"
-
-
 def test_pooled_outcomes_are_summed_once_until_a_new_row_arrives(tmp_path):
     looks = Looks(tmp_path / "l.jsonl", run="r")
     for i, look in enumerate("ABC"): looks.add(look, "UP:blocked", "room", (i, 0), i)
@@ -93,5 +85,3 @@ def test_memory_rows_read_back_the_jsonl_stores_a_run_wrote_and_skip_damaged_lin
     assert mem.rows("places") == [{"id": "a", "v": 2}] and mem.get("places", "a")["v"] == 2 and mem.rows("tiles") == []
 
 
-def test_normalize_kind_folds_spaces_and_ui_alias_forms():
-    assert normalize_kind("doorway") == "door" and normalize_kind("Menu Items") == "menu_item"

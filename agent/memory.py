@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 
-ACTOR_KINDS = {"person", "npc", "character", "enemy", "monster", "animal"}
 OUTCOME_CAP = 20  # enough presses to settle a majority per look+direction; raise if a look needs finer rates.
 
 
@@ -70,20 +69,6 @@ class Looks:
         members = self.members(look); key = (members[0], direction)
         if key not in self._sums: self._sums[key] = sum((Counter(self.outcome_counts.get((member, direction), {})) for member in members), Counter())
         return self._sums[key]
-
-
-def normalize_kind(kind: str) -> str:
-    value = "_".join(str(kind or "").casefold().split(":", 1)[0].split())  # "dialogue box" == "dialogue_box"
-    value = value[:-1] if value.endswith("s") else value
-    return {"doorway": "door", "ui": "ui_element"}.get(value, value)
-
-
-def _is_exit(kind, name) -> bool:  # category is part of identity: a passage is never the same thing as a wall or a sign on its tile
-    return normalize_kind(kind) == "exit" or str(name or "").casefold().startswith("exit:")
-
-
-def _actor(row: dict) -> bool:
-    return row.get("anchor") == "actor" or normalize_kind(row.get("kind")) in ACTOR_KINDS
 
 
 class Memory:

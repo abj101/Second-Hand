@@ -1,5 +1,4 @@
 """Teacher: one model call per question. Each function returns plain values; the caller stores them as source "guess"."""
-from player.looks import KINDS
 
 LAYOUTS = ("world", "dialogue", "menu", "battle", "other")
 OWNERS, LABELS, READ_TOKENS = ("you", "enemy", "none"), ("health", "level", "money", "move", "item", "name", "other"), 200  # READ_TOKENS: output cap of read_text
@@ -47,38 +46,3 @@ def label_layout(model, frame, readouts=()):
     items = data.get("items") if data else None
     names = {i["n"]: (i["owner"], i["label"]) for i in items if isinstance(i, dict) and i.get("owner") in OWNERS and i.get("label") in LABELS and isinstance(i.get("n"), int)} if isinstance(items, list) else {}
     return (layout if layout in LAYOUTS else "other"), names
-
-
-def kinds(model, image, cells):
-    """{cell: (kind, name)} for the listed "x,y" cells of the labelled screen: only cells that were listed and kinds in KINDS are kept; name is at most 4 words, "" when missing; {} when there is no reply."""
-    user = ("What is at each listed cell of this labelled Game Boy screen? Cells: " + "; ".join(cells) + ". Kind: one of " + ", ".join(KINDS) +
-            ". name: a short name of what it is (at most 4 words).")
-    schema = {"type": "object", "required": ["items"], "properties": {"items": {"type": "array", "items": {"type": "object", "required": ["cell", "kind"],
-              "properties": {"cell": {"type": "string"}, "kind": {"enum": list(KINDS)}, "name": {"type": "string"}}}}}}
-    data = _ask(model, "kinds", "Name what is on each listed cell of a Game Boy screen.", user, [image], schema)
-    items = data.get("items") if data else None
-    return {i["cell"]: (i["kind"], " ".join(i["name"].split()[:4]) if isinstance(i.get("name"), str) else "") for i in items
-            if isinstance(i, dict) and i.get("cell") in cells and i.get("kind") in KINDS} if isinstance(items, list) else {}
-
-
-def caption(model, frame, what="place"):
-    """At most 12 words on what the place (or person, or object: `what`) on the frame looks like; "" when there is no reply."""
-    data = _ask(model, "caption", f"Describe the {what} shown in this top-down Game Boy frame in at most 12 words.", f"What does this {what} look like?", [frame],
-                {"type": "object", "required": ["caption"], "properties": {"caption": {"type": "string"}}}, max_tokens=40)
-    text = data.get("caption") if data else None
-    return " ".join(text.split()[:12]) if isinstance(text, str) else ""
-
-
-PLACE_KINDS = ("indoors", "outdoors", "other")
-
-
-def place(model, image, game=""):
-    """{kind, looks_like} for the labelled place picture: kind in PLACE_KINDS ("other" when not), looks_like at most 12 words; None when there is no reply.
-    No ways out: the eyes' guesses were mostly wrong (a bed read as stairs) and cost tens of decisions; ways out come from presses and the picture's ->aN tags."""
-    system = (f"The game is {game}. " if game else "") + ("You look at one Game Boy place. Report only what you see: is this place indoors or outdoors, "
-              "and what it looks like in at most 12 words. The picture is the current screen. Do not guess the story.")
-    schema = {"type": "object", "required": ["kind", "looks_like"], "properties": {"kind": {"enum": list(PLACE_KINDS)}, "looks_like": {"type": "string"}}}
-    data = _ask(model, "place", system, "Where is this place and what does it look like?", [image], schema)
-    if data is None: return None
-    text = data.get("looks_like")
-    return {"kind": data.get("kind") if data.get("kind") in PLACE_KINDS else "other", "looks_like": " ".join(text.split()[:12]) if isinstance(text, str) else ""}

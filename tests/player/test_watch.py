@@ -50,6 +50,7 @@ def test_a_named_readout_is_read_on_the_next_frame_of_its_layout_with_no_model_c
                                                     {"n": pick("number", (10, 12, 18)), "owner": "you", "label": "health"}]), reply(n=2)])
     w.see(s, model)
     assert model.calls == 2 and s.layouts["L1"] == "battle"  # the naming call, then the two-way owner question
+    assert s.battle  # labelled battle and its two health bars are drawn alike
     assert watch.health(s.readings, "you") == 1.0 and watch.health(s.readings, "enemy") == 1.0
     assert s.status == "You: health 20/20, health 100%; enemy health 100%"
     for _ in range(3): w.see(s, model)
@@ -84,14 +85,6 @@ def test_a_health_number_with_no_health_bar_in_its_panel_is_dropped(tmp_path):
     number = {"kind": "number", "where": (10, 12, 18), "owner": "you", "label": "health", "miss": 0}
     w.named["L1"] = [number]
     assert w.read(s) == [] and number["dropped"]  # a PP counter named health sits in no bar's box
-
-
-def test_the_card_keeps_the_status_line_under_the_cap(tmp_path):
-    s = sensed(tmp_path); s.status = "You: health 20/20, health 100%; enemy SQUIRTLE health 100%; moves: SCRATCH -30%, GROWL"
-    s.objectives = [{"id": "L1", "status": "open", "quote": "y" * 60}] * 3
-    s.journal.entries[:] = [{"n": i, "step": i, "option": "o" * 160, "note": "n"} for i in range(1, 7)]
-    text = card.card(s, card.options(s))
-    assert len(text) <= card.CARD_CAP and s.status in text and text.splitlines()[2] == s.status  # the name, where, then the status
 
 
 # ---- repeat until ----
@@ -150,12 +143,6 @@ def test_own_health_below_a_quarter_wakes_the_decider_and_ends_the_repeat(tmp_pa
     assert wake.kind == "low_health" and len(logged) == 1
 
 
-def test_the_card_offers_each_move_as_a_pick_and_as_a_repeat_on_a_move_menu(tmp_path):
-    s = sensed(tmp_path, MOVE_MENU, layouts={"moves": "battle"}); s.watch = Watchers(tmp_path, "t"); s.watch.named["moves"] = [{"kind": "menu", "where": None, "owner": "none", "label": "move"}]
-    texts = [o.text for o in card.options(s)]
-    assert 'pick "TACKLE"' in texts and "use TACKLE until the battle ends or something new appears" in texts and "use GROWL until the battle ends or something new appears" in texts
-
-
 def test_the_status_line_lists_moves_with_their_mean_enemy_drop_once_measured():
     menu = Reading("menu", "none", "move", ["TACKLE", "GROWL"])
     assert watch.status([menu], {"TACKLE": [.3, .4]}) == "moves: TACKLE -35%, GROWL"
@@ -201,3 +188,11 @@ def test_a_hollow_box_is_not_a_bar():
     for y in range(41, 44):
         for x in (19, 100): box.putpixel((x, y), (0, 0, 0))
     assert watch.bars(box) == []
+
+
+def test_a_layout_labelled_battle_without_two_matching_health_bars_is_not_a_battle(tmp_path):
+    s, w = battle(tmp_path), Watchers(tmp_path, "t")
+    cands = watch.candidates(s)
+    one = next(i for i, c in enumerate(cands, 1) if c["kind"] == "bar" and c["where"] == OWN_BAR)
+    w.see(s, StubModel([reply(layout="battle", items=[{"n": one, "owner": "none", "label": "health"}])]))
+    assert s.layouts["L1"] == "battle" and not s.battle  # a name choice the teacher called a battle (one box border taken for a bar)

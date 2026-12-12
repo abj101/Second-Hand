@@ -41,6 +41,18 @@ def test_the_three_single_look_cells_on_a_table_are_the_odd_ones_out_not_the_she
     assert all(t.look != shelf for t in odd)
 
 
+
+def test_a_ball_bumped_into_stays_an_unchecked_thing_on_the_map(tmp_path):
+    shelf, balls = "SHELF", ("BALL1", "BALL2", "BALL3")
+    cells = {(x, 0): "FL" for x in range(-4, 5)}
+    cells.update({(x, 1): shelf for x in (-4, -3, -2, 2, 3, 4)})
+    cells.update({(-1, 1): balls[0], (0, 1): balls[1], (1, 1): balls[2]})
+    m = Map(tmp_path, looks=Looks(walls=[shelf, *balls]))
+    m.see(room(cells), 0)
+    m.moved("DOWN", "blocked", room(cells), 1)  # walked into the middle ball: a solid cell now
+    m.ascii()
+    assert m.shown["glyphs"][(0, 1)][:1] == "*" and m.shown["glyphs"][(2, 1)] == "#"  # gemma_hist_1211: the balls turned into '#' once bumped and the actor lost them
+
 def test_one_cut_on_a_common_look_makes_a_door_at_that_cell_only(tmp_path):
     void = "VOID"
     cells = {(x, 0): "FL" for x in range(-4, 5)}
@@ -402,24 +414,6 @@ def test_a_sprite_that_moves_one_cell_keeps_its_track_id(tmp_path):
     assert [(t.id, t.pos) for t in m.things()] == [("t1", (3, 0))]
 
 
-def test_a_teacher_named_person_is_a_guess_until_a_press_of_a_shows_text_and_is_contradicted_by_two_silences(tmp_path):
-    looks = LookTable(tmp_path / "looks.jsonl", "t")
-    m = Map(tmp_path, looks)
-    m.see(room({(2, 0): "NPC"}), 0)
-    looks.name_kind("NPC", "person", place="a1", cell=(2, 0), step=0)
-    assert m.kind("a1", (2, 0))[:2] == ("person", "guess")
-    looks.record("NPC", "A", "text", place="a1", cell=(0, 0), step=1)
-    assert m.kind("a1", (2, 0))[:2] == ("person", "confirmed")
-
-    silent = Map(tmp_path / "silent", LookTable(tmp_path / "silent.jsonl", "t"))
-    silent.see(room({(2, 0): "NPC"}), 0)
-    silent.looks.name_kind("NPC", "person", place="a1", cell=(2, 0), step=0)
-    silent.looks.record("NPC", "A", "none", place="a1", cell=(0, 0), step=1)
-    assert silent.kind("a1", (2, 0))[:2] == ("person", "guess")
-    silent.looks.record("NPC", "A", "none", place="a1", cell=(0, 0), step=2)
-    assert silent.kind("a1", (2, 0))[:2] == ("person", "contradicted")
-
-
 def test_a_tracked_sprite_that_moves_on_its_own_becomes_a_confirmed_person(tmp_path):
     m = Map(tmp_path)
     for step in range(3): m.see(view_at((0, 0)), step)
@@ -525,7 +519,6 @@ def test_an_edge_into_a_cell_bumped_from_another_side_is_not_untried(tmp_path):
     assert not any(at == (0, 0) and d == "RIGHT" for _, at, d in mp.untried())
 
 
-
 def test_describe_says_what_the_teacher_saw_and_counts_a_cut_arrival_as_a_way_out(tmp_path):
     m = Map(tmp_path)
     m.see(view_at((0, 0)), 0)
@@ -562,38 +555,12 @@ def test_the_frontier_files_an_untried_edge_under_the_side_its_unknown_lies_on_w
     assert front["UP"] == [(6, (5, -1), "UP")] and front["RIGHT"] == [(6, (5, 0), "RIGHT")] and front["DOWN"] == [(2, (0, 2), "UP")]
 
 
-def test_the_place_picture_stitches_the_screens_seen_and_leaves_a_cell_never_seen_grey(tmp_path):
-    m = Map(tmp_path)
-    m.see(view_at((0, 0)), 0, tracks=(("t1", (0, 0)),), frame=Image.new("RGB", (160, 144), (255, 255, 255)))  # the sprite's cell is never a tile
-    m.moved("RIGHT", "moved", view_at((5, 0)), 1, frame=Image.new("RGB", (160, 144), (255, 0, 0)))
-    img, origin = m.canvas()
-    assert origin == (-PLAYER[0] - 1, -PLAYER[1] - 1) and img.size == (17 * 16, 11 * 16)  # a border of one never-seen cell all round
-    assert img.getpixel((2, 2)) == (128, 128, 128) and img.getpixel((18, 18)) == (128, 128, 128)  # the border; world (-4,-4): the masked cell, seen by no screen
-    assert img.getpixel((34, 82)) == (255, 255, 255) and img.getpixel((114, 82)) == (255, 0, 0)  # world (-3,0) from the first screen, (2,0) from the second
-
-
 def test_a_way_back_from_a_place_never_drawn_is_not_listed(tmp_path):
     m = Map(tmp_path)
     m.see(view_at((0, 0)), 0)
     ghost = m._mint()  # an area with no cells
     e = m.edge(ghost, (0, 0), "DOWN"); e.tally["cut"] += 1; e.to_area, e.to_pos = "a1", (0, 0)
     assert m.back_edges("a1") == []
-
-
-def test_a_view_seen_without_its_own_frame_stores_no_tiles_so_an_older_frame_is_never_pasted_on_the_place(tmp_path):
-    from PIL import Image
-    m = Map(tmp_path)
-    m.see(view_at((0, 0)), 0, frame=Image.new("RGB", (160, 144)))
-    n = len(m.areas["a1"].tiles)
-    m.moved("RIGHT", "moved", view_at((1, 0)), 1)  # no frame given with this view
-    assert n and len(m.areas["a1"].tiles) == n
-
-
-def test_the_way_in_is_the_landing_cell_and_the_door_behind_it_from_a_drawn_place(tmp_path):
-    from player.map import Edge
-    m = chain(tmp_path)
-    m.edges[("a1", (0, 0), "DOWN")].to_pos = (2, 1)  # walked DOWN out of a1, landed on (2,1) in a2
-    assert m.way_in("a2")[(2, 1)] == "a1" and m.way_in("a2")[(2, 0)] == "a1"  # the door is above the landing
 
 
 def test_a_planner_label_shows_in_the_description_and_survives_a_reload(tmp_path):
@@ -626,3 +593,62 @@ def test_the_door_walked_out_of_is_drawn_lt_and_walks_route_round_it(tmp_path):
     m.edges[("a1", (0, 0), "DOWN")].to_pos = (2, 1)  # walked DOWN out of a1's door, landed on (2,1) in a2: the door is (2,0)
     m.area = "a2"; m.areas["a2"].cells.setdefault((2, 0), "door")
     m.ascii(); assert m.shown["glyphs"][(2, 0)][:1] == "<" and (2, 0) in m.danger("a2")  # a way back, not a thing to walk to
+
+
+def test_relocate_follows_a_walk_the_game_made_that_the_odometer_missed(tmp_path):
+    m = Map(tmp_path)
+    for y in range(4): m.moved("DOWN", "moved", view_at((0, y)), y)
+    m.pos = (0, 3)  # the odometer says one row further than the screen shows
+    m.origin = (0, 1)
+    assert m.relocate(view_at((0, 2))) == ((0, 3), (0, 2)) and m.pos == (0, 2)
+    assert m.relocate(view_at((0, 2))) is None  # already where the screen fits
+
+
+def test_a_walk_the_game_made_is_on_the_map_from_the_scroll_tracker_alone(tmp_path):
+    m = Map(tmp_path)
+    m.moved("DOWN", "moved", view_at((0, 0)), 0)
+    m.moved("UP", "cut", view_at((0, -3), tag="B", cut=True), 1)  # walked in through a door, then the game walked the player 3 rows up before the first open view
+    a = m._here()
+    assert a.id != "a1" and m.pos == (0, -3) and {(0, 0), (0, -1), (0, -2), (0, -3)} <= a.walked and a.carried == 3
+    m.see(view_at((2, -3), tag="B"), 2)  # the screen scrolled with no press: the game moved the player again
+    assert m.pos == (2, -3) and (1, -3) in a.walked and a.carried == 5 and m.facing == "RIGHT"  # the game's walk turned the player
+
+
+def test_leads_groups_the_untried_edges_of_the_current_area_by_compass_side(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0)
+    got = m.leads(m.area); want = {"UP": "north", "RIGHT": "east", "DOWN": "south", "LEFT": "west"}
+    assert set(got["edges"]) == set(want.values()) and sum(len(us) for us in got["edges"].values()) == len(m.untried())
+    assert all(want[d] == side for side, us in got["edges"].items() for _, _, d in us)
+
+
+def test_leads_of_an_area_the_player_has_left_still_lists_its_untried_edges_from_where_it_stood(tmp_path):
+    m = chain(tmp_path); assert m.area == "a1"
+    got = m.leads("a2"); want = {"UP": "north", "RIGHT": "east", "DOWN": "south", "LEFT": "west"}
+    assert got["edges"] and set(got["edges"]) == {want[d] for _, _, d in m.untried("a2", start=m.last_pos("a2"))}
+    assert m.last_pos("a2") is not None
+
+
+def test_the_door_the_player_came_out_of_is_not_an_untried_edge(tmp_path):
+    class Door(Looks):
+        def label(self, look, teacher=False): return None if look == "DOOR" else super().label(look, teacher)
+        def expect(self, look, direction, under=None, pair_only=False): return None if look == "DOOR" else super().expect(look, direction, under, pair_only)
+    m = Map(tmp_path / "d", Door()); m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True, override={(PLAYER[0], PLAYER[1] - 1): "DOOR"}), 1)  # out of a house door: it is right behind the landing
+    assert m.area == "a2" and (0, -1) in m.way_in("a2") and m.believe("a2", (0, -1))[0] == "unknown"
+    assert not any(at == (0, 0) and d == "UP" for _, at, d in m.untried("a2"))  # explore walked straight back in through it (gemma_ledger_1211 decision 28)
+
+
+def test_what_is_left_to_try_never_lies_through_a_door(tmp_path, monkeypatch):
+    walls = {f"A{x},{y}" for x in (-1, 1) for y in range(-6, 7)}  # a corridor one cell wide at x = 0
+    m = Map(tmp_path / "c", Looks(walls=walls)); m.see(view_at((0, 0)), 0)
+    assert (0, 3) in m.reach("a1")
+    monkeypatch.setattr(m, "danger", lambda area=None: {(0, 2)})  # a door across the corridor
+    assert (0, 3) not in m.reach("a1") and (0, 1) in m.reach("a1")
+    assert not any(at[1] > 1 for _, at, _ in m.untried("a1"))  # gemma_ledger2_1211: explore walked through the house door to reach the edge behind it
+
+
+def test_a_tracked_sprite_that_walks_one_cell_keeps_the_direction_it_moved(tmp_path):
+    m = Map(tmp_path, Looks()); v = view_at((0, 0))
+    m.see(v, 0, tracks=[(7, (6, 4))])
+    m.see(v, 1, tracks=[(7, (5, 4))])  # one cell left, on its own
+    assert m.heading["7"] == "LEFT" and m.track_kind[7] == ["person", "confirmed"]

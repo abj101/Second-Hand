@@ -5,19 +5,7 @@ from types import SimpleNamespace
 import time
 from PIL import Image
 import pytest
-from scripts.watch_run import (LIVE_FILE, LIVE_MAX, LIVE_PNG_MAX, PAGE, Follow, FramePublisher, RunState,
-                               handler, read_live_frame, stream_writer)
-
-
-def test_stream_records_every_frame_with_repeats_empty(tmp_path):
-    write = stream_writer(tmp_path / "stream.bin")
-    for color in (0, 0, 255): write(Image.new("RGB", (160, 144), (color, 0, 0)))
-    write(Image.new("RGB", (160, 144), (255, 0, 0)))
-    at, size, data = RunState(tmp_path).stream(0); lens, i = [], 0
-    while i < len(data): n = int.from_bytes(data[i:i+4], "little"); lens.append(n); i += 4 + n
-    assert at == 0 and size == len(data) and len(lens) == 4 and lens[0] and lens[1] == 0 and lens[2] and lens[3] == 0
-    assert RunState(tmp_path).stream(-1) == (4 + lens[0] + 4, size, data[4 + lens[0] + 4:])  # join live: newest real frame, then its repeat
-    assert RunState(tmp_path).stream(size) == (size, size, b"") and RunState(tmp_path / "none").stream(0) == (0, 0, b"")
+from scripts.watch_run import LIVE_FILE, LIVE_MAX, LIVE_PNG_MAX, PAGE, Follow, FramePublisher, RunState, handler, read_live_frame
 
 
 def test_follow_switches_to_newest_trace_unless_pinned(tmp_path):

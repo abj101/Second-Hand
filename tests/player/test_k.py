@@ -28,22 +28,3 @@ def test_a_cut_makes_a_door_only_at_the_cell_it_was_measured_at_and_a_blocked_co
     assert s.map.kind(s.map.area, (0, 1))[0] == "unknown"
 
 
-def test_a_cut_after_a_menu_press_is_a_picture_not_a_place(tmp_path):
-    s = sensed(tmp_path); m = s.map
-    m.moved("A", "event", view(layout="menu"), 1)  # the press was made on a menu
-    card_pic = view(cells=[["card"] * 10 for _ in range(9)])  # the trainer card: nothing the room's cells agree with
-    m.moved("A", "cut", card_pic, 2)
-    assert m.boxed and set(m.areas) == {"a1"}
-    s.view = card_pic
-    assert card.kind(s) == "picture" and [o.text for o in card.options(s)][:2] == ["press A", "press B (back)"]
-    for i in range(4): m.moved("UP", "blocked", card_pic, 3 + i)
-    assert not any(e.tries for e in m.edges.values())
-
-
-def test_a_frozen_screen_says_so_first_with_the_untried_buttons(tmp_path):
-    from player.journal import Journal
-    s = sensed(tmp_path); s.journal = Journal(tmp_path / "j.jsonl")
-    for i in range(10):
-        e = s.journal.open(i, "x", ""); s.journal.close(e, wake="finished", effects=["no_change"], outcome="", key="x", still=True, keys=["A"])
-    opts = card.options(s); text = card.card(s, opts)
-    assert opts[0].kind == "press" and "has not changed for 10 decisions" in text.split("Where:")[0] + text[:200]

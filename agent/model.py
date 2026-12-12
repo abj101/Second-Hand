@@ -6,7 +6,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Event
 import httpx
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
 MAX_WAIT_S = 900
 
@@ -223,13 +223,6 @@ def _image_sha(image: Image.Image) -> str:
     digest = hashlib.sha256(f"{image.mode}:{image.size}".encode()); digest.update(image.tobytes())
     return digest.hexdigest()
 
-def load_image_ref(image_dir: Path, ref: dict) -> Image.Image:
-    path = Path(image_dir) / ref["path"]
-    try:
-        with Image.open(path) as opened: image = opened.copy()
-    except UnidentifiedImageError as error: raise ValueError(f"{path} is not a readable image") from error
-    if _image_sha(image) != ref["sha"]: raise ValueError(f"{path} does not match its recorded sha {ref['sha'][:12]}")
-    return image
 
 def _error(error: BaseException) -> dict:
     return {"type": type(error).__name__, "message": str(error)[:300]}

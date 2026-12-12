@@ -84,19 +84,6 @@ def test_the_self_score_skips_a_look_this_run_already_tested(tmp_path, monkeypat
     assert len(s.eyes.labels) == 2 and s.eyes.scores == [(1, "UP", "never-pressed", 0.75, "moved")]
 
 
-def test_the_net_learns_from_press_outcomes_and_reloads(tmp_path):
-    pytest.importorskip("torch")
-    eye = Eyes(tmp_path)
-    assert eye.chance(Image.new("L", (160, 144)), 4, 4) is None  # nothing trained: no opinion
-    for i in range(8): eye.label(Image.fromarray(np.full((144, 160), i * 20, np.uint8)), 4, 4, "moved" if i % 2 else "blocked")
-    assert eye.pending() == 8 and eye.relearn() is None  # fewer than EVERY new labels: no retrain yet
-    eye.learn(seconds=0.2)
-    shot = Image.new("L", (160, 144))
-    assert eye.ready() and 0 < eye.chance(shot, 4, 4) < 1
-    again = Eyes(tmp_path)
-    assert again.ready() and again.chance(shot, 4, 4) == pytest.approx(eye.chance(shot, 4, 4))
-
-
 def test_the_patch_is_the_cell_and_its_eight_neighbours_edge_padded():
     a = np.arange(144 * 160, dtype=np.uint16).reshape(144, 160) % 251
     assert patch(a, 4, 4).shape == (48, 48) and patch(a, 4, 0)[0, 0] == a[3 * 16, 0] and patch(a, 0, 0)[0, 0] == a[0, 0]

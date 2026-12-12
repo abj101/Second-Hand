@@ -66,13 +66,3 @@ def classify(before, after, direction, blank_seen, tile_px=16):
     return EVENT if np.mean(a != b) > 0.2 else BLOCKED
 
 
-def emulator_step(env, tile_px=16, frames=16):
-    """A `step` callback for a PyBoy-like env: press, wait until the screen settles, classify by scroll."""
-    from agent.observer import wait_settled
-
-    def step(direction):
-        image = env.screenshot()
-        env.press(direction, frames)
-        settle = wait_settled(env)
-        return classify(image, settle.frame, direction, settle.blank_seen, tile_px)
-    return step

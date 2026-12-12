@@ -1,318 +1,286 @@
-# Game agent spec (v0.3, 2026-10-10)
+# Second Hand spec (v0.4, 2026-12-10)
 
-Status: the main spec on branch `feat/lean-agent`. It is agreed but not built yet. It supersedes the earlier north star and architecture review (removed; see git history).
+This describes the system as it is built today. It replaces v0.3 (2026-10-10, Perceiver / Chooser / Orchestrator), which was never built in that form; see git history.
 
 ## 1. Goal
 
-Play **any** game from pixels, without training on that game. Success means:
+A harness that lets a multimodal model play a video game from the screen alone, with no training on that game.
 
-1. **Perceive** every action available on screen: walk to the door, talk to the trainer, pick a battle move.
-2. **Execute** the chosen action correctly.
-3. **Build a world model** from what happens: things, places, how they relate, and recurring patterns.
-
-Winning does not matter. Understanding does.
-
-First game: **Pokémon Red** (PyBoy emulator; you supply the ROM). Every game after that must work with no core code changes.
+- **First game:** Pokémon Red in PyBoy (you supply the ROM). It also plays any game shown in a desktop window on Windows.
+- **Measure of success:** progress through the game, judged from RAM truth that the agent never sees (§9).
 
 ## 2. Principles
 
-1. **Generic core.** Only the environment adapter knows which game is running. Game knowledge comes from the brief and from playing.
-2. **Models see and propose; the harness remembers, executes and verifies.** Every model call is stateless, and all memory lives in the harness.
-3. **Nothing becomes a fact without verification.** What was observed beats what a model claimed.
-4. **Learn by predicting.** Every action carries a predicted effect, and the check afterwards scores that prediction.
-5. **Get fast by compiling.** Patterns that have been verified often enough become deterministic shortcuts that need no model call.
-6. **No per-game training.** Emulator RAM and save states are for evaluation and debugging only. They never reach the agent.
+1. **One brain.** A single model call per decision. It sees the plain screen and a measured text state, and replies with a short list of actions. No planner, orchestrator or option menu.
+2. **Code measures, the model judges.** Code reports only what it measured: position, map, walls, exits, text read, what each action did. The model decides what it means and what to do next. Code never marks a goal done.
+3. **Nothing becomes a fact without evidence.** An exit exists because the player crossed it. A wall exists because a press bumped. A name comes from game text or the model's own `place_name`. Model guesses are stored as guesses.
+4. **Ask a model once, then recognise in code.** A new glyph, screen layout or readout is named by one teacher call (§6). After that, code reads it with no model.
+5. **Generic core.** No game tables and no RAM reads in `player/` or `agent/`. The only game-specific text is the optional `--game` brief (`player/decide.py:GAME_BRIEF`).
+6. **RAM is for scoring only.** `scripts/run_agent.py` and `player/corpus.py` read it. The agent never does.
 
-## 3. Starting context
+## 3. Layout
 
-The agent starts a **new game** and plays through the intro and tutorials. It does not start from a save part-way through.
-
-| Input | Contents |
+| Path | Role |
 |---|---|
-| General prompt | How to approach an unknown game: read all on-screen text, try common UI conventions, explore before committing |
-| Game brief | Short advisory notes per game (≤ 8 KB, in the existing `loop/game_briefs/` format) |
-| Defaults | Answers to setup prompts, e.g. any name prompt → **"Hand"**; any other setting → the game's default |
+| `player/run.py` | The runner: the decision loop, CLI, run folder, GPU guard |
+| `player/decide.py` | The one decision call: system prompt, JSON schema, reply validation (`act_list`) |
+| `player/card.py` | The state text the model reads (`state`), screen kind, menu rows, argument checks |
+| `player/act.py` | Carries out actions (`run_actions`, `carry_out`), reflexes, wakes |
+| `player/senses.py` | Frame to view: 16 px cells, looks, glyphs, layout (open / boxed) |
+| `player/map.py` | Spatial memory: areas, position, edges, exits, routes, the ASCII map |
+| `player/records.py` | Linked memory: people, places and objects, with counted links |
+| `player/journal.py`, `notes.py` | The action journal; the model's own notes (`remember` / `recall`) |
+| `player/letters.py` | Glyph hash to character table, learned from teacher reads |
+| `player/watch.py` | Readouts (bars, numbers, menu rows) named once per layout, then read in code |
+| `player/looks.py`, `eyes.py` | What each tile look did when walked; a small learned walkable-chance net (torch) |
+| `player/teacher.py` | One-question model calls: read text, fill a blank, label a layout |
+| `player/corpus.py` | Offline replay of recorded runs (scoring only, reads RAM) |
+| `agent/env_pyboy.py`, `env_window.py` | Game environments: PyBoy (in-process, or out-of-process for `--live`) and a desktop window |
+| `agent/model.py` | Model clients: Ollama plus OpenAI-compatible hosted providers, reply cache, `calls.jsonl` |
+| `agent/observer.py`, `track.py` | Settle detection, frame shift, odometer |
+| `bench/executor.py` | Tile walker: screen cell to D-pad presses, learning walls by bumping |
+| `scripts/run_agent.py` | `player.run` plus RAM truth per decision and a savestate every 5 decisions |
+| `scripts/watch_run.py` | Read-only live viewer (http://127.0.0.1:8765) |
+| `scripts/truth_pokered.py` | Pokémon Red RAM reader (evaluator only) |
 
-Text the game shows (tutorials, dialogue, signs) is saved as knowledge, with the game recorded as its source.
+## 4. Environment contract
 
-## 4. Architecture
+The agent talks to a game through one object with four methods: `screenshot()`, `press(key, frames)`, `tick()` and `listen(fn)`. `WindowEnv` adds `watch(fn)`, because a window keeps playing between presses.
 
-```
-            ┌──────────── Orchestrator (cloud VLM, slow, rare) ────────────┐
-            │ goals and tasks · proposes patterns · reflects on the trace   │
-            └───────────────▲──────────────────────────────┬───────────────┘
-                 escalations│                              │ tasks
-  frame ─► Observer ─► Perceiver ─► World model ◄─► Chooser ─► Skill ─► input
-             (settle)     (VLM)       (harness)      (picks one   (deterministic,
-                                          ▲            affordance)  closed loop)
-                                          └───────── Verifier ◄────────┘
-```
+- **Buttons:** `UP DOWN LEFT RIGHT A B START SELECT`.
+- **Frame:** 160 x 144 RGB. A window is captured from its client area and scaled with nearest-neighbour; `--crop` cuts borders.
+- **Implementations:** `PyBoyEnv` (headless), `ProcessPyBoyHost` (`--live`: real-time emulator in its own process, streamed to the viewer) and `WindowEnv` (Windows; keys are posted to the window, or sent as a real keyboard with `--input focus`).
+- **Screen-reading assumption:** a top-down, tile-based Game Boy screen with the player in the centre cell. Other layouts need work in `player/senses.py`.
+- **Boot:** `--boot` presses START and A until the first boxed screen (`run._boot`).
 
-| Component | Kind | Job |
-|---|---|---|
-| Environment adapter | code | `screenshot()`, `inputs()`, `press()`, `click()`, `tick()`; `ram()` for the evaluator only |
-| Observer | code | Pixel diff, emitting `settled` and `changed` events |
-| Perceiver | VLM | Frame → visible text, entities and **affordances** (actions possible right now), with positions |
-| World model | code | Stores everything below; renders a small view for each model call |
-| Chooser | model | Picks one affordance for the current task, along with a predicted effect |
-| Skills | code | Turn an affordance into inputs, closed loop |
-| Verifier | code + VLM | Compares the predicted effect with what happened; writes the result to the trace |
-| Orchestrator | cloud VLM | Sets goals and tasks; proposes patterns; handles escalations and reflection |
+## 5. The decision loop (`player/run.py:play`)
 
-## 5. The loop
+Each decision `n`:
 
-**Every step:**
-1. Wait for a settled frame.
-2. Perceive: get text, entities and affordances.
-3. Update the world model: match entities to the ones already known, and add new facts.
-4. Choose an affordance for the active task.
-5. Predict its effect from matching relations and patterns. If none match, the Chooser guesses.
-6. Execute the matching skill.
-7. Verify: predicted versus actual.
-8. Record the step in the trace and update the confidence of each relation involved.
+1. **Observe.** Wait for a settled frame and cut it into cells. Update the map (position, new cells, cuts between places) and the tracked sprites.
+2. **Read.** On the first sight of a screen layout, name it and its readouts (`watch.see`). Advance a text box that offers no choice (`act.settle_text`), and read the text with the letter table.
+3. **Remember.** Update the linked records (`records.see`). Credit the previous decision's last action with what its outcome screen showed: new areas, new text, changed readouts, names, links (`_new`), and new ground cells (`_cells`).
+4. **State.** `card.state(s)` builds the text the model reads (§7). The frame is saved to `frames/NNNNNN.png`.
+5. **Decide.** `decide.act_list` sends the system prompt, the state and the screen scaled 3x. The reply is `{note, actions[1..5], remember?, goal?, place_name?}`. A malformed reply gets one retry that names the problem. Three decisions in a row with no valid reply end the run.
+6. **Act.** `act.run_actions` runs the list in order and journals each action as it runs. The list stops at the first wake that changes the situation: a wake not in `ON_LIST`, or a change of area or screen kind. An action that cannot run (off the map, no such row, wrong screen) is skipped unpressed, along with the rest of the list. Its reason goes on the journal line the next state shows.
+7. **Learn.** Store the name typed at name entry, or the one the game says ("So your name is RED!"), in `memory/self.json`. Teach unknown glyphs with one teacher call. Write `remember` to the notes, `goal` to the actor's own goal, and `place_name` to the area label.
+8. **Write.** Append the decision to `trace.jsonl` and `presses.jsonl`, the game's texts to `memory/texts.jsonl`, and the notebook. Save the map and records. Every 300 new walk labels, retrain the eyes net.
 
-**The Orchestrator wakes when:**
-- a task finishes, fails or runs over its step budget;
-- a new place or screen type appears;
-- a prediction fails in a surprising way;
-- the stuck monitor fires;
-- about every 50 steps (reflection).
+### Actions (the model's whole vocabulary)
 
-## 6. Perception
-
-Each settled frame produces:
-
-```json
-{"screen": "overworld", "text": ["MOM: Right. All boys leave home some day."],
- "entities": [{"kind": "door", "name": "front door", "at": [0.50, 0.85]},
-              {"kind": "npc", "name": "mom", "at": [0.62, 0.40]}],
- "affordances": [{"verb": "approach", "target": "front door"},
-                 {"verb": "interact", "target": "mom"},
-                 {"verb": "press", "input": "START", "why": "open menu"}]}
-```
-
-- Positions are normalized screen coordinates. Models answer on their native 0–1000 grid, which code converts.
-- Text is copied verbatim, because tutorials are a primary source of knowledge.
-- Nothing here is treated as fact until it is verified or seen again on later frames.
-
-### Locating precisely
-
-Precision matters only for the action actually being executed, so the expensive steps run once per action, not once per frame. Grid cells are not used as the precision mechanism: a cell grid caps precision at the cell size, and the lines cover the content.
-
-1. **Rough:** the perception call lists affordances with approximate points.
-2. **Zoom:** a built-in tool. It crops around the target, upscales the crop, and asks the model to point inside it. Code maps the answer back to the full screen. Any model may call `zoom(region)` at any time.
-3. **Snap (deterministic):** tile games snap to the tile lattice, found from how far the screen scrolls.
-4. **Check (optional):** show the crop with a crosshair and ask "is this *target*? yes/no". Act only on a yes.
-
-**Across steps, things are referenced by world-model id, never by coordinates.** Each new frame re-resolves where an entity is.
-
-**Measured in E1** (Gemma, 40 STS2 frames):
-- Zoom-refine cut the median point error from 1.2% to 0.5% of the frame width and raised precision from 0.66 to 0.73.
-- Rulers in the margins made points worse.
-- Snapping to OCR text added nothing on top of zoom-refine.
-- So: no rulers, and no OCR at runtime.
-
-## 7. Skills
-
-A small set of generic, closed-loop skills, the same for every game.
-
-| Skill | What it does |
+| Action | Effect |
 |---|---|
-| `approach(target)` | Step toward the target's screen position, checking after each step that the view moved, until adjacent. On a mouse game this is a click |
-| `interact(target)` | Face the target, press confirm, wait for a change |
-| `select(item)` | Ask which item is highlighted, move the cursor until it is the target, confirm |
-| `advance()` / `cancel()` | Move through dialogue, or back out |
-| `type_text(text)` | Enter text on a text field or an on-screen keyboard (names use the defaults) |
-| `press(input)` | Raw input, for anything the other skills don't cover |
-| `wait_until(change)` | Wait until the screen settles or changes |
+| `press keys` | 1–6 raw buttons, in order |
+| `walk_to mark` or `walk_to x y` | Walk over known floor to a marked map cell; a way-out letter walks through it |
+| `go place` | Walk over known exits to another known place |
+| `step dir n` | Walk straight 1–9 steps; stops at a wall, text or cut |
+| `use dir` | Face `dir` and press A (talk, read, check) |
+| `explore` | Walk to the nearest untried edge of this place and press out of it (moves only, never A) |
+| `pick row` | Pick the menu row with that text (menus only) |
+| `type text` | Type a name on a name-entry screen and confirm |
+| `recall query` | Search notes, game text and known names; presses nothing and ends the list |
 
-A skill reports `done`, `failed` or `blocked`, with a reason. It never retries forever.
+World actions (`walk_to step use explore go`) run only on a world screen. `pick` and `type` never run there.
 
-## 8. World model
+## 6. Model calls
 
-| Store | Holds | Example |
+| Role | When | Module |
 |---|---|---|
-| Entities | id, kind, name, attributes (each with source and time), place, first and last seen | `mom: npc, Red's house 1F` |
-| Places | Nodes, with edges that record which action led where; visit counts; blocked moves | `house 1F —(approach door)→ Pallet Town` |
-| Relations | `subject, predicate, object, evidence, confidence` | `bug catcher starts_battle_when player_in_sight` |
-| Patterns | Rules generalized across instances; proposed by the Orchestrator, promoted only by counted evidence | `kind:door leads_to kind:place` |
-| Knowledge | Game text and learned facts, with source | Tutorial: "Press START to open the menu" |
-| Tasks | The task tree (see §9) | |
-| Trace | Every step: state, options, choice, prediction, outcome, verdict | |
+| `decide` | Once per decision, plus at most one retry | `decide.act_list` |
+| `label_layout` | The first sight of a screen layout, then per batch of new readout candidates (capped per layout) | `watch.see`, `teacher.label_layout` |
+| `read_text` / `fill_blank` | Only for glyphs the letter table does not know; the same glyph set is not asked twice | `run._teach`, `teacher` |
 
-### Storage
+Every call is logged to `calls.jsonl`, with prompt and output tokens. Replies are cached, so a repeated identical request costs nothing.
 
-- Everything is held in memory while the agent runs.
-- Each store is a JSONL file of upserts, where the last row for an `id` wins. The files are replayed on start and compacted at checkpoints.
-- `trace.jsonl` is append-only and is never loaded whole.
-- No database, and no embeddings in v1.
+**Models.** The default is local Ollama `gemma4:e4b-it-q4_K_M`. Hosted models use `--model <provider>/<model>`: openai, anthropic, gemini, deepseek, openrouter, groq, or any OpenAI-compatible server (`compat/<model>`). Keys come from `.env`; adding a provider is one entry in `agent/model.py:PROVIDERS`.
 
-```
-entities.jsonl  {"id":"e_mom","kind":"npc","name":"mom","place":"p_red_1f","at":[0.62,0.40],
-                 "attrs":{"role":{"v":"gives_items","src":"text","step":41}},"first":12,"last":88,"seen":14}
-places.jsonl    {"id":"p_pallet","name":"pallet town","visits":3,"landmarks":["e_lab_door"],
-                 "edges":[{"verb":"approach","via":"e_front_door","to":"p_red_1f","n":2,"ok":2}]}
-relations.jsonl {"id":"r17","s":"e_front_door","p":"leads_to","o":"p_pallet","src":"observed",
-                 "sup":2,"con":0,"ev":[203,330],"state":"live"}
-patterns.jsonl  {"id":"pt3","s":"kind:door","p":"leads_to","o":"kind:place","verb":"approach",
-                 "sup":3,"con":0,"inst":["r17","r31","r40"],"state":"promoted"}
-knowledge.jsonl {"id":"k9","text":"Press START to open the menu","src":"game_text","step":7}
-trace.jsonl     {"step":331,"place":"p_pallet","choice":"approach e_lab_door",
-                 "pred":{"basis":"pattern","id":"pt3","effect":"place_changes","conf":0.67},
-                 "used":["pt3","r17"],"outcome":{"effect":"place_changes","to":"p_lab"},"verdict":"hit"}
-```
+**GPU guard.** A local model refuses to start if more than 2048 MB of GPU memory is already in use. Our own warm Ollama model is not counted. Hosted models skip the guard.
 
-### Identity
+## 7. The state text (`card.state`)
 
-Entities are matched without a tracker.
+Capped at 9,000 characters (about 3,500 tokens). The map is never cut. In order:
 
-- **Things in the world** (NPCs, doors, signs) are keyed by `(name, kind, place)`. **Recurring types** (moves, items, menu options) are keyed by `(kind, name)`, globally.
-- Names are case-insensitive. Within edit distance 1, or a known alias, they count as the same.
-- If two candidates are about equally close, **create a second record** (`bug catcher#2`) instead of guessing.
-- Two sightings of the same name on one frame are two entities.
-- Places are matched by on-screen name. Failing that, by landmark overlap of 0.6 or more. Failing that, a new `unnamed_k` place is created.
+- **Screen:** what kind of screen this is and how it works, from measured signs only (`card.screen_line`). Information for the model, never a gate: the action vocabulary and its checks are the same on every screen.
+  - *a place you walk in:* a direction press moved or cut in this area, or the player walked in through a door.
+  - *an open screen not yet walked:* no box, and no direction press has tested it yet. The map is still shown.
+  - *a still full screen:* 3 or more direction presses here, all bumped, none moved (a title, a cut-scene, a picture). The map is left out.
+  - *a name-entry grid* (`keyboard`: 3 or more rows of single letters): a field to type into, not rows to choose. It gives the grid's controls and points at `type`, and its rows are headed "Grid rows (letters, not choices)".
+  - *a menu / a battle menu:* the cursor row, `pick` named first (it moves the cursor to a row by its text and chooses it), then the hand controls (arrows move, A chooses the row under it, B goes back, SELECT does not choose). Replayed battle prompts where gemma4 pressed A on GROWL while meaning SCRATCH: with `pick` named it used `pick` 12 of 12 times and chose SCRATCH by name, against 12 of 12 bare A presses without. A battle needs the teacher's `battle` label **and** its measured sign, two health bars drawn alike (`Watchers.pair`, `s.battle`). The same flag drives battle column grouping and the status line.
+  - *a picture a menu opened*, *a text box.*
+- **Where:** the place by its label or measured description, and its visit count.
+- **Status:** readouts named by the watchers (health bars, numbers).
+- **Goal:** the actor's own goal if it set one, else the run's `--goal`.
+- **Said:** the game's last 8 texts.
+- **Screen:** on a world screen, the ASCII map around the player (`@`): floor, walls, untested cells, numbered marks (`+` unusual cells, `*` unchecked things, `p o s d t` confirmed kinds, exit letters), unexplored edges, outward presses tried, and known places with their links. On a menu, the rows and the cursor.
+- **Last actions:** journal lines, each with what it measurably got ("bumped", "no change", "new text", "area a2").
+- **Plan and repeats:** the last note, and the repeats code can see (the same action, the same place, nothing new).
+- **Notes:** the model's `remember` facts for this place and for what is on screen, plus `recall` hits.
 
-### Confidence and provenance
+## 8. Memory (run folder)
 
-- The source of every fact is `observed` (verified by code), `text` (game text, kept verbatim) or `model` (a model's claim).
-- `conf = (sup + 1) / (sup + con + 2)`. A verified hit adds a `sup`; a miss or surprise adds a `con`.
-- **Model claims** are shown as "(unverified)". They are never used to make a prediction, and they expire after 200 steps unless observed.
-- **Refuted** means `con ≥ 2` and `con > sup`. A refuted belief is kept, with the reason, and at most two relevant ones are shown under "don't believe".
-- An observed fact with `sup ≥ 3` is not overturned by one contradiction. The contradiction is logged as a surprise and wakes the Orchestrator.
-- The trace is never summarized away. Summaries are derived from it, so a summary is never the only copy of a fact.
-- Routes between places are found by graph search in code, not by a model.
+Each run writes to `runs/<NAME>/` (or `$AVATAR_RUNS/<NAME>/`). Running again into the same folder resumes from its memory.
 
-### Patterns and shortcuts
-
-These are counted by code. The Orchestrator may name or refine a pattern, but never promotes one.
-
-- **Key:** `(subject kind, predicate, object kind, verb)`. **Support** is the number of distinct instances with a verified hit.
-- **Candidate** at support ≥ 2. **Promoted** at support ≥ 3 with contradictions ≤ 10%. **Demoted** if 2 of its last 5 uses miss.
-- **Shortcut:** a skill sequence that has run 3 times with identical results and every step a hit. It then replays without a model call. It is still verified on every step and aborts on the first non-hit.
-- These thresholds are starting points, to be tuned on the first E4 run.
-
-### Prediction and verification
-
-- **Prediction:** the best match among relations on the target, then patterns for the target's kind and verb. If neither matches, the Chooser guesses. Each prediction is labelled with its basis: `instance`, `pattern` or `guess`.
-- **Effects** come from a small, game-neutral list: `place_changes`, `text_appears`, `screen_changes`, `entity_appears`, `entity_disappears`, `view_scrolled`, `no_change`.
-- **Verdict:** `hit`, `partial` (right kind of effect, wrong details), `surprise` (a different effect), `miss` (nothing happened) or `unobservable`.
-
-### What each model sees
-
-Chosen by code, not similarity search: on screen or in the current place, then tied to the active task, then recent, then important.
-
-| Caller | Budget | Contents |
-|---|---|---|
-| Perceiver | ~400 tokens | Current place; known names expected here ("reuse these names") |
-| Chooser | ~1.2k tokens | Active task; exits from this place; relations for on-screen entities; matching patterns with predicted effects; last 5 actions and verdicts; affordances that already failed here; recent surprises |
-| Orchestrator | ~3k tokens | Task tree; place graph and unexplored affordances; least-confident relations; surprises since the last wake; prediction accuracy; pattern candidates counted by code |
-
-The Chooser returns the ids of the memory items it `used`. These are logged so retrieval can be measured.
-
-### Build in stages
-
-- Entities, places, relations, tasks and the trace come first (E2–E3).
-- Patterns and shortcuts wait until E4, when there is data to count.
-
-## 9. Goals and tasks
-
-- **Default goal:** expand and test the world model. Prefer untried affordances, unexplored exits and relations with low confidence.
-- **Your goals (later):** "go fight a trainer" is added as a task alongside curiosity.
-- **Task:** `goal, done_when, fail_when, parent, status, budget, attempts, last_failure`.
-- **The harness decides "done"**, from world-model checks confirmed on 2–3 settled frames, never from a model's claim.
-- **A task is broken into subtasks only when it fails.**
-- **Stuck monitor (code):** no change for N steps, the same action repeated on the same frame, or the budget exhausted. Any of these escalates to the Orchestrator.
-
-## 10. Models
-
-| Role | Candidate | Chosen by |
-|---|---|---|
-| Perceiver | **Gemma 4 31B (cloud)**. Local qwen3.5:4b was too slow and too weak in E1 (19 s per frame, recall 0.28) | E1 (decided) |
-| Chooser | the Perceiver's model, or decider-2b zero-shot over the described affordances | E3 |
-| Orchestrator | Gemma 4 31B (cloud, free tier) | fixed |
-
-- **Speed comes first from compiled shortcuts**: verified skill-and-pattern sequences replay without a model call.
-- A trained fast model (System 1) is an optional later step. It would be trained on the agent's own trace, never pre-trained per game.
-
-## 11. Measuring
-
-Truth comes from emulator RAM and from spot checks by hand. The agent never sees it.
-
-| Metric | Question |
+| File | Contents |
 |---|---|
-| Affordance recall | Of the actions possible on this screen, how many were listed? |
-| Execution success | Did the chosen action happen as intended? |
-| World-model accuracy | Do places, connections and entities match the truth (e.g. the game's warp table)? |
-| Prediction accuracy over time | Is it learning? This should climb as patterns form |
-| Coverage | How many distinct affordance types and places have been tried? |
-| Cost | Model calls and seconds per step; the share of steps handled by shortcuts |
+| `trace.jsonl` | One row per decision: step, screen, place, tile, frame, choice, actions with wakes, outcome, calls, ms |
+| `presses.jsonl` | The buttons pressed per decision |
+| `calls.jsonl` | Every model call |
+| `frames/` | The settled frame each decision saw |
+| `memory/journal.jsonl` | Every action with its wake, effects and what it gave |
+| `memory/` (map, records, `notes.jsonl`, `texts.jsonl`, `self.json`, `notebook.json`) | Map, linked records, the model's notes, game text, player name, viewer notebook |
+| `looks.jsonl`, `letters.jsonl` | Per-run tile looks and letter table, seeded from `runs/looks`, `runs/letters` and `runs/eyes` (`seed_stores`) |
+| `truth.jsonl`, `checkpoint/` | `scripts/run_agent.py` only: RAM truth per decision, savestate every 5 decisions |
 
-To check that memory is actually useful:
+## 9. Evaluation
 
-| Metric | Question |
+RAM truth (`truth.jsonl`, from `scripts/run_agent.py`) is the yardstick. Pokémon Red milestones, each holding at the first truth row with:
+
+| Rung | Condition |
 |---|---|
-| Memory-ablated run | With memory written but not shown to the models, how much worse are prediction accuracy and steps per goal? |
-| Repeated mistakes | How often is an action retried in the same state after it already failed? |
-| Retrieval use | What share of the memory shown to a model is reported in its `used` list? Prune what is never used |
-| Poison rate | What share of model claims are later refuted, and how quickly? |
-
-## 12. Code
-
-- A new package, `agent/`, is created on branch `feat/lean-agent`.
-- Code from `loop/` is **copied and trimmed** into `agent/`, never imported. `loop/` is deleted once M1 is reached.
-- Target: about 1,500 lines plus prompts. About 600 of those are plumbing and about 550 are memory.
-- Environment: one fresh Python 3.12 venv with `httpx`, `pillow`, `numpy`, `windows-capture`, `pyboy` and `pytest`. OCR and Playwright are optional extras.
-
-| File | Source | Lines (est.) |
-|---|---|---|
-| `env.py` | new: the adapter protocol plus `ReplayEnv` over saved frames (for E1) | 40 |
-| `env_pyboy.py` | new | 60 |
-| `env_window.py`, `capture_win.py` | `loop/os/window.py`: DPI awareness, client-area capture via WGC, ImageGrab and PrintWindow, focus handling, black-frame check | 290 |
-| `input_win.py` | `loop/os/wininput.py`, `keyboard.py`, `mouse.py`: scan codes, multi-monitor mapping, release-all on start, timed holds | 170 |
-| `model.py` | `loop/model/gateway.py`: the Ollama chat client (cloud and local), JSON mode, timeouts | 90 |
-| `observer.py` | `loop/os/profile.py` (frame diff), plus new code for upscaling, the grid overlay and a pixel-fraction check for tiny sprites | 60 |
-| `brief.py` | `loop/adaptive/game_brief.py`, trimmed | 35 |
-| `perceive.py`, `locate.py` | built in E1: the perception prompt and zoom-refine. Rulers and OCR snapping exist only to reproduce E1; neither is used at runtime | 220 |
-| `memory.py`, `predict.py`, `tasks.py` | new (§8–§9) | 550 |
-| `skills.py`, `loop.py`, `trace.py` | new | 250 |
-
-Things the old code solved that must not be lost:
-
-- Set DPI awareness before any window call.
-- Capture the client area, not the whole window.
-- Map clicks to the true last pixel.
-- Send keys as scan codes. Arrow keys also need the "extended key" flag.
-- Never leave a key held.
-- Focus the window once, then check it is still in the foreground before sending input. Capture does not need focus.
-
-Gitignored data (`data/samples/`, `runs/`, `.cache/`) stays on disk, outside version control. It is never brought into this branch.
-
-## 13. Build order
-
-| Step | Deliverable | Pass when |
-|---|---|---|
-| E1 | Affordance perception, zero-shot, on saved STS2 frames now and Pokémon frames once the ROM is available | Affordance recall and position accuracy are good enough to act on; pick the Perceiver model |
-| E2 | PyBoy adapter, Observer, the `approach` and `select` skills, trace | A scripted goal ("walk to the door", "pick menu item X") is executed and verified |
-| E3 | Full loop from a new game: intro, name "Hand", tutorial text saved | **M1:** starter Pokémon obtained with no human input; world model holds the house, the town and the lab |
-| E4 | Curiosity run with patterns and shortcuts | Door → place, trainer → battle and move selection are all executed, and prediction accuracy rises over the run |
-| E5 | Second, unfamiliar game | Same metrics with no core code changes |
-
-### Milestone ladder (Pokémon Red, live runs)
-
-Judged on RAM truth (`truth.jsonl`), evaluation only: the first step each rung holds. `scripts/eval_run.py` (`LADDER`) computes it; `summary.json` carries it as `ladder`.
-
-| Rung | Holds at the first truth row with |
-|---|---|
-| M0 | left bedroom (map 37), left house (map 0, map loaded), reached lab (map 40) |
-| **M1** | starter: `party > 0` |
-| — | first battle ended (`battle` goes non-zero to 0), reached Route 1 (map 12) |
+| M0 | Left the bedroom (map 37), left the house (map 0), reached Oak's lab (map 40) |
+| **M1** | Starter Pokémon: `party > 0` |
+| — | First battle ended; reached Route 1 (map 12) |
 | **M2** | Route 1 `y <= 12`, or Viridian City (map 1) |
-| **M3** | Viridian Mart (map 42, where the parcel is handed over), then Oak's lab again |
+| **M3** | Viridian Mart (map 42), then Oak's lab again |
 
-A round's live verdict is the **invocation tail**: rungs first reached after the inherited prefix (`ladder.invocation.new_milestones`) and its best Route 1 y. Rungs reached in the copied prefix are not the round's result.
+There is no scorer script in the repo now; `scripts/ladder.py` and `score_runs.py` were removed. Read `truth.jsonl` directly.
 
-## 14. Open questions
+## 10. Tests
 
-- **Position from pixels:** can image registration (measuring how far the screen scrolled) give a reliable player position in tile games? To be measured in E2.
-- **Cloud dependence:** free-tier throttling. Is a local Perceiver good enough to keep the cloud model for planning only?
-- **Generality:** Pokémon Red is in every model's training data. E5 is the real test.
+`python -m pytest` runs the suite: 353 pass, and 4 skip when local run data or a checkpoint is missing. It is hermetic (no network, model or ROM), runs in parallel by default (`-n auto`) and takes about 20 s. The rules are in [testing.md](testing.md). CI runs it on every PR after `pip install -e ".[dev]"`.
+
+## 11. Status (2026-12-10)
+
+### Live check
+
+One run from power-on: `scripts/run_agent.py --boot --run spec_check_1210 --decisions 30 --game "Pokemon Red"`, local gemma4 e4b. It made **no progress**: RAM shows map 0, x 0, y 0 for all 30 decisions, and the game was never started.
+
+- **Decisions 1–13, the NEW GAME / OPTION menu.** The state listed `"NEW GAME" (cursor)`. The model pressed SELECT 11 times, reading "select NEW GAME" as the SELECT button, and never used `pick` or A. At decision 13 it pressed B, which went back to the title screen.
+- **Decisions 14–30, the title screen.** The title screen has no box, so `card.kind` called it a world screen. The map drew it as place `a2`, with `+` marks on the logo. The model "explored" it with `explore` and single steps. Every wake was `unknown`, and nothing on the state said the screen was not a place.
+- **Cost:** 31 model calls (30 `decide`, 1 `label_layout`), 30.5 s of model time in total, about 1,560 prompt tokens per decision.
+
+This is a single short run (n = 1) on the smallest model. It shows two failures in the current contract:
+
+1. **A boxed menu offers no clear way to confirm.** A small model takes "select" literally. Possible fixes: the state names the confirm (`pick "NEW GAME"`, or A on the cursor row) on menu screens, or press SELECT never confirms a menu.
+2. **Any screen without a box is treated as a world.** A title screen, a cut-scene or a full-screen image gets mapped and walked. It needs a measured test, such as "no press moved the view", before a screen counts as a world.
+
+### After the Screen line (same command, run `screen_line_1210`)
+
+- **Decision 1:** the state said `Screen: a menu. The cursor ▶ is on "NEW GAME" ...`, and the model pressed A. The game started.
+- **Through decision 16:** it got through the intro and naming, left the bedroom and the house, and reached Oak's lab (map 40). That is M0, against no progress before.
+- **No starter in 30 decisions:** decisions 21–28 in the lab were mostly SELECT and A presses on the world screen.
+- **Cost:** 52 calls, 38 s of model time.
+- **Fixed after this run:** the naming screen had been called "a battle menu", because one teacher guess drove battle grouping, which also split "NEW NAME" into two rows. Every new room had also said "not yet known to be a place". Both fixes were confirmed by the next run.
+
+### Confirming run (`screen_line2_1210`, after raising the GPU guard)
+
+- **Naming** read as `Screen: a menu`, not a battle menu. Rooms read as `a place` once walked into.
+- **Oak's lab (map 40) by decision 12**, against 16 before.
+- **No starter in 30 decisions:** during Oak's talk the model pressed A for decisions 15–19, then explored the lab for decisions 20–30 looking for an exit.
+- **Cost:** 51 calls.
+
+### Pop-up fixes (run `popup_fix_1210`)
+
+- **A walk now stops when a press opens a box or menu.** Before, it kept pressing the direction into the box, and after three presses that changed nothing it reported "nothing moved".
+- **A repeated text now shows in the result line** as `the same text again: '...'`, instead of "nothing new" or "nothing moved".
+- **Live:** Oak's warning was again reached at decision 25, and each later explore stopped after one DOWN. The model was told the warning came again (decisions 26–30) but kept exploring for an exit. Oak's lab by decision 17, no starter.
+- **Still open:** when the game walks the player back itself, the map doesn't track it.
+
+### Game reactions, game-made moves, next to you (run `reactions2_1210`)
+
+- **The result line now reports the game's reactions** in a `Game:` part, whether or not they are new. It lists texts said (and said again, with a count), moves the game made, and a menu, picture or text box left open. Example: `#28 explore. Got: nothing new. Game: said again 'OAK: Hey! Don't go away yet!' (3rd time); walked you back to (5,7), where you started.` Progress counting ("nothing new") is unchanged and separate. The trace records it per action as `game`.
+- **Moves the game makes are tracked:** after a text, `Map.relocate` matches the screen against the place's stored cells and moves the player to where it fits best. It does this only when that fits better than the odometer's position. Standing on two cells of a place now counts as having walked there, so the Screen line no longer calls it "not yet a place".
+- **`Next to you:` on the map** names the marks on the four touching cells and how to reach them: `use` for a thing, a step for a way out.
+- **Live:** the lab sequence was reported correctly (decisions 26–29). The first Poké Ball was named next to the player at decisions 23 and 26. The model still chose to explore for an exit, so no starter. The state now carries the facts it needs; the decision is the model's.
+
+### deepseek-flash, and both models from Oak's question
+
+- **From boot (`ds_reactions2_1210`, 30 decisions):** deepseek-flash talked to people, read signs and walked the town, but never went north into the grass that sets off Oak's scene. No lab, no starter. 48 calls, 80k prompt tokens. The key has to be loaded from `.env` into the shell first (see the README); the code does not read `.env`.
+- **From the lab checkpoint** (`runs/reactions2_1210/checkpoint/000025`, right after Oak's question, fresh memory, 15 decisions):
+  - **deepseek-flash:** walked to the middle ball and took Squirtle at decision 2, declined a nickname, and was in the rival battle by decision 8.
+  - **gemma4 e4b:** `use RIGHT` on the ball named in `Next to you` took Charmander at decision 2. Then it spent decisions 4–10 on the nickname grid (the name came out garbled) and was in the rival battle by decision 13.
+  - **So the same state that gave "explore for an exit" in the full run gives the starter when memory starts fresh.** The difference is the run's history: about 20 decisions of "find a way out" in the journal and the plan.
+
+### Old plans and the name grid (offline replays)
+
+The saved prompts were replayed through each model with one change at a time (3 tries per prompt).
+
+- **Old plans:** on the three lab prompts where gemma4 kept exploring, cutting the old plan or the action history changed almost nothing. Explore fell from 9 of 9 only to 8, 9 or 6.
+  - Writing the goal in for it and naming the balls still left it exploring 7 of 9 times.
+  - Only the goal written in plus no exploration framing stopped it exploring, and then it walked to a mat or door instead.
+  - deepseek-flash on the same prompts never explored.
+  - **Conclusion:** the pull is gemma4's habit of defaulting to `explore`, not stale history. Use a stronger model for progress runs.
+- **Name grid:** the menu wording ("A chooses the row") made gemma4 `pick` letter rows, typing one letter per pick. The grid wording above made it `type` the name 6 of 6 times, against 0 of 6 before.
+- **Fixed: the player's name.** A typed field now counts only on a grid that was already open, so the rows a grid changes as it opens (its prompt) are not a field. And only a run started from power-on (`play(boot=True)`) takes the first typed field as the player's name; a run started mid-game learns the name only from the game's words.
+- **Fixed: `type` typed the letters under the cursor, not the name.** It pressed A three times wherever the cursor was, so `type "RED"` gave "AAA". `type_name` now walks the cursor to each letter with the arrows (`to_char`, reading the grid after each press), presses A on it, then confirms as before.
+- **Live (`gemma_lab3_1210`, gemma4, 15 decisions from the lab checkpoint):** took Charmander at decision 2, typed the nickname RED at decision 5 (the battle text reads "RED used SCRATCH!"), and reached the rival battle. The player stayed unnamed ("You are the player."), as it should from a saved state.
+
+### Battle feedback (runs `gemma_lab3_1210` → `gemma_lab5_1211`)
+
+- **Cause of the toggling:** in a fight, a working attack was reported as "nothing new". The end screen is a menu, and menu screens counted nothing; repeated battle lines are near texts already heard. The prompt's "nothing new 3 times, try another way" then moved the model off SCRATCH. A DOWN on the battle menu was reported as "Bumped a wall".
+- **Fix 1:** when `s.battle` is measured, a bar shown on both screens that changed value counts as progress (`_moved` in `player/run.py`), even back to a value seen before. A bar that only appears or disappears (a move menu covering it) does not. Outside a fight the old rule stands.
+- **Fix 2:** an action that ends on a menu reports the menu, not the map: `cursor moved from "SCRATCH" to "GROWL"`, `cursor still on "GROWL"`, or `the menu now shows "FIGHT" / "ITEM", cursor on "FIGHT"` (`_cursor_words` in `player/act.py`).
+- **Live:** before the fixes the model swapped between SCRATCH, GROWL and DOWN and never hit again after the first SCRATCH. After them it chose SCRATCH every turn, from decision 9 to 15 (enemy 20 → 3 HP), but lost the fight on HP. After the battle it explored the town for 10 decisions without a goal.
+
+### Known issues
+
+- **`torch` is a runtime dependency but not in `pyproject.toml`.** `player/eyes.py` imports it as soon as seeded weights exist (`runs/eyes/walkable.pt`), so an install with only `pip install -e .` crashes at its first decision. `requirements.txt` lists it, and the README installs both files. CI misses it because no test loads the weights.
+- **The GPU guard limit was raised from 1536 to 2048 MB.** On the dev machine, Steam, Discord and other apps alone held 1530–1600 MB, which refused local runs at the old limit.
+- **The README's "How it works" is out of date.** It still describes the numbered-options loop ("Offer"), open leads and a `--free` flag. All three were removed with the one-brain actor.
+- **Earlier single-brain results are thin too:** starter in 1 of 3 runs (the first rival battle was reached), and town navigation slower than the old option path. Open items from then: a gate that skips actions that bumped before, and stepping through doors.
+
+## 12. Open questions
+
+- **Generality:** Pokémon Red is in every model's training data. A second, unfamiliar game is the real test of the generic core.
+- **Small local model vs hosted:** can gemma4 e4b reach M1 reliably under the one-brain contract, or does the contract need a stronger model?
+- **Memory use:** which parts of the state text does the model actually act on? Nothing measures this yet.
+
+## Map from the scroll tracker, and fresh boots
+
+- The map now follows the scroll tracker even when the player presses nothing. When the screen scrolls after a door's blank (Oak's escort), or between presses (a scripted walk), the map moves the player there. It marks the cells walked and counts them in the area's `carried` (saved in map.json).
+- An area the game walked the player through is called a place you walk in: "the game walked you here; the screen scrolled with you". Before, a room entered by escort said "not yet known to be a place you walk in", with no map, and the actor only talked to Oak (`gemma_boot_1211`, decisions 23–30).
+- `--boot` deletes the run's folder first, so a fresh game never loads an earlier run's journal, map, notes or name. The shared terrain labels (floor/wall per look) are copied in, read-only.
+
+## Exploration ledger (places and leads)
+
+Diagnosis (gemma_boot2_1211): the agent saw only the current room in detail. Places was a bare link list, so it could not tell that the town still had an open north edge while it was indoors. `explore` took the nearest untried edge of the current room, or the room's rim (its door first) when none was left, so it walked out of each finished room and bounced between rooms. Measured on that run's final map: town 37 untried edges, lab 21, both house rooms 0.
+
+- **What is left in each place** (`Map.leads`, `card.left`): every Places line ends with "Left to try: north 14 edges, east 18 edges, …, 5 things not checked; about 13 steps away." or "Nothing untried left here." Edges are untried presses by the side they face. Things are the cells the map marks `*` that no A press has reached. All of it is measured from the map; nothing is named for the model.
+- **Explore across places** (`Act.explore`): with no place given, this place's untried edges first. When none are left, it travels (`Map.trip`) to the nearest place that has some and explores there. The rim and its door are only the fallback when no place has anything left. `{"do":"explore","place":"a4","side":"north"}` goes there and tries only that side.
+- **Working on** (`s.lead`, `card.working`): the lead explore last worked on is shown as "Working on: exploring a4 north since decision 13; 12 edges left there." until it is done, then "Finished: …" once.
+- Offline bench (gemma4, 4 wander prompts in the house × 3): the ledger text alone changed nothing (0 of 12 left for the town in either variant; explore 3 of 12 in both). The change in behaviour has to come from explore itself.
+
+Fixes found by the ledger boot runs (gemma4, 40 decisions each):
+- **The door you came out of is not untried** (`untried` skips `way_in`): explore went out of the house, took the door's own edge as the town's first untried edge and walked straight back in (`gemma_ledger_1211`, decision 28).
+- **What is left to try never lies through a door** (`Map.reach`, used by `untried`, `ways`, `rim`): the town's top untried edge was behind the house door, so explore walked through it (`gemma_ledger2_1211`).
+- **A walk stopped by a text and walked back is a turned-back edge** (`go` sets `tried`; `turned` counts a text read again). Oak's "Don't go away yet" fired on the way to the lab's south edges 12 times, and the edges stayed untried (`gemma_ledger3_1211`).
+- **explore says why it did nothing**, on the journal line: "no untried edges left in a6; 3 things not checked there (*6 *7 *9: walk_to and use); places with untried edges: …".
+- `okey` keys an explore lead by place and side (a refused explore crashed the run).
+
+| Run | Reached town's north edge (Oak's stop) | Lab | Starter |
+|---|---|---|---|
+| gemma_boot2_1211 (before the ledger) | never in 30 | never | no |
+| gemma_ledger_1211, gemma_ledger2_1211 | never in 40 | never | no |
+| gemma_ledger3_1211 | 18 | 19 | no (stalled on Oak's turn-back) |
+| gemma_ledger4_1211 | 21 | 22 | no (explored past the balls 8 times) |
+| gemma_ledger5_1211 | 13 | 14 | no (walked beside the balls, never pressed A; the balls then left the map) |
+
+## Repeats, progress and orientation
+
+- **Seen before** (`player/history.py`, `History`): each decision starts from a fingerprint: on a place the area, cell and facing; on a menu the layout and the row under the cursor; else the screen kind and the last text. When the current fingerprint was seen in the last 12 decisions, the state says so: "Seen before: you were in this same state (a5 (5,4) facing RIGHT) at decisions 10, 12, 14, and nothing new came of it. What you did from here: use RIGHT x3." When the last 2p+1 states repeat with period 2–4 and nothing new came of them: "You are going round a loop of 2 states …".
+- **Progress tally** (`history.progress`): "Progress in the last 10 decisions: 0 new places, 1 new text, 0 other changes, 79 cells explored. Last new thing: decision 25 (text '…')." It replaces "Your last N actions gave nothing new".
+- **Player facing follows the game's own moves** (`Map._carry`): a straight walk the game made (Oak walking the player back) sets the facing. Checked offline against RAM on 20 saved states: the map's facing was wrong 6 times, all after such a walk back.
+- **Other characters' heading** (`Map.heading`): a tracked sprite that moves one cell keeps that direction, shown as "person at (3,3) mark p1, last moved LEFT". Offline against RAM, a sprite faced the way it last moved 30 of 33 times. Reading facing from a sprite's pixels was not reliable: exact looks do not carry across maps, and tolerant matching reached only 0.6–0.7.
+- **A bumped odd cell stays a `*`**: the starter balls are odd cells. Once the agent walked into one, the map drew it as a wall and the agent lost the balls (`gemma_hist_1211`).
+- First fresh boot to the starter (`gemma_orient_1211`, gemma4, 40 decisions): Oak's stop at 13, lab at 14, starter at 23 after "Seen before: … at decisions 20, 21 … explore x2" (the model switched from explore to `use RIGHT` on the ball). Nickname RED, rival battle won at 39 (SCRATCH by pick), out of the lab at 40.
+
+## Steering
+
+The user can give the agent instructions it must follow: `--steer "..."` at start (repeatable), and lines in `runs/NAME/steer.txt`, which `run.steering` reads again before every decision, so a running agent can be steered. The state shows them at the top, before the goal: "Your user's instructions (follow them; they come before your goal and plans): - …". The system prompt says to follow them ahead of the agent's own goal and plans. Nothing in code enforces them; they are instructions, not gates. Example: `--steer "Do not nickname your Pokémon."`. Keep instructions plain: "when the game offers one, answer NO" made gemma4 press SELECT six times hunting for a nickname prompt and decline the starter itself (`gemma_steer_1211`); offline, the plain wording picked YES on the starter 3 of 3 and never pressed SELECT.
+
+## Log analysis: what the agent uses (7 gemma4 boot runs, 40 decisions each)
+
+- **Verbs:** about one action per decision. `explore` is the main verb (12–21 per run), with a place in about half of them. No run ever used a side, `go` or `recall`. `pick` handles every menu.
+- **What gave something new** (journal "Got: new"): explore 15–47% (rising over the ledger fixes), pick about half. `use`, `step` and `walk_to` almost never did (0–11%), except in the starter run.
+- **State lines** (gemma_hist_1211, gemma_orient_1211): the progress tally showed in 37 of 40 prompts each, "Seen before" in 16 and 11. After a "Seen before", the model switched to an action not listed in it 9 of 16 and 7 of 11 times. The loop line never fired. "Working on" showed in 10–11 prompts, always naming a listed place. "last moved" showed 3 times.
+- **Checks:** facing agreed with the last walk in every world prompt (the one apparent miss was a name-grid cursor press). "[you are here]" always matched the Where line. The progress window counted 9 decisions, not 10 (fixed). The state text runs about 3.5k characters (median), peaking at 5.9k.

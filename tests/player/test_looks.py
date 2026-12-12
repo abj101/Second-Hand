@@ -75,14 +75,6 @@ def test_a_guessed_kind_row_in_an_old_store_is_ignored(tmp_path):
     assert t.label("w") == ("stairs", "measured") and LookTable(p, "r2").label("w") == ("stairs", "measured")
 
 
-def test_a_teacher_kind_row_names_its_look_and_survives_a_reload(tmp_path):
-    p = tmp_path / "s.jsonl"
-    t = LookTable(p, "r")
-    t.name_kind("x", "object", place="p", cell=(1, 1), step=3)
-    assert t.label("x", teacher=True) == ("object", "guess")
-    assert LookTable(p, "r2").label("x", teacher=True) == ("object", "guess")
-
-
 def test_an_old_bare_fact_row_is_a_measured_label(tmp_path):
     p = tmp_path / "s.jsonl"
     put(p, {"id": "a|r|p@1,1|wall", "look": "a", "label": "wall", "run": "r"})
@@ -98,12 +90,6 @@ def test_near_returns_the_known_look_under_a_partly_covered_tile(tmp_path):
     assert look == "known" and 0.75 <= score < 1
     assert t.near(tile(3)) is None
     assert (tmp_path / "s.crops" / "known.png").exists()
-
-
-def test_unknown_lists_new_looks_once_in_order(tmp_path):
-    t = LookTable(tmp_path / "s.jsonl", "r")
-    t.record("seen", "UP", "moved", **AT); set_kind(t, "named", "sign", "game", step=1)
-    assert t.unknown(["z", "seen", "y", "z", "named", "x"]) == ["z", "y", "x"]
 
 
 def test_migrate_drops_same_rows_marks_source_and_never_writes_the_source_file(tmp_path):

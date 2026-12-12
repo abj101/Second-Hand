@@ -108,22 +108,6 @@ def read_live_frame(run: Path) -> tuple[dict, bytes] | None:
         return None
 
 
-def stream_writer(path: Path):
-    """Sink for PyBoyEnv.frame_sink: appends every emulated frame to stream.bin as [u32 len][png]; len 0 = same as the last frame.
-    Write errors are swallowed: the viewer must never stop or alter the game."""
-    try: file = path.open("wb", buffering=0)  # truncate, not unlink: Windows refuses to delete a file the viewer has open
-    except OSError: return None
-    last = [None]
-    # stream.bin grows per changed frame for one invocation (reset on start); rotate if runs get long enough to matter
-    def write(image):
-        try:
-            raw = image.tobytes(); data = b""
-            if raw != last[0]: last[0] = raw; buf = io.BytesIO(); image.save(buf, "PNG", compress_level=1); data = buf.getvalue()
-            file.write(len(data).to_bytes(4, "little") + data)
-        except OSError: pass
-    return write
-
-
 class RunState:
     def __init__(self, run: Path) -> None:
         self.run, self.offset, self.rows, self.notebook, self.generation = Path(run), 0, [], {}, None

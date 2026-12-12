@@ -69,9 +69,11 @@ python -m player.run --state saved.state --run NAME        # start from a save s
 | `--live` | real-time emulator, streamed to the viewer |
 | `--game "Name"` | tell the model which game it is playing |
 | `--goal "..."` | a goal to work toward (default: make progress) |
-| `--free` | the model plans a list of actions (walk to, use, pick, type) instead of choosing one option |
+| `--steer "..."` | an instruction the agent must follow, e.g. `--steer "Do not nickname your Pokémon."` (repeatable) |
 
-Run from the repo root. Each run writes `runs/NAME/`: `trace.jsonl` (decisions), `calls.jsonl` (every model call), `presses.jsonl`, `frames/` and `memory/`.
+Run from the repo root. Each run writes `runs/NAME/`: `trace.jsonl` (decisions), `calls.jsonl` (every model call), `presses.jsonl`, `frames/` and `memory/`. A `--boot` run deletes its folder first, so it never reuses an earlier run's memory.
+
+**Steering a running agent:** write instructions into `runs/NAME/steer.txt`, one per line (lines starting with `#` are ignored). The agent reads the file before every decision and shows the lines at the top of its state as instructions it must follow, ahead of its own goal.
 
 For Pokémon Red, `python scripts/run_agent.py` takes the same flags and also logs the game's real state (from RAM) next to each decision, to score runs. The agent itself never sees it.
 

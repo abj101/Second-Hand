@@ -66,21 +66,6 @@ def test_the_journal_says_what_was_new_and_how_often_nothing_was(tmp_path):
     assert j.lines() == ["#1 go north. Got: nothing new.", "#2 go north. Got: nothing new (2nd time).", "#3 go north. Got: nothing new (3rd time).", "#4 read sign. Got: new text 'HELLO'."]
 
 
-def test_dry_counts_decisions_since_something_new_and_stuck_needs_three_picks_with_nothing_new_in_the_last_three(tmp_path):
-    j = Journal(tmp_path / "j.jsonl")
-    add(j, "a", "a", ["area a2"]); add(j, "b", "b"); add(j, "b", "b"); assert j.dry() == 2 and j.stuck() == set()
-    add(j, "b", "b"); assert j.dry() == 3 and j.stuck() == {"b"}
-    add(j, "a", "a", ["cells"]); assert j.dry() == 0
-    add(j, "b", "b", ["readout changed"]); add(j, "b", "b"); add(j, "b", "b"); assert j.stuck() == set()  # something new in the last 3 picks
-    add(j, "b", "b"); assert j.stuck() == {"b"} and Journal(tmp_path / "j.jsonl").stuck() == {"b"}  # restored from the file
-
-
-def test_an_orders_continuations_count_for_the_pick_they_carry_on(tmp_path):
-    j = Journal(tmp_path / "j.jsonl")
-    add(j, "go to X", "x"); add(j, "continue: go to X", "x", ["area a3"], cont=True); add(j, "continue: go to X", "x", cont=True)
-    assert j.picks() == {"x": [["area a3"]]}
-
-
 def test_repeats_lists_actions_run_three_times_that_never_gave_anything_new_most_first(tmp_path):
     from player.journal import Journal
     j = Journal(tmp_path / "j.jsonl")
@@ -89,3 +74,10 @@ def test_repeats_lists_actions_run_three_times_that_never_gave_anything_new_most
     j.credit(len(j.entries), ["area a3"])  # the third explore found a place: not a dead repeat
     j.close(j.open(9, "press A", "n"), wake="finished", effects=[], outcome="o")
     assert j.repeats() == [("walk_to (1,5)", 4, "stopped next to (2,5), not on it")]
+
+
+def test_lines_show_what_the_game_did_even_when_nothing_was_new(tmp_path):
+    j = Journal(tmp_path / "j.jsonl")
+    n = j.open(step=1, option="explore", note="")
+    j.close(n, wake="finished", effects=[], outcome="", new=["text 'HEY'"], game="said again 'HEY' (3rd time); walked you back to (4,5), where you started")
+    assert j.lines() == ["#1 explore. Got: new text. Game: said again 'HEY' (3rd time); walked you back to (4,5), where you started."]

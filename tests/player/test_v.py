@@ -34,20 +34,6 @@ def test_walking_never_presses_a_and_an_explore_stops_at_the_first_text(tmp_path
     assert pressed and "A" not in pressed
 
 
-def test_decide_retries_once_when_the_cell_is_missing_then_returns_it_upper_case(tmp_path):
-    replies = [SimpleNamespace(data={"do": 2, "note": "n"}, ms=1), SimpleNamespace(data={"do": 2, "note": "n", "cell": "c4"}, ms=1)]
-    model = SimpleNamespace(ask=lambda *a, **k: replies.pop(0))
-    d = decide.decide(model, "card", 3, cell_option=2)
-    assert d.cell == "C4" and d.calls == 2
-
-
-def test_the_reply_schema_requires_a_cell_only_when_the_grid_option_is_on_the_card():
-    seen = []
-    model = SimpleNamespace(ask=lambda system, user, images, schema, **k: seen.append(schema["required"]) or SimpleNamespace(data={"do": 1, "note": "n", "cell": "A1"}, ms=1))
-    decide.decide(model, "card", 2, cell_option=2); decide.decide(model, "card", 2)
-    assert seen == [["do", "note", "cell"], ["do", "note"]]
-
-
 def test_a_cell_pick_walks_to_the_named_cell_and_an_unknown_cell_name_does_nothing(tmp_path, monkeypatch):
     s = sensed(tmp_path); env = Script(s, [view()] * 3, ["moved"] * 3).patch(monkeypatch)
     wake = act.carry_out(env, s, card.Option(1, "cell", "c", None, "measured"), cell="Z9")

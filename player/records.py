@@ -1,15 +1,19 @@
 """Linked memory: records of people, places and objects (names, looks, where) and counted links between them. Evidence, never a flag: every belief is a count read as a majority,
-a guess only adds, nothing is deleted. No RAM, no model except the caption call.
-  records = Records(folder, looks)   see(s, model) each decision, hear(s) after texts, learn(s, data) from the reviewer, recognise / place -> (word, [(record, score)])"""
+a guess only adds, nothing is deleted. No RAM, no model.
+  records = Records(folder, looks)   see(s) each decision, hear(s) after texts, recognise / place -> (word, [(record, score)])"""
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from bench.executor import DELTA
-from player import teacher
-from player.map import STAND
-from player.review import _letters, _norm, _words, okname
 from player.senses import COLS, PLAYER, ROWS
+
+
+def _norm(t): return " ".join(str(t).split())
+def _letters(t): return "".join(c for c in str(t).lower() if c.isalpha())
+def okname(n): return len(_letters(n)) >= 3 and all(c.isalpha() or c in " ." for c in str(n))  # a name: letters, spaces and dots only, 3 or more letters
+def _words(t): return re.findall(r"[^\W\d_]{3,}", str(t).upper())  # upper case, punctuation dropped, 3+ letters
 
 KINDS = ("person", "place", "object")
 FLOOR, CLEAR, SURE, CONFIRMED = .5, .15, 1.1, 30  # guessed. a candidate scores at least FLOOR to count; the top is 'probably' when CLEAR ahead of the next, else 'maybe X or Y'; 'sure' = exact look + same area (>= SURE) seen 3 times, or confirmed within CONFIRMED steps
@@ -106,19 +110,15 @@ class Records:
         if source != "guess" or l["source"] == "guess": l["n"] += 1; l["last"] = step
         return l
 
-    def contradict(self, a, relation, b):
-        if (a, relation, b) in self.links: self.links[(a, relation, b)]["against"] += 1
-
-    def believed(self, l): return l["n"] > l["against"]  # read as a majority; nothing is deleted
 
     # ---- sight and map ----
-    def see(self, s, model=None):
+    def see(self, s):
         """One decision's sightings: a record for each map area, and for each person or object on screen (a tracked sprite, or a cell the look table labels)."""
         mp = s.map; self.now = step = s.step
         if not mp.area or mp.boxed: return
         self._places(mp, step)
         if s.view.layout != "open": return
-        asked, area = 0, mp.areas[mp.area]
+        area = mp.areas[mp.area]
         for key, look, at, kind in self._sighted(s, area):
             c, r = at[0] - mp.pos[0] + PLAYER[0], at[1] - mp.pos[1] + PLAYER[1]
             if not (0 <= c < COLS and 0 <= r < ROWS): continue
@@ -130,8 +130,6 @@ class Records:
                 rec.looks.append(look)
             _bump(rec.where, f"{mp.area}|{at[0]}|{at[1]}"); rec.last, rec.spot = step, [mp.area, *at]; self.at_key[(mp.area, at)] = key
             self.link(rec.id, "at", self.of_area(mp.area).id, "seen", step)
-            if rec.caption is None and model and not asked and s.frame is not None and rec.seen() >= 2:  # captioned on the second sighting, not at birth
-                asked += 1; rec.caption = teacher.caption(model, s.frame.crop((c * 16, r * 16, c * 16 + 16, r * 16 + 16)).resize((64, 64)), rec.kind)
 
     def _born(self, key, look, area, at, kind, step):
         top = self.recognise(look, area, at, (kind,))
@@ -174,7 +172,6 @@ class Records:
             if rec: self.speaker = rec.id; self.link(rec.id, "said", "text:" + _norm(text)[:60], "said", s.step)
         self.heard = len(s.text_places)
 
-    def unnamed(self, n=5): return [f"{r.id} {r.kind}: {r.caption or 'no caption'}" for r in self.recs.values() if r.kind != "place" and not r.names][-n:]
 
     def learn(self, s, data):
         """The reviewer's speaker, facts (each already checked against the text) and guesses. Names from facts are 'mention'; the speaker's is 'said'."""

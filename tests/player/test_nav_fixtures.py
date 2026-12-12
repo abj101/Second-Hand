@@ -32,17 +32,6 @@ def test_the_decide_prompt_carries_the_game_brief_and_no_lore(tmp_path):
     assert GAME_BRIEF in base and "places, people and story" not in base
 
 
-def test_walk_to_a_wall_cell_walks_beside_it_and_says_beside(tmp_path, monkeypatch):
-    s = sensed(tmp_path)
-    # target (0,-2) is a wall: the walk goes up one cell, then bumps it
-    env = Script(s, [view(pos=(0, 0)), view(pos=(0, -1)), view(pos=(0, -1))], ["moved", "blocked"]).patch(monkeypatch)
-    out = act.run_actions(env, s, [{"do": "walk_to", "x": 0, "y": -2}])
-    text, wake, line = out[0]
-    assert wake is not None and "beside" in line
-    dx, dy = s.map.pos[0] - 0, s.map.pos[1] - (-2)
-    assert abs(dx) + abs(dy) == 1  # stands next to the target
-
-
 def test_the_house_door_that_leads_back_to_pallet_is_marked_as_the_way_you_came_in(tmp_path):
     # Fixture: m4_free30's map at decision 28. a1 is Pallet (where the run started), a2 is house 1F; the player just came back into the house through its door, the 4th crossing in 4 decisions.
     shutil.copy(FIXTURES / "pingpong" / "map.json", tmp_path / "map.json")

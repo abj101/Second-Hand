@@ -107,10 +107,6 @@ class LookTable(Looks):
         rows = [r for r in self.kinds.get(look, []) if r["label"].startswith("kind:")] if teacher else self.kinds.get(look, [])
         return (rows[-1]["label"].removeprefix("kind:"), rows[-1].get("source", "measured")) if rows else None
 
-    def name_kind(self, look, kind, *, place, cell, step):
-        """The teacher's answer for a look: a `kind:` row, source guess, flagged `asked` so it survives a reload. The newest kind row wins in `label`."""
-        return self._append({"id": f"{look}|{self.run}|kind:{kind}|asked", "look": look, "label": f"kind:{kind}", "source": "guess", "asked": True, "run": self.run,
-                             "place": place, "cell": list(cell), "step": step})
 
     def tested(self, look):
         """Has this run pressed a direction toward a cell with this look? A look only an old guess named is not tested."""

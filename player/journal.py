@@ -1,5 +1,4 @@
 import json
-from collections import Counter
 from pathlib import Path
 
 
@@ -30,21 +29,6 @@ class Journal:
         if info: e["info"] = info
         self._write()
 
-    def picks(self, cells=False):
-        """{option key: [what each pick gave (a list of story, empty = nothing new)]}; an order's continuations count for the pick they carry on. `cells`: each pick is (story, cells explored)."""
-        out, last, ground = {}, None, {}
-        for e in self.entries:
-            k = e.get("key")
-            if not k: continue
-            if e.get("cont") and last is not None and last[0] == k: last[1].extend(e.get("new") or []); ground[id(last[1])] += e.get("cells", 0)
-            else: last = (k, list(e.get("new") or [])); out.setdefault(k, []).append(last[1]); ground[id(last[1])] = e.get("cells", 0)
-        return {k: [(p, ground[id(p)]) for p in v] for k, v in out.items()} if cells else out
-
-    def stuck(self):
-        """Keys picked 3 or more times with nothing new in the last 3 picks; and F's floor, whatever was new: a menu row picked twice with the same menu back on screen (`idle`),
-        a world option picked 3 times with the screen unchanged (`nochange`), dropped for the run."""
-        idle, same = (Counter(e["key"] for e in self.entries if e.get("key") and e.get(f) and not e.get("cont")) for f in ("idle", "nochange"))
-        return {k for k, p in self.picks().items() if len(p) >= 3 and not any(p[-3:])} | {k for k, c in idle.items() if c >= 2} | {k for k, c in same.items() if c >= 3}
 
     def repeats(self, last=40, least=3):
         """[(action, times, last outcome)] of the actions in the last `last` entries that ran `least` or more times and never gave anything new, most first: measured, for the planner."""
@@ -67,7 +51,9 @@ class Journal:
             else:
                 n, c = times.get(e.get("key"), 1), e.get("cells", 0)
                 ex = [f"explored {c} cells"] if c else []
-                if e["new"]: got = "new " + "; ".join([*e["new"][:2], *ex]) + "."
+                shown = [x for x in e["new"] if not (e.get("game") and x.startswith("text '"))]  # a text the game said is on the Game part, not twice
+                if shown: got = "new " + "; ".join([*shown[:2], *ex]) + "."
+                elif e["new"]: got = "new text" + (f"; {ex[0]}" if ex else "") + "."
                 elif e.get("info"): got = e["info"] + "."  # a small screen change (a typed letter) or a text read again: said on the line, not counted as new
                 else:
                     parts = [*ex, *([f"{n}{'th' if 10 < n % 100 < 14 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')} time"] if n > 1 else [])]
@@ -75,5 +61,6 @@ class Journal:
             at = e.get("at")  # where the action left the player, measured (act._where)
             tail = f" {at[0].upper()}{at[1:]}." if at else ""
             if e.get("wake") == "stopped_short": tail = f" {e.get('outcome', '').split(';')[0].capitalize()}." + tail
-            out.append(f"#{e['n']} {e['option'][:90]}. Got: {got}" + tail)
+            game = f" Game: {e['game']}." if e.get("game") else ""  # the game's own reactions, new or not
+            out.append(f"#{e['n']} {e['option'][:90]}. Got: {got}{game}" + tail)
         return out[-k:]
