@@ -479,3 +479,15 @@ def test_a_bare_explore_with_nothing_left_anywhere_says_so(tmp_path, monkeypatch
     monkeypatch.setattr(mp, "rim", lambda area=None: [])
     a = act._Act(Script(s, [view()]), s)
     assert a.explore({}) == "done" and a.info == f"no untried edges left in {mp.area}" and not a.keys  # gemma_orient_1211 decisions 20-21: a bare "nothing new"
+
+
+def test_a_menu_press_is_learned_passively_cursor_moves_keep_the_menu_and_an_opened_menu_is_recorded(tmp_path, monkeypatch):
+    from player.menus import Menus
+    on_item = view(layout="box", glyphs=glyph_rows(r12=" ▶ITEM", r14="  BAG"))
+    on_bag = view(layout="box", glyphs=glyph_rows(r12="  ITEM", r14=" ▶BAG"))
+    sub = view(layout="box", glyphs=glyph_rows(r12=" ▶POTION", r14="  ANTIDOTE"))
+    s = sensed(tmp_path, on_item); s.menus = Menus()
+    a = act._Act(Script(s, [on_item, on_bag, sub]).patch(monkeypatch), s)
+    a.press("DOWN"); a.press("A")
+    assert s.menus.press[("menu", "DOWN")]["moved the cursor"] == 1  # the same menu: the cursor's place is not part of its identity
+    assert s.menus.rec[("m1", "BAG")]["opened m2"] == 1

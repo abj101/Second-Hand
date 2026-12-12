@@ -25,6 +25,7 @@ from player.journal import Journal
 from player.letters import CURSORS, TOKENS, Letters
 from player.looks import LookTable
 from player.map import Map
+from player.menus import Menus
 from player.records import Records
 from player.senses import Senses
 from player.watch import Watchers
@@ -54,6 +55,7 @@ class Sensed:
     steer: list = field(default_factory=list)  # the user's instructions: given at start (--steer) and read again from <run>/steer.txt every decision; the actor must follow them
     history: object = None  # player.history.History: the state each decision started from and what it did
     lead: dict = None  # the lead explore works on: {place, side, since}, kept until it has nothing untried left (the state shows it)
+    menus: object = None  # player.menus.Menus: what each press did, learned passively and logged (menus.jsonl), not shown in the state
 
 
 def runs_dir(): return Path(os.getenv("AVATAR_RUNS", "runs"))
@@ -212,7 +214,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
     folder = Path(folder); mem = folder / "memory"; (folder / "frames").mkdir(parents=True, exist_ok=True); mem.mkdir(exist_ok=True)
     looks = LookTable(folder / "looks.jsonl", folder.name); records = Records(mem, looks); wrote = 0
     eye = eyemod.Eyes(folder)
-    s = Sensed(env, Senses(), None, Map(mem, looks, eye), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0, watch=Watchers(folder, folder.name), records=records, eyes=eye, history=History())
+    s = Sensed(env, Senses(), None, Map(mem, looks, eye), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0, watch=Watchers(folder, folder.name), records=records, eyes=eye, history=History(), menus=Menus(folder / "menus.jsonl"))
     if name: write_name(mem, name, "start")
     named(s, name or read_name(mem)[0])
     env.listen(s.senses.listen); s.senses.listen(env.screenshot(), 0)

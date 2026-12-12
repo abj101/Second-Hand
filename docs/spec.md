@@ -282,6 +282,10 @@ A briefing for the whole run goes in a text file: `--instructions FILE` copies i
 
 Keep instructions plain: "when the game offers one, answer NO" made gemma4 press SELECT six times hunting for a nickname prompt and decline the starter itself (`gemma_steer_1211`); offline, the plain wording picked YES on the starter 3 of 3 and never pressed SELECT.
 
+## Press record (learned passively)
+
+Every press goes through `act._Act.press`, which classifies what it did from the screen before and after it: moved, bumped or changed place on a world screen; opened, typed, moved the cursor, closed, changed screen or nothing on a menu; showed a text or nothing on a text box. A menu is named by its whole screen text with the cursor hidden and digits dropped (`player/menus.py`), so a cursor move is not a new menu. An A on a menu row and a B on a menu record their outcome (`opened m2`, `back to m1`, ...). It is all logged to `runs/NAME/menus.jsonl` and kept on `Sensed.menus`; the state does not show it. A menu map in the state was tried and dropped: it pulled gemma4 off FIGHT into ITEM and RUN mid-battle (1 of 3 rival battles ended in 15 decisions, against 3 of 3); replayed without it, FIGHT 12 of 12. An `explore` for menus was built too and never called in 6 runs, so it was dropped.
+
 ## Log analysis: what the agent uses (7 gemma4 boot runs, 40 decisions each)
 
 - **Verbs:** about one action per decision. `explore` is the main verb (12–21 per run), with a place in about half of them. No run ever used a side, `go` or `recall`. `pick` handles every menu.

@@ -76,6 +76,27 @@ def _cursor_words(s, before):
     return f'cursor moved from "{before[1]}" to "{on}"' if on != before[1] else f'cursor still on "{on}"'
 
 
+def _screen(s):
+    """(kind, menu id, the cursor's row text, glyph rows, cursor cell) of the screen now: what one press is classified by. A menu is named by its whole screen text with
+    the cursor hidden, so moving the cursor is not a new menu (keyed on the cursor's row group, the battle menu read as 'FIGHT ITEM' and 'FIGHT ITEM RUN')."""
+    k = kind(s)
+    if k == "world": return k, None, None, None, None
+    shown = rows(s)
+    return k, s.menus.ident(shown) if k == "menu" else None, next((e[2] for e in menu(s)[1] if e[3]), None) if k == "menu" else None, shown, cursor_at(s)
+
+
+def _effect(s, key, out, before, after):
+    """What one press did, measured from the screen before and after it: a world press by where it moved, a menu press by what it opened, typed or moved, a text box by
+    whether its text changed."""
+    (kb, mb, _, rb, cb), (ka, ma, _, ra, ca) = before, after
+    if ka != kb: return "closed" if kb == "menu" and key == "B" and ka in ("world", "text") else "showed a text" if ka == "text" else "changed screen"
+    if kb == "world": return {"moved": "moved", "blocked": "bumped", "cut": "changed place"}.get(out, "nothing")
+    if kb == "menu":
+        if ma != mb: return "typed" if keyboard(s) and typed(rb, ra) else "changed screen" if key == "B" else "opened"  # a grid's typed letter changes 1-3 rows, not the menu
+        return "moved the cursor" if ca != cb else "nothing"
+    return "showed a text" if rb != ra else "nothing"
+
+
 SPEAKER = re.compile(r"^([A-Z][A-Z .]{1,18}?):\s")  # a leading NAME: in capitals: the speaker, not a game word
 THENS = ("a choice opened", "put back where you started", "the screen changed to a new place", "nothing changed", "moved on")
 
@@ -125,6 +146,7 @@ class _Act:
     def press(self, key):
         """One press, then wait for the screen to settle. World presses go to the look table and the map; returns moved | blocked | event | cut."""
         s, env, world = self.s, self.env, self.s.view.layout == "open"
+        seen = _screen(s) if getattr(s, "menus", None) is not None else None  # the screen before the press: the press record classifies by it
         before, ahead, under = s.frame, None, s.map.under()
         if key in DELTA and world: ahead = s.view.cells[4 + DELTA[key][1]][4 + DELTA[key][0]]
         sure = s.looks.expect(ahead, key, under=under, pair_only=True) if ahead is not None and under else None
@@ -152,6 +174,7 @@ class _Act:
         if here in self.cells and view.layout == self.layout and out != "event": self.stall += 1
         else: self.stall = 0
         self.cells.add(here)
+        if seen is not None: after = _screen(s); s.menus.note(seen[0], seen[1], seen[2], key, after[0], after[1], _effect(s, key, out, seen, after), s.step)  # learned passively: logged, not shown
         return out
 
     def watching(self):
