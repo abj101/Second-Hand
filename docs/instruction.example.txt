@@ -1,0 +1,10 @@
+Controls:
+A: talk to who you face, read a sign, confirm a choice, move a text box on.
+B: cancel or go back.
+START: open the menu.
+SELECT: not used in this game. When the game says "select" or "choose", it means pick with the arrows and press A.
+UP, DOWN, LEFT, RIGHT: walk one cell, or move a menu cursor.
+
+What I want:
+Get your first Pokémon from Professor Oak, then head north to Viridian City.
+Do not nickname your Pokémon.

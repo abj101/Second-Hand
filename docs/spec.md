@@ -276,7 +276,11 @@ Fixes found by the ledger boot runs (gemma4, 40 decisions each):
 
 ## Steering
 
-The user can give the agent instructions it must follow: `--steer "..."` at start (repeatable), and lines in `runs/NAME/steer.txt`, which `run.steering` reads again before every decision, so a running agent can be steered. The state shows them at the top, before the goal: "Your user's instructions (follow them; they come before your goal and plans): - …". The system prompt says to follow them ahead of the agent's own goal and plans. Nothing in code enforces them; they are instructions, not gates. Example: `--steer "Do not nickname your Pokémon."`. Keep instructions plain: "when the game offers one, answer NO" made gemma4 press SELECT six times hunting for a nickname prompt and decline the starter itself (`gemma_steer_1211`); offline, the plain wording picked YES on the starter 3 of 3 and never pressed SELECT.
+The user can give the agent instructions it must follow: `--steer "..."` at start (repeatable), and lines in `runs/NAME/steer.txt`, which `run.steering` reads again before every decision, so a running agent can be steered. The state shows them at the top, before the goal: "Your user's instructions (follow them; they come before your goal and plans): - …". The system prompt says to follow them ahead of the agent's own goal and plans. Nothing in code enforces them; they are instructions, not gates. Example: `--steer "Do not nickname your Pokémon."`. A line that first shows after the run started is marked "(new: added at decision N)" for 5 decisions. The live viewer has a text field that appends a line to the shown run's `steer.txt`.
+
+A briefing for the whole run goes in a text file: `--instructions FILE` copies it to `runs/NAME/instruction.txt`, read once at start (a resumed run keeps it). It is put in the system prompt after the game notes, under "Your user's briefing for this run …", so it is the same on every call. It can say what you want, give facts, and say what each control does, which comes before the game notes. Example: `docs/instruction.example.txt`.
+
+Keep instructions plain: "when the game offers one, answer NO" made gemma4 press SELECT six times hunting for a nickname prompt and decline the starter itself (`gemma_steer_1211`); offline, the plain wording picked YES on the starter 3 of 3 and never pressed SELECT.
 
 ## Log analysis: what the agent uses (7 gemma4 boot runs, 40 decisions each)
 

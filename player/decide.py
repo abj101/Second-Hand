@@ -96,10 +96,15 @@ def _listed(data):
     return data["note"][:200], acts, "" if acts else "actions must be a list of 1 to 5 actions of the forms named in the instructions."
 
 
-def act_list(model, state: str, images=(), game="") -> Decision | None:
-    """One list of primitive actions from the model for a game state (`images`: the screenshot to send along). A reply with no valid action gets one retry that names the problem; a second failure gives None."""
+BRIEFING = ("Your user's briefing for this run (it holds for the whole run: use the part that fits where you are now; "
+            "where it says what a control does, that comes before the game notes above):")
+
+
+def act_list(model, state: str, images=(), game="", brief="") -> Decision | None:
+    """One list of primitive actions from the model for a game state (`images`: the screenshot to send along). A reply with no valid action gets one retry that names the problem; a second failure gives None.
+    `brief`: the user's instruction file, in the system prompt (the same on every call, so the prefix cache keeps it)."""
     calls, ms, user, problem = 0, 0.0, state, ""
-    system = _system(LIST_SYSTEM, game)
+    system = _system(LIST_SYSTEM, game) + (f"\n{BRIEFING}\n{brief.strip()}" if brief.strip() else "")
     for attempt in range(2):
         if attempt: user = state + "\n" + problem
         reply = model.ask(system, user, list(images), LIST_SCHEMA, role="decide")

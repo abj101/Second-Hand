@@ -336,7 +336,7 @@ def state(s):
     own = getattr(s, "own_goal", None)
     goal = [f"Your goal (you set it at decision {own[1]}): {own[0]}"] if own else [f"Goal: {s.goal[:150]}"]
     steer = getattr(s, "steer", None) or []
-    goal = (["Your user's instructions (follow them; they come before your goal and plans):", *(f"  - {t[:200]}" for t in steer[:10])] if steer else []) + goal
+    goal = (["Your user's instructions (follow them; they come before your goal and plans):", *(f"  - {t[:200]}" + (f" (new: added at decision {n})" if (n := getattr(s, "steer_since", {}).get(t, 1)) > 1 and s.step - n < 5 else "") for t in steer[:10])] if steer else []) + goal
     said = said_lines(s.texts)  # the game's own words, verbatim: nobody else turns them into a goal
     plan_note = next((e["note"] for e in reversed(s.journal.entries) if e.get("note") and e["note"] != "continue"), "")
     repeats = [history.progress(s.journal.entries, s.step)] if s.step > 3 else []  # how much came of the last decisions, counted (was: "your last N actions gave nothing new")

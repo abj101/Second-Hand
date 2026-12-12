@@ -61,6 +61,7 @@ def runs_dir(): return Path(os.getenv("AVATAR_RUNS", "runs"))
 
 SELF = "self.json"
 STEER = "steer.txt"  # the user's live instructions, one per line, in the run folder
+INSTRUCTION = "instruction.txt"  # the user's briefing, read once at start (--instructions copies it here)
 GIVEN = re.compile(r"\byour name is ([A-Z][A-Z0-9.]{1,9})!")  # the game saying the player's name, in its own capitals
 
 
@@ -204,7 +205,7 @@ def steering(folder, given=()):
     return [*given, *(l for l in lines if l and not l.startswith("#"))]
 
 
-def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", name="", game="", boot=False, steer=()):
+def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", name="", game="", boot=False, steer=(), brief=""):
     """One brain: each decision the model gets the plain screen and the measured state (card.state) and replies with a list of actions (decide.act_list), run in order by act.run_actions.
     `progress` prefixes the per-decision progress line on stderr. `name`: who the player is, given at start; without it the name typed at name entry is loaded from memory/self.json.
     `boot`: the game started from power-on, so the first field typed is the player's own name; a run started mid-game may first type a nickname, and learns the name only from the game."""
@@ -226,7 +227,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
     def logged(key, *a, **k): pressed.append(key); return press(key, *a, **k)
     env.press = logged
     out, nones, stop = {"decisions": 0, "stop": "decisions", "name": ""}, 0, None
-    heard, late, last = set(), None, None  # texts read before (letters only); late: (journal entry, snapshot at its end) still waiting for the observation its action led to
+    heard, late, last, since = set(), None, None, {}  # texts read before (letters only); late: (journal entry, snapshot at its end) still waiting for the observation its action led to
     try:
         for n in range(1, decisions + 1):
             s.step, model.step, calls, pressed[:] = n, n, getattr(model, "seq", 0), []
@@ -243,10 +244,12 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             last = now
             if late: s.journal.credit(late[0], _new(late[1], now, s, heard), _cells(late[1], now))  # the screen the last decision led to is part of what it gave
             s.steer = steering(folder, steer)
+            for t in s.steer: since.setdefault(t, n)  # when each instruction first showed: one added while running is marked new
+            s.steer_since = since
             s.history.see(n, *fingerprint(s, card.kind(s)))
             text = card.state(s)
             s.frame.save(folder / "frames" / f"{n:06d}.png")
-            d = decide.act_list(model, text, [s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST)], game=game)  # the plain screen with the measured state
+            d = decide.act_list(model, text, [s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST)], game=game, brief=brief)  # the plain screen with the measured state
             if d is not None and not d.actions: d = None  # an empty list is no reply
             if d is not None and d.remember: notes.add(s, d.remember, n)  # the model's fact, at the place it was said
             if d is not None and d.goal: s.own_goal = (d.goal, n)
@@ -347,6 +350,7 @@ def main(argv=None, on_decision=None):
     ap.add_argument("--model", default=MODEL); ap.add_argument("--live", action="store_true")
     ap.add_argument("--goal", default="Make progress in the game.")
     ap.add_argument("--steer", action="append", default=[], help="an instruction the agent must follow (repeatable); more can be added while it runs, one per line, in <run>/steer.txt")
+    ap.add_argument("--instructions", type=Path, help="a text file briefing the agent for the whole run (what you want, facts, what each control does); copied to <run>/instruction.txt, in the system prompt")
     ap.add_argument("--game", default="", help="the game's name; the model is told it and may use what it knows about the game")
     a = ap.parse_args(argv)
     if a.window and (a.state or a.live): ap.error("--window plays the window as it is: no --state or --live")
@@ -358,10 +362,12 @@ def main(argv=None, on_decision=None):
     folder = runs_dir() / a.run
     if a.boot and folder.exists(): shutil.rmtree(folder)  # a fresh game starts with empty memory: no journal, map, notes or name from an earlier run of this name
     seed_stores(folder)
+    if a.instructions: shutil.copy2(a.instructions, folder / INSTRUCTION)
+    brief = (folder / INSTRUCTION).read_text(encoding="utf-8") if (folder / INSTRUCTION).exists() else ""  # a resumed run keeps its briefing
     model, state = open_model(a.model, folder), str(a.state) if a.state else None
     def work(env):
         if a.boot: _boot(env)
-        result = play(env, model, folder, goal=a.goal, decisions=a.decisions, game=a.game, boot=a.boot, steer=a.steer, on_decision=on_decision and (lambda n, row: on_decision(env, folder, n, row)))
+        result = play(env, model, folder, goal=a.goal, decisions=a.decisions, game=a.game, boot=a.boot, steer=a.steer, brief=brief, on_decision=on_decision and (lambda n, row: on_decision(env, folder, n, row)))
         print(json.dumps(result), flush=True)
         return result
     if a.live:

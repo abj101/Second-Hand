@@ -17,6 +17,14 @@ STREAM_CHUNK = 4 << 20
 LIVE_FILE, LIVE_TEMP = "live-frame.bin", ".live-frame.tmp"
 LIVE_HEADER_MAX, LIVE_PNG_MAX, LIVE_MAX = 4096, 256 << 10, 4 + (4096) + (256 << 10)
 LIVE_SIZE = (160, 144)
+STEER = "steer.txt"  # matches player.run.STEER; the agent re-reads it every decision
+STEER_MAX = 500
+
+
+def steer_lines(run: Path) -> list[str]:
+    path = run / STEER
+    if not path.exists(): return []
+    return [s for s in (l.strip() for l in path.read_text(encoding="utf-8").splitlines()) if s and not s.startswith("#")]
 
 
 class FramePublisher:
@@ -254,9 +262,27 @@ def handler(follow: Follow):
                 return self._send(200, png, "image/png", (("X-Run", run_name), ("X-Generation", header["generation"]),
                     ("X-Frame-Seq", str(header["frame_seq"])), ("X-Captured-Monotonic", str(header["captured_monotonic"])),
                     ("X-Frame-Age-Ms", str(age))))
+            if url.path == "/steer": return self._steer_reply(200)
             if url.path.startswith("/frames/") and (data := follow.current().frame(url.path[8:])) is not None:
                 return self._send(200, data, "image/png")
             self._send(404, b"not found", "text/plain")
+        def _steer_reply(self, code):
+            run = follow.current().run
+            return self._send(code, json.dumps({"run": run.name, "lines": steer_lines(run)}).encode(), "application/json")
+        def do_POST(self):
+            if urlparse(self.path).path != "/steer": return self._send(404, b"not found", "text/plain")
+            try: body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)))
+            except ValueError: body = None
+            if not isinstance(body, dict): return self._send(400, b"body must be a JSON object", "text/plain")
+            text = body.get("text")
+            text = " ".join(text.split()) if isinstance(text, str) else ""
+            if not text or len(text) > STEER_MAX: return self._send(400, f"text must be 1-{STEER_MAX} characters".encode(), "text/plain")
+            run = follow.current().run
+            if body.get("run") not in (None, run.name): return self._send(409, b"run changed; reload the page", "text/plain")
+            path = run / STEER
+            old = path.read_text(encoding="utf-8") if path.exists() else ""
+            with path.open("a", encoding="utf-8") as f: f.write(("" if not old or old.endswith("\n") else "\n") + text + "\n")
+            return self._steer_reply(200)
     return Handler
 
 
@@ -293,6 +319,8 @@ h3 span{font-weight:normal;font-size:10px}
 #goals div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);padding:1px 0}#goals .focus{color:var(--fg);font-weight:bold}#goals .done{text-decoration:line-through}
 button,select{background:var(--panel);color:var(--fg);border:1px solid var(--dim);padding:2px 8px;font:inherit;font-size:10px}
 #overlay{width:92px}
+#steer{display:flex;gap:8px;align-items:center;padding:8px 18px 0}#steer input{flex:1;min-width:0;background:var(--panel);color:var(--fg);border:1px solid var(--dim);padding:3px 8px;font:inherit}
+#steer-err{font-size:10px}#steer-list{max-height:72px;overflow:auto;padding:4px 18px 8px;font-size:11px}#steer-list div::before{content:"> "}
 canvas{display:block;width:100%;background:var(--bg);border:1px solid var(--dim)}
 #edges div{color:var(--muted);border-bottom:1px solid var(--subtle);padding:2px 0}
 footer{display:flex;justify-content:space-between;border-top:1px solid var(--fg);padding:10px 18px;color:var(--muted);font-size:10px}
@@ -300,6 +328,8 @@ footer{display:flex;justify-content:space-between;border-top:1px solid var(--fg)
 </style></head><body>
 <header><b>SECOND HAND / RUN</b><span id="run" class="muted"></span><span style="flex:1"></span>
 <button id="follow">FOLLOW LIVE</button><span id="badge" class="badge"><i></i><span>IDLE</span></span></header>
+<form id="steer"><input id="steer-in" autocomplete="off" placeholder="Tell the agent something (it reads it at its next decision)"><button>Send</button><span id="steer-err" class="muted"></span></form>
+<div id="steer-list" class="muted"></div>
 <main>
 <!-- row-major 3x2 grid: top-row panels share one bottom seam -->
 <section class="grow"><h3>FRAME <span><button id="overlay">OVERLAY OFF</button></span></h3><div class="stage"><canvas id="live" width="160" height="144"></canvas><canvas id="lens" hidden></canvas></div></section>
@@ -346,9 +376,18 @@ $("follow").onclick=()=>{pinned=null;chosenPlace=null;setView(0)};
 $("place").onchange=e=>{chosenPlace=e.target.value;render()};
 async function poll(){
   try{const since=rows.length?rows[rows.length-1].step:0, s=await (await fetch(`/state?since=${since}&run=${encodeURIComponent(last.run||"")}`)).json();
-    if(s.run!==last.run||s.generation!==last.generation){pinned=null;chosenPlace=null;rows.length=0;resetFrames()} else if(s.rows.length&&rows.length&&s.rows[0].step<=since) rows.length=0; rows.push(...s.rows); last=s; render();}catch(e){}
+    if(s.run!==last.run||s.generation!==last.generation){pinned=null;chosenPlace=null;rows.length=0;resetFrames()} else if(s.rows.length&&rows.length&&s.rows[0].step<=since) rows.length=0; rows.push(...s.rows); last=s; render(); loadSteer();}catch(e){}
   setTimeout(poll,500);
 }
+// the user's live instructions (GET /steer) for the run on screen; text via textContent, never innerHTML
+function showSteer(s){const list=$("steer-list"); list.replaceChildren(...(s.lines.length?s.lines:["no instructions yet"]).map(t=>{const d=document.createElement("div"); d.textContent=t; return d}))}
+async function loadSteer(){try{showSteer(await (await fetch("/steer",{cache:"no-store"})).json())}catch(e){}}
+$("steer").onsubmit=async e=>{
+  e.preventDefault(); const err=$("steer-err"), input=$("steer-in"); err.textContent="";
+  try{const res=await fetch("/steer",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:input.value,run:last.run})});
+    if(!res.ok){err.textContent=await res.text(); setTimeout(()=>err.textContent="",4000); return}
+    input.value=""; showSteer(await res.json());}catch(x){err.textContent="send failed"; setTimeout(()=>err.textContent="",4000)}
+};
 // the decided-but-unfinished step from live.json, shown until its trace row lands; stale files from an older run are ignored
 const pending=()=>{const p=last.pending, n=rows.length?rows[rows.length-1].step:0; return p&&p.step===n+1?{...p,pending:true,verdict:"acting"}:null};
 const sel=()=>pinned!=null?rows.find(r=>r.step===pinned):pending()||rows[rows.length-1];

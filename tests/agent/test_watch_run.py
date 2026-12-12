@@ -303,3 +303,36 @@ def test_a_request_never_waits_for_a_slow_rescan_and_the_newer_run_shows_once_it
     deadline = time.monotonic() + 5
     while follow._selection != new and time.monotonic() < deadline: time.sleep(0.01)
     assert follow.current().run == new
+
+
+def _steer_call(run, method, body=None, raw=None):
+    import threading
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler(Follow(run, run.parent)))
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+    try:
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        conn.request(method, "/steer", body=data, headers={"Content-Type": "application/json"})
+        response = conn.getresponse(); return response.status, response.read()
+    finally:
+        conn.close(); server.shutdown(); server.server_close(); thread.join(1)
+
+
+def test_steer_post_appends_a_collapsed_line_and_get_lists_it(tmp_path):
+    run = tmp_path / "run"; run.mkdir()
+    assert json.loads(_steer_call(run, "GET")[1]) == {"run": "run", "lines": []}
+    (run / "steer.txt").write_text("# note\nold", encoding="utf-8")  # no trailing newline yet
+    status, _ = _steer_call(run, "POST", {"text": "  go   north\n now ", "run": "run"})
+    assert status == 200
+    assert (run / "steer.txt").read_text(encoding="utf-8") == "# note\nold\ngo north now\n"
+    status, body = _steer_call(run, "GET")
+    assert status == 200 and json.loads(body) == {"run": "run", "lines": ["old", "go north now"]}
+
+
+def test_steer_rejects_empty_long_bad_json_and_a_different_run(tmp_path):
+    run = tmp_path / "run"; run.mkdir()
+    assert _steer_call(run, "POST", {"text": " \n ", "run": "run"})[0] == 400
+    assert _steer_call(run, "POST", {"text": "x" * 501})[0] == 400
+    assert _steer_call(run, "POST", raw=b"{nope")[0] == 400
+    assert _steer_call(run, "POST", {"text": "hi", "run": "other"})[0] == 409
+    assert not (run / "steer.txt").exists()

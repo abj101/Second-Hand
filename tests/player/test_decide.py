@@ -79,3 +79,16 @@ def test_an_explore_action_keeps_a_stripped_place_and_a_compass_side_and_drops_a
     assert _action({"do": "explore"}) == {"do": "explore"}
     assert _action({"do": "explore", "place": "a4", "side": "north"}) == {"do": "explore", "place": "a4", "side": "north"}
     assert _action({"do": "explore", "place": " a4 ", "side": "up"}) == {"do": "explore", "place": "a4"}
+
+
+def test_the_user_briefing_goes_in_the_system_prompt_after_the_game_notes():
+    sent = []
+
+    class Recording(StubModel):
+        def ask(self, system, user, images, schema, role=None):
+            sent.append(system); return super().ask(system, user, images, schema, role=role)
+
+    act_list(Recording([reply({"note": "n", "actions": [{"do": "explore"}]})]), "the state", game="Pokemon Red", brief="Controls:\nSELECT: not used.\n")
+    assert sent[0].index(GAME_BRIEF) < sent[0].index("Your user's briefing") < sent[0].index("SELECT: not used.")
+    act_list(Recording([reply({"note": "n", "actions": [{"do": "explore"}]})]), "the state", brief="  ")
+    assert "briefing" not in sent[1]

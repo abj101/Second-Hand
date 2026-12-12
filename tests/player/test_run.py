@@ -231,7 +231,7 @@ def free_play(monkeypatch, tmp_path, actions, name, decisions=1, remember="", go
     """play() on the scripted world, the model's list fixed by the test."""
     env = fake(monkeypatch)
     monkeypatch.setattr(run.card, "state", lambda s, seen=False: (s.map.ascii(now=s.step), "STATE")[1], raising=False)  # draws the map, as card.state does
-    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="": SimpleNamespace(actions=actions, note="plan", ms=5.0, remember=remember, goal=goal, place_name=place_name), raising=False)
+    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="", brief="": SimpleNamespace(actions=actions, note="plan", ms=5.0, remember=remember, goal=goal, place_name=place_name), raising=False)
     model = StubModel([reply(caption="a room")]); model.step = 0
     run.play(env, model, tmp_path / name, goal="g", decisions=decisions)
     return tmp_path / name
