@@ -1,6 +1,6 @@
 # Testing
 
-The suite is `tests/agent/` plus `tests/player/`, about 350 tests. It runs in under a minute on 12 cores with `-n auto`, it is hermetic (no network, no model, no ROM needed), and it covers `agent/`, `player/` and `bench/`. CI (`.github/workflows/tests.yml`) runs it on Linux and Windows for every PR.
+The suite is `tests/agent/` plus `tests/player/`, about 390 tests. It runs in under a minute on 12 cores with `-n auto`, it is hermetic (no network, no model, no ROM needed), and it covers `agent/`, `player/` and `bench/`. CI (`.github/workflows/tests.yml`) runs it on Linux and Windows for every PR.
 
 ## Running
 

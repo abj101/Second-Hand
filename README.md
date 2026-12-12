@@ -70,10 +70,11 @@ python -m player.run --state saved.state --run NAME        # start from a save s
 | `--game "Name"` | tell the model which game it is playing |
 | `--goal "..."` | a goal to work toward (default: make progress) |
 | `--steer "..."` | an instruction the agent must follow, e.g. `--steer "Do not nickname your Pokémon."` (repeatable) |
+| `--instructions FILE` | a briefing for the whole run: what you want, facts, what each control does (example: `docs/instruction.example.txt`) |
 
 Run from the repo root. Each run writes `runs/NAME/`: `trace.jsonl` (decisions), `calls.jsonl` (every model call), `presses.jsonl`, `frames/` and `memory/`. A `--boot` run deletes its folder first, so it never reuses an earlier run's memory.
 
-**Steering a running agent:** write instructions into `runs/NAME/steer.txt`, one per line (lines starting with `#` are ignored). The agent reads the file before every decision and shows the lines at the top of its state as instructions it must follow, ahead of its own goal.
+**Steering a running agent:** write instructions into `runs/NAME/steer.txt`, one per line (lines starting with `#` are ignored). The agent reads the file before every decision and shows the lines at the top of its state as instructions it must follow, ahead of its own goal. The live viewer has a text box that adds a line for you. Keep instructions plain: a small model takes the words literally.
 
 For Pokémon Red, `python scripts/run_agent.py` takes the same flags and also logs the game's real state (from RAM) next to each decision, to score runs. The agent itself never sees it.
 
@@ -112,13 +113,13 @@ Your checkout is mounted, so edits apply without a rebuild. The container uses O
 
 Every decision is one loop in `player/run.py`:
 
-1. **See:** wait for the screen to settle, cut it into 16 px cells, find text boxes and menus by their borders.
-2. **Remember:** update the map, people and things seen, the text read and the open leads.
-3. **Offer:** code writes the situation and a numbered list of things it *knows* can be done: walk to an exit, talk to someone, pick a menu row.
-4. **Decide:** the model answers in strict JSON. It never presses keys itself.
+1. **See:** wait for the screen to settle, cut it into 16 px cells, find text boxes and menus by their borders, read the text.
+2. **Remember:** update the map (places, walls, ways out, what is left to try), the people and things seen, the game's words, and what each press did.
+3. **State:** code writes what it measured as text: the kind of screen, where the player is, the map, what the game said, what the last actions got, and any instructions from you.
+4. **Decide:** one model call sees that text and the screen and replies in strict JSON with a short list of actions (`walk_to`, `explore`, `use`, `pick`, `type`, `press`, ...).
 5. **Act:** code walks the path or presses the keys, and stops as soon as something new happens.
 
-Two rules keep it honest. Only measured facts become options: an exit exists because the player crossed it, and a wall because a press was blocked. And the model is asked once: a new letter or screen layout is named by one call, then recognised by code.
+Two rules keep it honest. Code reports only what it measured: an exit exists because the player crossed it, a wall because a press bumped. And the model is asked once: a new letter or screen layout is named by one call, then recognised by code. The details, the progress so far and the open gaps are in [docs/spec.md](docs/spec.md).
 
 ## Troubleshooting
 
@@ -135,7 +136,7 @@ Two rules keep it honest. Only measured facts become options: an exit exists bec
 | `bench/` | saved states with pass/fail checks |
 | `scripts/` | runner, live viewer, evaluation tools |
 | `tests/` | test suite (`python -m pytest`; ROM-dependent tests skip themselves) |
-| `docs/` | spec and testing rules |
+| `docs/` | spec (design, progress, gaps), testing rules, an example briefing |
 
 ## Contributing
 
