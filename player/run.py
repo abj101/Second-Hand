@@ -20,7 +20,7 @@ from agent.env_window import WindowEnv, parse_crop, parse_keys
 from agent.model import open_client, provider_of
 from agent.observer import wait_settled
 from player.history import History, fingerprint
-from player import act, card, decide, eyes as eyemod, notes, teacher
+from player import act, card, decide, eyes as eyemod, teacher
 from player.journal import Journal
 from player.letters import CURSORS, TOKENS, Letters
 from player.looks import LookTable
@@ -28,6 +28,8 @@ from player.map import Map
 from player.menus import Menus
 from player.records import Records
 from player.senses import Senses
+from player.signs import heading
+from player.things import Things
 from player.watch import Watchers
 
 MODEL, GPU_LIMIT_MB, NONES = "gemma4:e4b-it-q4_K_M", 2048, 3  # NONES: invalid replies in a row that end the run
@@ -51,7 +53,6 @@ class Sensed:
     refused_now: bool = False  # the last carry_out was refused by the game
     name: str = ""  # who the player is: typed at name entry or given at start (memory/self.json)
     own_goal: tuple = None  # (the actor's own goal, the decision it set it)
-    recalled: list = field(default_factory=list)  # the hits of the last recall action: the next state shows them once
     steer: list = field(default_factory=list)  # the user's instructions: given at start (--steer) and read again from <run>/steer.txt every decision; the actor must follow them
     history: object = None  # player.history.History: the state each decision started from and what it did
     lead: dict = None  # the lead explore works on: {place, side, since}, kept until it has nothing untried left (the state shows it)
@@ -138,6 +139,22 @@ def _crops(s):
             if l not in have: s.looks._crop(l, s.frame.crop((c * 16, r * 16, c * 16 + 16, r * 16 + 16)))
 
 
+def _notice(s, model, n=6):
+    """The vision pass over the things of this place: up to `n` looks are shown to the model in a close-up, each from at most things.ASKS places ever (Things is shared between runs)."""
+    if s.view.layout != "open" or not s.map.area or s.map.boxed or not (card.walked(s.map)[0] or s.map._here().carried): return
+    for at, look in s.map.to_name()[:n]:
+        view = s.map.close_up(at); s.map.asked_at.add((s.map.area, at)); ident = s.map.known.view(view)
+        if ident in s.map.known.rows.get(look, {}).get("views", ()): continue  # an earlier run asked about this very place
+        flat = len(set(view.crop((32, 32, 48, 48)).getdata())) == 1  # one flat colour is no thing
+        s.map.known.name(look, "ground or path" if flat else teacher.name_thing(model, view) or "other", ident)
+
+
+def _names(s, model):
+    """The names in each text a fixed thing showed since the last decision: a sign that names where it stands names that part of the map (Map.signed)."""
+    for area, cell, text in s.map.unnamed: s.map.signed(area, cell, *heading(text, teacher.names_in(model, text)), text)
+    s.map.unnamed.clear()
+
+
 def _teach(s, model):
     """The teacher's turn after a wake: the blanks of an unreadable text line are filled in from its text alone (a letter needs two agreeing votes from two different lines);
     a line with as many unknown glyphs as known characters goes out as an image to read_text."""
@@ -145,6 +162,8 @@ def _teach(s, model):
     frame, glyphs, miss = s.unread[-1]; s.unread.clear()
     fill, hard = s.letters.blanks(glyphs)
     for line, unknown in fill:
+        lone = re.search(r"\S {3,}(_+)$", line)  # blanks far behind the last word are no letters: the arrow that waits for a press was learned as an "a", and every text with it looked new
+        if lone: line, unknown = line[:lone.start(1)].rstrip(), unknown[:len(unknown) - len(lone[1])]
         if all(line in s.letters.lines[g] for g in unknown): continue  # this very line already voted
         said = {}
         for g, c in zip(unknown, teacher.fill_blank(model, line, len(unknown))): said.setdefault(g, set()).add(c)
@@ -207,14 +226,16 @@ def steering(folder, given=()):
     return [*given, *(l for l in lines if l and not l.startswith("#"))]
 
 
-def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", name="", game="", boot=False, steer=(), brief=""):
+def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", name="", game="", boot=False, steer=(), brief="", learned=None, things=None):
     """One brain: each decision the model gets the plain screen and the measured state (card.state) and replies with a list of actions (decide.act_list), run in order by act.run_actions.
     `progress` prefixes the per-decision progress line on stderr. `name`: who the player is, given at start; without it the name typed at name entry is loaded from memory/self.json.
-    `boot`: the game started from power-on, so the first field typed is the player's own name; a run started mid-game may first type a nickname, and learns the name only from the game."""
+    `boot`: the game started from power-on, so the first field typed is the player's own name; a run started mid-game may first type a nickname, and learns the name only from the game.
+    `learned`: the shared file of learned menu ways (menus.Menus), read at start and saved every 10 decisions and at the end; `things`: the same for what each look turned out to be (things.Things)."""
     folder = Path(folder); mem = folder / "memory"; (folder / "frames").mkdir(parents=True, exist_ok=True); mem.mkdir(exist_ok=True)
     looks = LookTable(folder / "looks.jsonl", folder.name); records = Records(mem, looks); wrote = 0
     eye = eyemod.Eyes(folder)
-    s = Sensed(env, Senses(), None, Map(mem, looks, eye), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0, watch=Watchers(folder, folder.name), records=records, eyes=eye, history=History(), menus=Menus(folder / "menus.jsonl"))
+    s = Sensed(env, Senses(), None, Map(mem, looks, eye), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0, watch=Watchers(folder, folder.name), records=records, eyes=eye, history=History(), menus=Menus(folder / "menus.jsonl", learned))
+    s.map.known = Things(things)
     if name: write_name(mem, name, "start")
     named(s, name or read_name(mem)[0])
     env.listen(s.senses.listen); s.senses.listen(env.screenshot(), 0)
@@ -240,7 +261,7 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             if act.settle_text(env, s): _observe(s); s.watch.see(s, model)
             if len(s.texts) > seen[1]: s.text_at = n
             if s.view.layout == "open" and not s.map.boxed: _crops(s)
-            records.see(s)
+            records.see(s); _notice(s, model); _names(s, model)
             now = _snap(s)
             if last and now["readings"] != last["readings"]: s.map.epoch += 1  # the world may have changed: turned-back edges are testable again
             last = now
@@ -251,9 +272,8 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             s.history.see(n, *fingerprint(s, card.kind(s)))
             text = card.state(s)
             s.frame.save(folder / "frames" / f"{n:06d}.png")
-            d = decide.act_list(model, text, [s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST)], game=game, brief=brief)  # the plain screen with the measured state
+            d = decide.act_list(model, text, [s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST)], game=game, brief=brief, **card.offer(s))  # the plain screen with the measured state, and what can be done on it
             if d is not None and not d.actions: d = None  # an empty list is no reply
-            if d is not None and d.remember: notes.add(s, d.remember, n)  # the model's fact, at the place it was said
             if d is not None and d.goal: s.own_goal = (d.goal, n)
             if d is not None and d.place_name and s.map.area in s.map.areas: s.map.areas[s.map.area].label = d.place_name
             row = {"step": n, "screen": card.kind(s), "place": (s.map.area and s.map.region()) or s.map.area, "tile": list(s.map.pos), "frame": f"frames/{n:06d}.png"}
@@ -305,11 +325,13 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             wrote = len(s.texts); s.map.save(); records.save()
             s.eyes.relearn(n)  # every 300 new labels, between two decisions
             out["decisions"] = n
+            if n % 10 == 0: s.menus.save(); s.map.known.save()
             print(f"progress {progress}decision {n}/{decisions} ({100 * n // decisions}%)", file=sys.stderr, flush=True)
             if stop: out["stop"] = stop; break
             if on_decision and on_decision(n, row): out["stop"] = "stopped by on_decision"; break
     finally:
         env.press = press
+        s.menus.save(); s.map.known.save()
         if publisher: publisher.close()
     out["name"] = s.name
     return out
@@ -362,6 +384,7 @@ def main(argv=None, on_decision=None):
         print(f"refusing to start: {used} MB of GPU memory is already in use (limit {GPU_LIMIT_MB} MB); another model session may be running", file=sys.stderr)
         return 2
     folder = runs_dir() / a.run
+    learned = runs_dir() / "menus" / f"{'_'.join(re.findall(r'[a-z0-9]+', a.game.lower())) or 'game'}.json"  # the menu ways learned for this game, shared by its runs
     if a.boot and folder.exists(): shutil.rmtree(folder)  # a fresh game starts with empty memory: no journal, map, notes or name from an earlier run of this name
     seed_stores(folder)
     if a.instructions: shutil.copy2(a.instructions, folder / INSTRUCTION)
@@ -369,7 +392,7 @@ def main(argv=None, on_decision=None):
     model, state = open_model(a.model, folder), str(a.state) if a.state else None
     def work(env):
         if a.boot: _boot(env)
-        result = play(env, model, folder, goal=a.goal, decisions=a.decisions, game=a.game, boot=a.boot, steer=a.steer, brief=brief, on_decision=on_decision and (lambda n, row: on_decision(env, folder, n, row)))
+        result = play(env, model, folder, goal=a.goal, decisions=a.decisions, game=a.game, boot=a.boot, steer=a.steer, brief=brief, learned=learned, things=learned.parent.parent / "things" / learned.name, on_decision=on_decision and (lambda n, row: on_decision(env, folder, n, row)))
         print(json.dumps(result), flush=True)
         return result
     if a.live:

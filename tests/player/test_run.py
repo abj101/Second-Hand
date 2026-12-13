@@ -53,7 +53,7 @@ def test_a_headless_run_publishes_the_live_frame_the_viewer_streams(tmp_path, mo
         for fn in heard: fn(Image.new("RGB", (160, 144), (9, 9, 9)), 7)
     env.press = emitting
     monkeypatch.setattr(run, "PyBoyEnv", SimpleNamespace)  # the fake counts as the headless emulator
-    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "press", "keys": ["UP"]}])]); model.step = 0
+    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "step", "dir": "UP", "n": 1}])]); model.step = 0
     run.play(env, model, tmp_path / "v2_live", goal="g", decisions=1)
     header, _ = read_live_frame(tmp_path / "v2_live")
     assert header["frame_seq"] == 7
@@ -100,6 +100,12 @@ def test_gpu_reading_is_zero_where_there_is_no_nvidia_smi(monkeypatch):
 
 def stub_letters(hard=True, fill=()):
     return SimpleNamespace(confident=lambda: {}, learn=lambda *a, **k: 0, blanks=lambda grid: (list(fill), hard), lines=defaultdict(set), votes=[], vote=lambda *a, **k: None)
+
+
+def test_the_arrow_far_behind_the_last_word_is_no_letter(monkeypatch):
+    sent = []; monkeypatch.setattr(run.teacher, "fill_blank", lambda model, line, n: sent.append((line, n)) or ["x"] * n)
+    s = SimpleNamespace(unread=[(None, [], frozenset({"g1"}))], fruitless=set(), step=1, letters=stub_letters(hard=False, fill=[("HELLO       __", ["g1", "g2"]), ("D_ES IT       _", ["g3", "g1"])]))
+    run._teach(s, None); assert sent == [("D_ES IT", 1)]
 
 
 def test_a_read_text_call_that_taught_no_letter_is_not_repeated_for_the_same_unknown_glyphs(monkeypatch):
@@ -161,10 +167,10 @@ def test_a_name_typed_at_name_entry_is_kept_and_loaded_on_resume(tmp_path, monke
     env = fake(monkeypatch)
     typed = run.act.Wake("screen_changed", ["screen_changes"], ["A"], typed='text field changed: now "ABC"')
     monkeypatch.setattr(run.act, "carry_out", lambda *a, **k: typed)
-    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "press", "keys": ["A"]}])]); model.step = 0
+    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "confirm"}])]); model.step = 0
     run.play(env, model, tmp_path / "v3_t", goal="g", decisions=1, boot=True)
     assert json.loads((tmp_path / "v3_t" / "memory" / "self.json").read_text(encoding="utf-8")) == {"name": "ABC", "from": "typed"}
-    resume = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "press", "keys": ["A"]}])]); resume.step = 0
+    resume = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "confirm"}])]); resume.step = 0
     assert run.play(fake(monkeypatch), resume, tmp_path / "v3_t", goal="g", decisions=1)["name"] == "ABC"  # the resume knows who it is
 
 
@@ -173,7 +179,7 @@ def test_a_run_started_mid_game_does_not_take_its_first_typed_field_as_the_playe
     env = fake(monkeypatch)
     typed = run.act.Wake("screen_changed", ["screen_changes"], ["A"], typed='text field changed: now "AJ"')
     monkeypatch.setattr(run.act, "carry_out", lambda *a, **k: typed)
-    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "press", "keys": ["A"]}])]); model.step = 0
+    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "confirm"}])]); model.step = 0
     assert run.play(env, model, tmp_path / "v3_m", goal="g", decisions=1)["name"] == ""
 
 
@@ -181,7 +187,7 @@ def test_a_field_typed_after_the_player_has_a_name_does_not_rename_the_player(tm
     env = fake(monkeypatch)
     typed = run.act.Wake("screen_changed", ["screen_changes"], ["A"], typed='text field changed: now "A"')  # a nickname field
     monkeypatch.setattr(run.act, "carry_out", lambda *a, **k: typed)
-    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "press", "keys": ["A"]}])]); model.step = 0
+    model = StubModel([reply(caption="a room"), reply(note="go", actions=[{"do": "confirm"}])]); model.step = 0
     assert run.play(env, model, tmp_path / "v3_n", goal="g", decisions=1, name="RED")["name"] == "RED"
 
 
@@ -202,10 +208,10 @@ def test_main_passes_the_game_name_to_play(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setenv("AVATAR_RUNS", str(tmp_path))
     for name, value in (("gpu_used_mb", lambda: 0), ("open_model", lambda tag, folder: None), ("find_rom", lambda: "rom"), ("PyBoyEnv", lambda *a, **k: SimpleNamespace(close=lambda: None)),
-                        ("play", lambda *a, game="", **k: seen.append(game) or {}), ("_boot", lambda env: None)):
+                        ("play", lambda *a, game="", learned=None, **k: seen.append((game, learned)) or {}), ("_boot", lambda env: None)):
         monkeypatch.setattr(run, name, value)
     run.main(["--boot", "--run", "g", "--decisions", "1"]); run.main(["--boot", "--run", "g", "--decisions", "1", "--game", "Pokemon Red"])
-    assert seen == ["", "Pokemon Red"]
+    assert seen == [("", tmp_path / "menus" / "game.json"), ("Pokemon Red", tmp_path / "menus" / "pokemon_red.json")]  # the learned menu ways are shared per game, by a slug of its name
 
 
 
@@ -227,39 +233,32 @@ class KindModel:
         return SimpleNamespace(data={"items": [{"cell": c, "kind": "object"} for c in user.split("Cells: ")[1].split(". Kind")[0].split("; ")]}, text="")
 
 
-def free_play(monkeypatch, tmp_path, actions, name, decisions=1, remember="", goal="", place_name=""):
+def free_play(monkeypatch, tmp_path, actions, name, decisions=1, goal="", place_name=""):
     """play() on the scripted world, the model's list fixed by the test."""
     env = fake(monkeypatch)
     monkeypatch.setattr(run.card, "state", lambda s, seen=False: (s.map.ascii(now=s.step), "STATE")[1], raising=False)  # draws the map, as card.state does
-    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="", brief="": SimpleNamespace(actions=actions, note="plan", ms=5.0, remember=remember, goal=goal, place_name=place_name), raising=False)
+    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="", brief="", **offer: SimpleNamespace(actions=actions, note="plan", ms=5.0, goal=goal, place_name=place_name), raising=False)
     model = StubModel([reply(caption="a room")]); model.step = 0
     run.play(env, model, tmp_path / name, goal="g", decisions=decisions)
     return tmp_path / name
 
 
 def test_a_free_decision_runs_its_actions_and_journals_each_one_and_writes_them_on_the_trace(tmp_path, monkeypatch):
-    folder = free_play(monkeypatch, tmp_path, [{"do": "press", "keys": ["UP"]}, {"do": "press", "keys": ["UP"]}], "v6")
+    folder = free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}, {"do": "step", "dir": "UP", "n": 1}], "v6")
     row = json.loads((folder / "trace.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert row["choice"] == {"verb": "press", "target": None, "why": "plan", "text": "press UP; press UP"}
-    assert row["actions"] == [{"do": "press", "args": {"keys": ["UP"]}, "wake": row["actions"][0]["wake"]}, {"do": "press", "args": {"keys": ["UP"]}, "wake": row["actions"][1]["wake"]}]
+    assert row["choice"] == {"verb": "step", "target": None, "why": "plan", "text": "step UP 1; step UP 1"}
+    assert row["actions"] == [{"do": "step", "args": {"dir": "UP", "n": 1}, "wake": row["actions"][0]["wake"]}, {"do": "step", "args": {"dir": "UP", "n": 1}, "wake": row["actions"][1]["wake"]}]
     assert row["outcome"]["wake"] == row["actions"][-1]["wake"] and json.loads((folder / "presses.jsonl").read_text())["keys"] == ["UP", "UP"]
     journal = [json.loads(l) for l in (folder / "memory" / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [j["option"] for j in journal] == ["press UP", "press UP"] and all(j["note"] == "plan" and j["wake"] for j in journal)
+    assert [j["option"] for j in journal] == ["step UP 1", "step UP 1"] and all(j["note"] == "plan" and j["wake"] for j in journal)
 
 
 def test_a_skipped_action_presses_nothing_and_its_reason_is_on_the_journal_line_the_next_state_reads(tmp_path, monkeypatch):
-    folder = free_play(monkeypatch, tmp_path, [{"do": "walk_to", "x": 8, "y": -1}, {"do": "press", "keys": ["DOWN"]}], "v7")
+    folder = free_play(monkeypatch, tmp_path, [{"do": "walk_to", "x": 8, "y": -1}, {"do": "confirm"}], "v7")
     assert json.loads((folder / "presses.jsonl").read_text())["keys"] == []
     journal = Journal(folder / "memory" / "journal.jsonl")
     assert journal.entries[0]["wake"] == "skipped" and journal.entries[0]["effects"] == ["no_change"] and len(journal.entries) == 1
     assert journal.lines() == ["#1 walk_to (8,-1). Got: walk_to (8,-1): (8,-1) is off the map: x is 3 to 5, y is 3 to 5. Now at (4,4) in a1 (no way out known yet)."]  # the map is drawn before the actions run (the decision's picture)
-
-
-def test_a_free_decisions_remember_is_written_to_the_run_notes_at_its_step(tmp_path, monkeypatch):
-    folder = free_play(monkeypatch, tmp_path, [{"do": "press", "keys": ["UP"]}], "v9", remember="Oak is north of Pallet")
-    rows = [json.loads(l) for l in (folder / "memory" / "notes.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [(r["text"], r["step"]) for r in rows] == [("Oak is north of Pallet", 1)] and "place" in rows[0] and "pos" in rows[0]
-
 
 
 

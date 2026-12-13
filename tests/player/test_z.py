@@ -20,7 +20,9 @@ def test_an_exit_whose_press_opened_a_text_and_left_the_player_back_at_the_start
     assert a.edge((0, 0), "DOWN", ask=True) == "text"
     assert env.pressed == ["DOWN"]  # no ask-A on top of the text the walk itself opened
     a.advance(); a.turned()
-    assert env.pressed == ["DOWN", "A"] and s.map.turned(s.map.area, (0, 0), "DOWN") and s.map.edges[(s.map.area, (0, 0), "DOWN")].back == "OAK DONT GO"
+    assert env.pressed == ["DOWN", "A"] and not s.map.turned(s.map.area, (0, 0), "DOWN")  # a scene that began by itself looks the same: once is no proof
+    s.map.turn_back(s.map.area, (0, 0), "DOWN", "OAK DONT GO")
+    assert s.map.turned(s.map.area, (0, 0), "DOWN") and s.map.edges[(s.map.area, (0, 0), "DOWN")].back == "OAK DONT GO"
     assert all(u[1:] != ((0, 0), "DOWN") for u in s.map.untried()) and s.map.shut(s.map.area, (0, 0), "DOWN")
 
 
@@ -33,7 +35,7 @@ def test_a_text_that_leaves_the_player_further_along_the_way_is_not_a_turn_back(
 def test_the_turned_back_edge_survives_a_save_and_load(tmp_path, monkeypatch):
     from player.map import Map
     s, env, a = bounce(tmp_path, monkeypatch)
-    a.edge((0, 0), "DOWN"); a.advance(); a.turned(); s.map.epoch = 2; s.map.edges[(s.map.area, (0, 0), "DOWN")].frozen = 2; s.map.save()
+    a.edge((0, 0), "DOWN"); a.advance(); a.turned(); s.map.turn_back(s.map.area, (0, 0), "DOWN", "OAK DONT GO"); s.map.epoch = 2; s.map.edges[(s.map.area, (0, 0), "DOWN")].frozen = 2; s.map.save()
     m = Map.load(s.map.folder, looks=s.looks)
     assert m.turned(s.map.area, (0, 0), "DOWN") and m.epoch == 2
 
@@ -42,9 +44,9 @@ def lead(q, target, sort="instruction", status="open", idx=0):
     return {"id": f"L{idx}", "quote": q, "target": target, "sort": sort, "status": status, "step": 1, "used": 0, "idx": 0, "born": 1, "where": None, "said": ""}
 
 
-def test_a_press_option_presses_its_one_button(tmp_path, monkeypatch):
+def test_a_buttons_option_presses_its_one_button(tmp_path, monkeypatch):
     s = sensed(tmp_path); env = Script(s, [view()] * 2).patch(monkeypatch)
-    act.carry_out(env, s, card.Option(1, "press", "press B", "B", "measured"))
+    act.carry_out(env, s, card.Option(1, "buttons", "back", "B", "measured"), ("B",))
     assert env.pressed == ["B"]
 
 

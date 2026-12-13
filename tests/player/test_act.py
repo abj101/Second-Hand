@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from PIL import Image, ImageChops
 
 from player import act, card
+from player.menus import Menus
 from player.senses import COLS, ROWS, cells
 from tests.player.screens import FLOOR, Script, glyph_rows, sensed, view
 
@@ -206,15 +207,15 @@ def test_a_walk_that_opens_a_text_and_ends_where_it_started_is_marked_refused(tm
     text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
     s = sensed(tmp_path)
     env = Script(s, [view(), text, view()]).patch(monkeypatch)
-    act.carry_out(env, s, card.Option(1, "press", "press A", "A", "measured"))
-    assert s.refused[("press A", "a1")]["said"] == "DO NOT GO AWAY YET"
+    act.carry_out(env, s, card.Option(1, "buttons", "confirm", "A", "measured"), ("A",))
+    assert s.refused[(card.okey("buttons", "A", s), "a1")]["said"] == "DO NOT GO AWAY YET"
 
 
 def test_a_walk_that_opens_a_text_and_moves_on_is_not_refused(tmp_path, monkeypatch):
     text = view(layout="box", glyphs=glyph_rows(r14="DO NOT GO AWAY YET"))
     s = sensed(tmp_path)
     env = Script(s, [view(), text, view(pos=(1, 0))]).patch(monkeypatch)
-    act.carry_out(env, s, card.Option(1, "press", "press A", "A", "measured"))
+    act.carry_out(env, s, card.Option(1, "buttons", "confirm", "A", "measured"), ("A",))
     assert s.refused == {}
 
 
@@ -325,6 +326,14 @@ def test_pressing_a_facing_a_tracked_sprite_that_shows_text_confirms_it_as_a_per
     assert s.map.track_kind["t1"] == ["person", "confirmed"] and s.map.tracked["t1"][0].kind == "person"
 
 
+def test_a_press_facing_a_cell_that_shows_nothing_empties_it_and_drops_its_sprite(tmp_path, monkeypatch):
+    s = sensed(tmp_path)
+    s.map.see(view(), 2, tracks=[("t1", (4, 3))])
+    env = Script(s, [view(), view(), view()]).patch(monkeypatch)
+    assert act._Act(env, s).ask((0, 0), "UP") == "none"
+    assert s.map.edge(s.map.area, (0, 0), "UP").none_at == s.step and "t1" not in s.map.tracked
+
+
 def test_a_box_already_up_when_the_decision_starts_extends_the_record_it_belongs_to(tmp_path, monkeypatch):
     s = sensed(tmp_path)
     first = view(layout="box", glyphs=glyph_rows(r14="HELLO THERE"))
@@ -385,6 +394,7 @@ def test_a_walk_that_opens_a_known_text_stops_pressing_and_says_the_text_came_ag
     wake = act.carry_out(env, s, card.Option(1, "place", "go south", card.Dest("place", "a1", (0, 3)), "measured"))
     assert pressed[:2] == ["DOWN", "A"]
     assert wake.game == "said again 'DO NOT GO AWAY YET' (2nd time); put you back where you started"
+    assert "view_scrolled" not in wake.effects  # walked and walked back: nothing changed, so the plan that led here is not shown again (long_3: 5 times into the same refusal)
     assert s.map.turned(s.map.area, s.map.pos, "DOWN")  # the walk was turned back: its edge is closed, so explore stops picking edges behind it (gemma_ledger3_1211)
 
 
@@ -394,7 +404,7 @@ def test_a_grid_opening_is_not_a_typed_field(tmp_path, monkeypatch):
     grid = view(layout="box", glyphs=glyph_rows(r12="to CHARMANDER", r14="  YES", r4="A B C D E F G H I", r6="J K L M N O P Q R", r8="S T U V W X Y Z"))
     s = sensed(tmp_path, menu_)
     env = Script(s, [menu_, grid]).patch(monkeypatch)
-    wake = act.carry_out(env, s, card.Option(1, "press", "press A", "A", "measured"), ("A",))
+    wake = act.carry_out(env, s, card.Option(1, "buttons", "confirm", "A", "measured"), ("A",))
     assert wake.typed == ""
 
 
@@ -445,12 +455,12 @@ def test_explore_with_nothing_untried_here_travels_to_the_nearest_other_place_th
     trips = {"near": (1, []), "mid": (4, []), "far": (9, [])}  # near has no edges; mid is the nearest that has some
     for a in trips: monkeypatch.setitem(mp.areas, a, None)
     monkeypatch.setattr(mp, "trip", lambda goal: trips.get(goal))
-    monkeypatch.setattr(mp, "leads", lambda area: {"edges": {"north": [(1, (0, 0), "UP")]} if area in ("mid", "far") else {}, "things": []})
+    monkeypatch.setattr(mp, "last_pos", lambda area: (0, 0)); monkeypatch.setattr(mp, "untried", lambda area=None, start=None: [(1, (0, 0), "UP")] if area in ("mid", "far") else [])
     a = act._Act(Script(s, [view()]), s)
     monkeypatch.setattr(a, "travel", lambda t: travelled.append(t.area) or "arrived")
     monkeypatch.setattr(a, "sweep", lambda pick, front=False: "swept")
     assert a.explore({}) == "swept" and travelled == ["mid"]
-    assert s.lead == {"place": "mid", "side": None, "since": s.step}
+    assert s.lead == {"place": "mid", "side": None, "since": s.step, "name": None}
 
 
 def test_explore_asked_for_a_finished_place_says_so_and_where_there_is_something_left(tmp_path, monkeypatch):
@@ -458,23 +468,26 @@ def test_explore_asked_for_a_finished_place_says_so_and_where_there_is_something
     trips = {"done": (0, []), "mid": (4, [])}
     for k in trips: monkeypatch.setitem(mp.areas, k, None)
     monkeypatch.setattr(mp, "trip", lambda goal: trips.get(goal))
-    monkeypatch.setattr(mp, "leads", lambda area: {"edges": {"north": [(1, (0, 0), "UP")]} if area == "mid" else {}, "things": []})
+    monkeypatch.setattr(mp, "last_pos", lambda area: (0, 0)); monkeypatch.setattr(mp, "untried", lambda area=None, start=None: [(1, (0, 0), "UP")] if area == "mid" else [])
+    monkeypatch.setattr(mp, "leads", lambda area: {"edges": {}, "things": []})
     a = act._Act(Script(s, [view()]), s)
     assert a.explore({"place": "done"}) == "done" and a.info == "no untried edges left in done; places with untried edges: mid (about 4 steps)" and not a.keys
 
 
 def test_explore_in_a_place_with_only_unchecked_things_left_names_their_marks(tmp_path, monkeypatch):
     s = sensed(tmp_path); mp = s.map
+    monkeypatch.setattr(mp, "last_pos", lambda area: (0, 0)); monkeypatch.setattr(mp, "untried", lambda area=None, start=None: [])
     monkeypatch.setattr(mp, "leads", lambda area: {"edges": {}, "things": [(1, -8), (2, -8)]})
     monkeypatch.setattr(mp, "trip", lambda goal: None)
     mp.shown = {"marks": {"*1": (1, -8), "*2": (2, -8)}}
     a = act._Act(Script(s, [view()]), s)
     assert a.explore({"place": mp.area}) == "done"
-    assert a.info == f"no untried edges left in {mp.area}; 2 things not checked there (*1 *2: walk_to and use)"  # gemma_ledger4_1211: the starter balls, explored past 8 times
+    assert a.info == f"no untried edges left in {mp.area}; 2 things not checked there (*1 *2: check)"  # gemma_ledger4_1211: the starter balls, explored past 8 times
 
 
 def test_a_bare_explore_with_nothing_left_anywhere_says_so(tmp_path, monkeypatch):
     s = sensed(tmp_path); mp = s.map
+    monkeypatch.setattr(mp, "last_pos", lambda area: (0, 0)); monkeypatch.setattr(mp, "untried", lambda area=None, start=None: [])
     monkeypatch.setattr(mp, "leads", lambda area: {"edges": {}, "things": []})
     monkeypatch.setattr(mp, "rim", lambda area=None: [])
     a = act._Act(Script(s, [view()]), s)
@@ -487,7 +500,75 @@ def test_a_menu_press_is_learned_passively_cursor_moves_keep_the_menu_and_an_ope
     on_bag = view(layout="box", glyphs=glyph_rows(r12="  ITEM", r14=" ▶BAG"))
     sub = view(layout="box", glyphs=glyph_rows(r12=" ▶POTION", r14="  ANTIDOTE"))
     s = sensed(tmp_path, on_item); s.menus = Menus()
+    item_key = card.menu_key(s)
     a = act._Act(Script(s, [on_item, on_bag, sub]).patch(monkeypatch), s)
     a.press("DOWN"); a.press("A")
     assert s.menus.press[("menu", "DOWN")]["moved the cursor"] == 1  # the same menu: the cursor's place is not part of its identity
-    assert s.menus.rec[("m1", "BAG")]["opened m2"] == 1
+    assert s.menus.rec[(item_key, "BAG")][f"opened {card.menu_key(s)}"] == 1
+
+
+def battle(cursor="FIGHT"):
+    """The main battle menu, the cursor on `cursor`: FIGHT, ITEM and RUN, as the glyph rows read."""
+    rows_ = {"FIGHT": (" ▶FIGHT", "  ITEM", "  RUN"), "ITEM": ("  FIGHT", " ▶ITEM", "  RUN")}[cursor]
+    return view(layout="box", glyphs=glyph_rows(r12=rows_[0], r14=rows_[1], r16=rows_[2]))
+
+
+MENU_LAYOUTS = {"box": "menu"}  # a box screen is a menu once it has rows: the layout is known, so no 'unknown' wake
+
+
+def test_pick_a_row_on_the_bag_goes_back_to_the_battle_menu_and_picks_it(tmp_path, monkeypatch):
+    """The main battle menu -> ITEM opened the bag; picking FIGHT from the bag presses B (back on the battle menu), then A on FIGHT."""
+    bag = view(layout="box", glyphs=glyph_rows(r12=" ▶POTION", r14="  ANTIDOTE"))
+    s = sensed(tmp_path, bag, MENU_LAYOUTS); s.menus = Menus()
+    bag_key, battle_key = card.menu_key(s), card.menu_key(sensed(tmp_path, battle()))
+    s.menus.note("menu", battle_key, "ITEM", "A", "menu", bag_key, "opened", 1, rows_after=["POTION", "ANTIDOTE"])
+    s.menus.note("menu", bag_key, "POTION", "B", "menu", battle_key, "changed screen", 2, rows_after=["FIGHT", "ITEM", "RUN"])
+    env = Script(s, [bag, battle(), battle()]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "pick", "row": "FIGHT"}])
+    assert env.pressed == ["B", "A"] and out[0][1].typed == 'went to the menu with "FIGHT" first'
+
+
+def test_pick_a_row_on_the_moves_goes_through_fight_when_the_cursor_is_elsewhere(tmp_path, monkeypatch):
+    """On the battle menu with the cursor on ITEM, SCRATCH is on the moves that FIGHT opened: the cursor goes UP to FIGHT, A opens the moves, A on SCRATCH."""
+    moves = view(layout="box", glyphs=glyph_rows(r12=" ▶SCRATCH", r14="  GROWL"))
+    s = sensed(tmp_path, battle("ITEM"), MENU_LAYOUTS); s.menus = Menus()
+    battle_key, moves_key = card.menu_key(s), card.menu_key(sensed(tmp_path, moves))
+    s.menus.note("menu", battle_key, "FIGHT", "A", "menu", moves_key, "opened", 1, rows_after=["SCRATCH", "GROWL"])
+    env = Script(s, [battle("ITEM"), battle("FIGHT"), moves, moves]).patch(monkeypatch)
+    act.run_actions(env, s, [{"do": "pick", "row": "SCRATCH"}])
+    assert env.pressed == ["UP", "A", "A"]
+
+
+def test_a_learned_way_that_is_not_as_before_stops_without_pressing_a(tmp_path, monkeypatch):
+    bag = view(layout="box", glyphs=glyph_rows(r12=" ▶POTION", r14="  ANTIDOTE"))
+    yes_no = view(layout="box", glyphs=glyph_rows(r12=" ▶YES", r14="  NO"))
+    s = sensed(tmp_path, bag, MENU_LAYOUTS); s.menus = Menus()
+    bag_key, battle_key = card.menu_key(s), card.menu_key(sensed(tmp_path, battle()))
+    s.menus.note("menu", battle_key, "ITEM", "A", "menu", bag_key, "opened", 1, rows_after=["POTION", "ANTIDOTE"])
+    s.menus.note("menu", bag_key, "POTION", "B", "menu", battle_key, "changed screen", 2, rows_after=["FIGHT", "ITEM", "RUN"])
+    env = Script(s, [bag, yes_no]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "pick", "row": "FIGHT"}])
+    assert env.pressed == ["B"] and "was not as before" in out[0][1].detail and out[0][1].kind == "surprise"
+
+
+def test_named_actions_press_the_buttons_their_screen_offers(tmp_path, monkeypatch):
+    menu_ = view(layout="box", glyphs=glyph_rows(r12=" ▶FIGHT", r14="  ITEM"))
+    s = sensed(tmp_path, menu_, MENU_LAYOUTS); s.menus = Menus()
+    env = Script(s, [menu_] * 4).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "scroll", "dir": "DOWN"}, {"do": "swap"}, {"do": "back"}])
+    assert env.pressed == ["DOWN", "SELECT", "B"] and len(out) == 3
+
+
+def test_an_action_the_screen_does_not_offer_is_skipped_not_on_this_screen(tmp_path, monkeypatch):
+    menu_ = view(layout="box", glyphs=glyph_rows(r12=" ▶FIGHT", r14="  ITEM"))
+    s = sensed(tmp_path, menu_, MENU_LAYOUTS); s.menus = Menus()
+    env = Script(s, [menu_]).patch(monkeypatch)
+    out = act.run_actions(env, s, [{"do": "walk_to", "x": 1, "y": 1}, {"do": "open_menu"}])
+    assert env.pressed == [] and out == [("walk_to (1,1)", None, "walk_to (1,1): not on this screen")]
+
+
+def test_a_menu_that_closes_with_a_blank_leaves_the_player_where_it_stood(tmp_path, monkeypatch):
+    s = sensed(tmp_path, view(pos=(3, 0))); assert s.map.pos == (3, 0)
+    after = view(); after.area_cut = True  # the scroll tracker counts from 0 again
+    env = Script(s, [view("dialogue", pos=(3, 0)), after], ["event"]).patch(monkeypatch); act._Act(env, s).press("A"); s.map.see(after, 2)
+    assert (s.map.area, s.map.pos, len(s.map.areas)) == ("a1", (3, 0), 1)

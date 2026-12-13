@@ -115,26 +115,6 @@ def test_route_goes_around_a_bumped_edge_and_may_end_on_an_unseen_cell(tmp_path)
     assert ((6, 0), "RIGHT") not in walked
 
 
-def test_sign_text_names_cells_first_seen_afterwards_and_not_earlier_ones(tmp_path):
-    m = Map(tmp_path, looks=Looks(signs=["A0,1"]))  # the cell below the player is a sign
-    m.see(view_at((0, 0)), 0)  # x = -4..5 seen before the sign is read
-    m.name_here("ROUTE 1", 1)
-    m.moved("RIGHT", "moved", view_at((1, 0)), 2)  # x = 6 is first seen now
-    assert m.region(pos=(6, 0)) == "ROUTE 1"
-    assert m.region(pos=(5, 0)) is None
-    assert m.region(pos=(-4, 0)) is None
-
-
-def test_dialogue_from_a_person_does_not_name_the_area(tmp_path):
-    person_below = {(4, 5): "PERSON"}  # the cell the player faces after stepping DOWN
-    m = Map(tmp_path, looks=Looks(people=["PERSON"]))
-    m.see(view_at((0, 0), override=person_below), 0)
-    m.moved("DOWN", "event", view_at((0, 0), override=person_below), 1)
-    m.name_here("OAK SAYS HI", 2)
-    m.moved("RIGHT", "moved", view_at((1, 0)), 3)
-    assert m.region(pos=(6, 0)) is None
-
-
 def test_viewer_files_have_the_keys_watch_run_reads(tmp_path):
     import json
     from agent.memory import Memory
@@ -142,8 +122,8 @@ def test_viewer_files_have_the_keys_watch_run_reads(tmp_path):
     (tmp_path / "trace.jsonl").write_text(json.dumps({"step": 1}) + "\n", encoding="utf-8")
     m = Map(tmp_path / "memory", looks=Looks(signs=["A0,1"]))
     m.see(view_at((0, 0)), 0)
-    m.name_here("ROUTE 1", 1)
-    m.moved("RIGHT", "moved", view_at((1, 0)), 2)  # x = 6 is first seen after the name: it is in ROUTE 1
+    m.signed("a1", (0, 1), "ROUTE 1", [], "ROUTE 1")
+    m.moved("RIGHT", "moved", view_at((1, 0)), 2)
     m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 3)
     m.save()
     state = RunState(tmp_path).state(0)
@@ -157,19 +137,8 @@ def test_viewer_files_have_the_keys_watch_run_reads(tmp_path):
     assert {r["id"] for r in memory.rows("places")} == {"a1", "a2"}
 
 
-def test_text_read_facing_an_unlabelled_cell_or_a_second_line_never_names_the_area(tmp_path):
-    m = Map(tmp_path, looks=Looks())  # nothing is a sign
-    m.see(view_at((0, 0)), 0)
-    m.name_here("ROUTE 1", 1)
-    assert m.areas["a1"].name is None
-    s = Map(tmp_path, looks=Looks(signs=["A0,1"]))
-    s.see(view_at((0, 0)), 0)
-    s.name_here("Shades of your journey\nPALLET TOWN\nROUTE 1", 1)  # the first qualifying line wins
-    assert s.areas["a1"].name == "PALLET TOWN"
-
-
-def rec(area, ram_map, pos=(0, 0), xy=(0, 0), region=None, named=False, step=0):
-    return {"step": step, "area": area, "pos": pos, "map": ram_map, "xy": xy, "region": region, "named": named}
+def rec(area, ram_map, pos=(0, 0), xy=(0, 0), step=0):
+    return {"step": step, "area": area, "pos": pos, "map": ram_map, "xy": xy}
 
 
 def test_cut_separated_purity_ignores_outdoor_map_joins():
@@ -178,14 +147,6 @@ def test_cut_separated_purity_ignores_outdoor_map_joins():
     got = purity(recs, outdoor={0, 12})  # a1 holds two outdoor maps (a join, not scored); a2 mixes maps 37 and 38 across one cut-less area
     assert got == {"n": 3, "purity": round(2 / 3, 4), "split_maps": {}}
     assert purity([rec("a1", 37), rec("a2", 37)], outdoor=set())["split_maps"] == {37: 2}
-
-
-def test_name_attachment_is_scored_only_on_steps_after_a_name():
-    from player.map import name_attachment
-    recs = [rec("a1", 12, region="ROUTE 1"), rec("a1", 12, region=None, named=True), rec("a1", 12, region="ROUTE 1", named=True), rec("a1", 12, region="PALLET TOWN", named=True)]
-    got = name_attachment(recs, {12}, {12: "Route 1"})
-    assert (got["n"], got["right"], got["attachment"]) == (2, 1, 0.5)  # the first step precedes any name; the unlabelled cell has no region
-    assert got["coverage"] == round(2 / 3, 4)
 
 
 def test_offset_change_inside_one_ram_map_is_a_drift_event():
@@ -278,6 +239,13 @@ def test_a_cut_into_a_box_keeps_the_area_and_a_return_to_the_same_cells_mints_no
     assert (m.area, m.pos, set(m.areas), m.exits()) == ("a1", (0, 0), {"a1"}, [])
     m.moved("A", "cut", view_at((0, 0), cut=True), 2)  # the battle ends on the same ground
     assert (m.area, set(m.areas), m.exits()) == ("a1", {"a1"}, [])
+
+
+def test_a_battle_that_ends_where_it_began_is_the_same_place_though_people_moved(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0); m.moved("DOWN", "cut", box_view(), 1)
+    gone = {(c, r): "MOVED" for c in range(10) for r in range(2)}  # 20 of 90 cells differ: 78% agree, under what a place is recognised by anywhere else
+    m.moved("A", "cut", view_at((0, 0), cut=True, override=gone), 2)
+    assert (m.area, m.pos, set(m.areas), m.exits()) == ("a1", (0, 0), {"a1"}, [])
 
 
 def test_a_cut_into_a_box_that_ends_on_other_ground_was_an_exit_after_all(tmp_path):
@@ -457,6 +425,34 @@ def test_a_cell_where_A_showed_text_is_marked_bang_not_with_a_way_out_letter(tmp
     assert m.shown["glyphs"][(0, -1)] == "!1" and not m.shown["exits"] and 'pressing A facing it showed "door, is looking for you."' in text
 
 
+def test_a_cell_that_showed_text_then_nothing_is_empty_until_a_later_text_brings_its_mark_back(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0)
+    e = m.edge(m.area, (0, 0), "UP"); e.asked["text"] += 1; e.said = "door, is looking for you."; e.read_at = 1
+    m.ascii(); assert m.shown["glyphs"][(0, -1)] == "!1"
+    m.nothing(m.area, (0, 0), "UP", 2); e.asked["none"] += 1
+    text = m.ascii()
+    assert (0, -1) in m.emptied(m.area) and (0, -1) not in {at for _, at, _ in m.odd()} and "pressing A facing it" not in text and m.shown["glyphs"][(0, -1)] not in ("!1", "*1")
+    e.asked["text"] += 1; e.said = "again"; e.read_at = 5; e.none_at = 0
+    m.ascii(); assert m.shown["glyphs"][(0, -1)] == "!1" and (0, -1) not in m.emptied(m.area)
+
+
+def test_a_tracked_sprite_on_a_cell_that_showed_nothing_is_gone_and_its_new_look_is_not_a_sprite(tmp_path):
+    m = Map(tmp_path)
+    for step in range(20): m.see(view_at((0, 0)), step)  # a table spot seen as one look for long
+    m.see(view_at((0, 0), override={(5, 4): "SPRITE"}), 20)  # a sprite on the cell right of the player (the cell above is the player's head, never a sprite)
+    assert [t.pos for t, _ in m.tracked.values()] == [(1, 0)]
+    m.nothing(m.area, (0, 0), "RIGHT", 21)
+    assert not m.tracked and "t1" not in m.track_kind
+    for step in range(22, 26): m.see(view_at((0, 0), override={(5, 4): "EMPTY"}), step)  # the ball is gone: the spot shows an empty table
+    assert not m.tracked
+
+
+def test_none_at_survives_save_and_restore(tmp_path):
+    m = saved_chain(tmp_path); m.edge("a1", (0, 0), "UP").none_at = 7; m.save()
+    b = Map.load(tmp_path, "restore", folder=tmp_path / "again")
+    assert b.edge("a1", (0, 0), "UP").none_at == 7
+
+
 def test_each_arrival_is_logged_with_its_decision_and_the_log_survives_save_and_restore(tmp_path):
     m = chain(tmp_path)
     assert m.visits == [(0, "a1"), (1, "a2"), (2, "a3"), (3, "a2"), (4, "a1")]  # a box return into the same area is not an arrival
@@ -482,8 +478,8 @@ def test_a_place_is_named_by_the_game_or_described_by_its_ways_out_and_whether_t
     assert m.describe("a1").startswith("a1 (") and "no name read yet" in m.describe("a1")
     assert "2 ways out known" in m.describe("a2") and "the place you started in" in m.describe("a1")  # a1 was the first area of the run
     assert "doors" not in m.describe("a2")  # no indoors/outdoors guess
-    m.areas["a1"].name = "PALLET TOWN"; m.areas["a1"].names[(0, 0)] = "ROUTE"
-    assert m.describe("a1") == "PALLET TOWN" and m.describe("a1", (0, 0)) == "ROUTE"
+    m.signed("a1", (0, 0), "PALLET TOWN", [], "PALLET TOWN")
+    assert m.describe("a1") == 'a1 (a sign here reads "PALLET TOWN")'  # how far the name reaches is not known yet
 
 
 def test_each_way_out_names_where_it_led_and_marks_the_one_the_player_came_in_by(tmp_path):
@@ -652,3 +648,13 @@ def test_a_tracked_sprite_that_walks_one_cell_keeps_the_direction_it_moved(tmp_p
     m.see(v, 0, tracks=[(7, (6, 4))])
     m.see(v, 1, tracks=[(7, (5, 4))])  # one cell left, on its own
     assert m.heading["7"] == "LEFT" and m.track_kind[7] == ["person", "confirmed"]
+
+
+def test_a_lost_battle_that_ends_in_a_known_place_lands_there_and_a_place_stored_twice_is_not_stored_again(tmp_path):
+    m = Map(tmp_path); m.see(view_at((0, 0)), 0)
+    m.moved("DOWN", "cut", view_at((0, 0), tag="B", cut=True), 1); assert m.area == "a2"  # a door
+    m.moved("UP", "cut", box_view(), 2); m.moved("A", "cut", view_at((0, 0), cut=True), 3)  # a battle, lost: home again, through no door
+    assert (m.area, m.pos, set(m.areas)) == ("a1", (0, 0), {"a1", "a2"})
+    m.areas["a3"] = __import__("copy").deepcopy(m.areas["a1"]); m.areas["a3"].id = "a3"; m.area = "a3"  # the same ground kept twice
+    m.moved("UP", "cut", box_view(), 4); m.moved("A", "cut", view_at((0, 0), cut=True), 5)
+    assert (m.area, set(m.areas)) == ("a3", {"a1", "a2", "a3"})

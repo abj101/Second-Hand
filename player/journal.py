@@ -24,23 +24,18 @@ class Journal:
         self._write()
 
     def credit(self, entry, new, cells=0, info=""):
-        """What the observation after the decision added too (the screen it led to). `new`: story; `cells`: ground explored, which is not story; `info`: a note for the line that is not story (never resets `dry`)."""
+        """What the observation after the decision added too (the screen it led to). `new`: story; `cells`: ground explored, which is not story; `info`: a note for the line that is not story (never makes it new)."""
         e = self.entries[entry - 1]; e["new"] = [*e.get("new", []), *new]; e["cells"] = e.get("cells", 0) + cells
         if info: e["info"] = info
         self._write()
 
-
-    def repeats(self, last=40, least=3):
-        """[(action, times, last outcome)] of the actions in the last `last` entries that ran `least` or more times and never gave anything new, most first: measured, for the planner."""
-        runs = {}
-        for e in self.entries[-last:]:
-            if "wake" in e: runs.setdefault(e["option"], []).append(e)
-        out = [(o, len(es), es[-1].get("outcome", "")) for o, es in runs.items() if len(es) >= least and not any(e.get("new") for e in es)]
-        return sorted(out, key=lambda r: -r[1])
-
-    def dry(self):
-        """Decisions since the last one that added something new."""
-        return next((i for i, e in enumerate(reversed(self.entries)) if e.get("new")), len(self.entries))
+    def dead(self):
+        """True when the last closed decision gave nothing: no new story, no cells, no place, screen or view change (or it was skipped), or when it gave no new story and its plan was word for word the one of the decision before. Measured; the state then leaves out
+        the plan that decision made: shown its own line, the model walked after the same person 15 decisions in a row (replayed without it, 1 of 16)."""
+        last = next((e for e in reversed(self.entries) if "wake" in e), None)
+        before = next((e for e in reversed(self.entries) if last and "wake" in e and e.get("step", 0) < last.get("step", 0)), None)
+        if before and last.get("note") and last["note"] == before.get("note") and not last.get("new"): return True
+        return bool(last) and not last.get("new") and not last.get("cells") and (last["wake"] == "skipped" or not {"place_changes", "screen_changes", "view_scrolled"} & set(last.get("effects", [])))
 
     def lines(self, k=6):
         out, times = [], {}

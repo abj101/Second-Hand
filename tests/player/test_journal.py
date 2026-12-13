@@ -66,14 +66,23 @@ def test_the_journal_says_what_was_new_and_how_often_nothing_was(tmp_path):
     assert j.lines() == ["#1 go north. Got: nothing new.", "#2 go north. Got: nothing new (2nd time).", "#3 go north. Got: nothing new (3rd time).", "#4 read sign. Got: new text 'HELLO'."]
 
 
-def test_repeats_lists_actions_run_three_times_that_never_gave_anything_new_most_first(tmp_path):
-    from player.journal import Journal
+def test_dead_is_true_after_a_decision_that_gave_nothing_and_false_after_one_that_did(tmp_path):
     j = Journal(tmp_path / "j.jsonl")
-    for i in range(4): j.close(j.open(i, "walk_to (1,5)", "n"), wake="beside", effects=[], outcome="stopped next to (2,5), not on it")
-    for i in range(3): j.close(j.open(i, "explore", "n"), wake="finished", effects=[], outcome="o")
-    j.credit(len(j.entries), ["area a3"])  # the third explore found a place: not a dead repeat
-    j.close(j.open(9, "press A", "n"), wake="finished", effects=[], outcome="o")
-    assert j.repeats() == [("walk_to (1,5)", 4, "stopped next to (2,5), not on it")]
+    assert j.dead() is False  # no entries: nothing gave nothing
+    j.close(j.open(1, "a", ""), wake="finished", effects=["view_scrolled"], outcome="o", new=[])
+    assert j.dead() is False  # the view moved: the decision gave something
+    j.close(j.open(2, "b", ""), wake="finished", effects=["no_change"], outcome="", new=[])
+    assert j.dead() is True
+    j.credit(2, ["area a3"])  # a new place found by the observation after it
+    assert j.dead() is False
+
+
+def test_dead_is_true_after_a_skipped_decision_and_ignores_one_still_open(tmp_path):
+    j = Journal(tmp_path / "j.jsonl")
+    j.close(j.open(1, "a", ""), wake="skipped", effects=["place_changes"], outcome="", new=[])
+    assert j.dead() is True
+    j.open(2, "b", "")  # open, not closed: the last closed decision decides
+    assert j.dead() is True
 
 
 def test_lines_show_what_the_game_did_even_when_nothing_was_new(tmp_path):
@@ -81,3 +90,11 @@ def test_lines_show_what_the_game_did_even_when_nothing_was_new(tmp_path):
     n = j.open(step=1, option="explore", note="")
     j.close(n, wake="finished", effects=[], outcome="", new=["text 'HEY'"], game="said again 'HEY' (3rd time); walked you back to (4,5), where you started")
     assert j.lines() == ["#1 explore. Got: new text. Game: said again 'HEY' (3rd time); walked you back to (4,5), where you started."]
+
+
+def test_dead_is_true_when_the_same_plan_was_written_twice_and_the_second_gave_nothing_new(tmp_path):
+    j = Journal(tmp_path / "j.jsonl"); done = lambda step, note, new=(): j.close(j.open(step, "walk_to (3,8)", note), wake="arrived", effects=["view_scrolled"], outcome="", new=list(new), cells=9)
+    done(1, "Walk to p1."); assert j.dead() is False
+    done(2, "Walk to p1."); assert j.dead() is True  # 9 cells were new, but the plan is going nowhere
+    done(3, "Walk to p1.", ["text 'HI'"]); assert j.dead() is False
+    done(4, "Go north."); assert j.dead() is False

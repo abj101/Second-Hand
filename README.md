@@ -116,7 +116,7 @@ Every decision is one loop in `player/run.py`:
 1. **See:** wait for the screen to settle, cut it into 16 px cells, find text boxes and menus by their borders, read the text.
 2. **Remember:** update the map (places, walls, ways out, what is left to try), the people and things seen, the game's words, and what each press did.
 3. **State:** code writes what it measured as text: the kind of screen, where the player is, the map, what the game said, what the last actions got, and any instructions from you.
-4. **Decide:** one model call sees that text and the screen and replies in strict JSON with a short list of actions (`walk_to`, `explore`, `use`, `pick`, `type`, `press`, ...).
+4. **Decide:** one model call sees that text and the screen and replies in strict JSON with a short list of actions (`walk_to`, `explore`, `use`, `pick`, `type`, `confirm`, `back`, ...: only the actions the screen offers).
 5. **Act:** code walks the path or presses the keys, and stops as soon as something new happens.
 
 Two rules keep it honest. Code reports only what it measured: an exit exists because the player crossed it, a wall because a press bumped. And the model is asked once: a new letter or screen layout is named by one call, then recognised by code. The details, the progress so far and the open gaps are in [docs/spec.md](docs/spec.md).

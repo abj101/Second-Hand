@@ -28,7 +28,7 @@ def test_the_decide_prompt_carries_the_game_brief_and_no_lore(tmp_path):
     from player.decide import GAME_BRIEF  # missing today
 
     from player import decide
-    base = decide._system("base", "Pokémon Red")
+    base = decide.system("world", "Pokémon Red")
     assert GAME_BRIEF in base and "places, people and story" not in base
 
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from agent.track import Odometer
-from bench.executor import classify as outcome  # moved | blocked | event | cut
+from bench.executor import DELTA, classify
 
 CELL, GLYPH, COLS, ROWS, PLAYER = 16, 8, 10, 9, (4, 4)
 
@@ -28,7 +28,20 @@ def glyphs(frame):
     return _grid(frame, GLYPH, COLS * CELL // GLYPH, ROWS * CELL // GLYPH)
 
 
+def outcome(before, after, direction, blank_seen, tile_px=16):
+    """moved | blocked | event | cut of one press (bench.executor.classify). Moving water or flowers change too much of a walking screen for it to see the scroll, so it says event (or, over plain ground, blocked): there the
+    cells that kept their picture decide, whether more of them lie where they were or one cell along. (In two areas with much water 23 to 31 of 70 presses read as events.)"""
+    out = classify(before, after, direction, blank_seen, tile_px)
+    if out not in ("event", "blocked") or np.array_equal(np.asarray(before), np.asarray(after)) or not layout(before) == layout(after) == "open": return out
+    a, b, (dx, dy) = cells(before), cells(after), DELTA[direction]
+    both = [(c, r) for r in range(ROWS) for c in range(COLS) if 0 <= r + dy < ROWS and 0 <= c + dx < COLS and (c, r) != PLAYER]  # the cells either answer can be read from
+    same = lambda x, y: sum(a[r + y][c + x] == b[r][c] for c, r in both)
+    still, went = same(0, 0), same(dx, dy)
+    return "moved" if went > still else "blocked" if still > went else out
+
+
 EDGE, SIDE = 6, 2  # a box edge: a run of >= 6 identical glyphs between two sides of >= 2 identical glyphs
+PAPER = .2  # a box's inside is blank paper: 0.41 to 1.0 of its glyphs are uniform in 740 boxed frames; the Viridian Mart roof (ruled, so it passes the stripe test) has 0.0
 
 
 def layout(frame):
@@ -36,7 +49,7 @@ def layout(frame):
     g, t = glyphs(frame), np.asarray(frame.convert("L")).reshape(18, 8, 20, 8).swapaxes(1, 2)  # t[row][col] is one 8 x 8 glyph
     rows, cols = (t.min(3) == t.max(3)).all(2), (t.min(2) == t.max(2)).all(2)  # every pixel row / column constant: a ruled line, not texture
     uniform = (t.min((2, 3)) == t.max((2, 3)))
-    edge, side = rows & ~uniform, cols & ~uniform  # blank paper and black are neither; roofs, fences and grass fail the stripe test
+    edge, side = rows & ~uniform, cols & ~uniform  # blank paper and black are neither; fences and grass fail the stripe test, roofs can pass it (PAPER decides)
 
     def down(r, c):
         n = 0
@@ -50,7 +63,7 @@ def layout(frame):
             while e + 1 < 20 and g[r][e + 1] == g[r][c]: e += 1
             if edge[r][c] and e - c + 1 >= EDGE and e < 19:
                 depth = min(down(r, c - 1), down(r, e + 1))
-                if depth >= SIDE and g[r + 1][c - 1] != g[r][c]: boxes.add((c - 1, r, e + 1, r + depth))
+                if depth >= SIDE and g[r + 1][c - 1] != g[r][c] and uniform[r + 1:r + depth + 1, c:e + 1].mean() >= PAPER: boxes.add((c - 1, r, e + 1, r + depth))
             c = e + 1
     return hashlib.blake2b(repr(sorted(boxes)).encode(), digest_size=4).hexdigest() if boxes else "open"
 

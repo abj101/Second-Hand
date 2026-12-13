@@ -10,13 +10,17 @@ from PIL import ImageChops
 from agent.observer import wait_settled
 from bench.executor import DELTA
 from player.card import DEST, _key, cursor_at, exit_at, keyboard, kind, menu, okey, rows, typed
-from player import card, notes
+from player import card
+from player.decide import CONTROL, OFFER
 from player.map import SIDE
 from player.senses import COLS, PLAYER, ROWS, outcome
+from player.things import KINDS
 from player.watch import LOW, health
 
 # calibration knobs, tuned on the bench: unknown looks that wake, presses without a new cell, texts remembered, text presses, walk presses.
 UNKNOWN, NO_PROGRESS, SEEN_TEXTS, ADVANCE, WALK, BATCH = 6, 8, 20, 30, 30, 100  # BATCH: untried edges one explore pressed at most (fixm_s1: a room held 84 untried edges, the old cap of 20 ended every sweep before the cut-predicted stairs, which go last)
+ROAM = 4  # cells around where exploring talked to somebody in which it talks to nobody else: one who turns or walks off and back looks like another (one man was asked 5 times)
+CHASE = 5  # tries to face a walking sprite and press A before it walks on
 TYPED = 3  # A presses on a text-entry screen when no text is given
 NAME_MAX, GRID_PRESSES = 10, 40  # letters typed at most; arrow presses to reach one letter
 NOTHING = 3  # move presses in a row that change no pixel end the walk (fix-s 4: a frontier walk pressed DOWN 24 times on a dead screen)
@@ -77,12 +81,12 @@ def _cursor_words(s, before):
 
 
 def _screen(s):
-    """(kind, menu id, the cursor's row text, glyph rows, cursor cell) of the screen now: what one press is classified by. A menu is named by its whole screen text with
-    the cursor hidden, so moving the cursor is not a new menu (keyed on the cursor's row group, the battle menu read as 'FIGHT ITEM' and 'FIGHT ITEM RUN')."""
+    """(kind, menu key, the cursor's row text, glyph rows, cursor cell) of the screen now: what one press is classified by. The menu key (card.menu_key) names the menu by its
+    rows and not its cursor, so moving the cursor is not a new menu."""
     k = kind(s)
     if k == "world": return k, None, None, None, None
     shown = rows(s)
-    return k, s.menus.ident(shown) if k == "menu" else None, next((e[2] for e in menu(s)[1] if e[3]), None) if k == "menu" else None, shown, cursor_at(s)
+    return k, card.menu_key(s), next((e[2] for e in menu(s)[1] if e[3]), None) if k == "menu" else None, shown, cursor_at(s)
 
 
 def _effect(s, key, out, before, after):
@@ -92,7 +96,8 @@ def _effect(s, key, out, before, after):
     if ka != kb: return "closed" if kb == "menu" and key == "B" and ka in ("world", "text") else "showed a text" if ka == "text" else "changed screen"
     if kb == "world": return {"moved": "moved", "blocked": "bumped", "cut": "changed place"}.get(out, "nothing")
     if kb == "menu":
-        if ma != mb: return "typed" if keyboard(s) and typed(rb, ra) else "changed screen" if key == "B" else "opened"  # a grid's typed letter changes 1-3 rows, not the menu
+        if keyboard(s) and typed(rb, ra): return "typed"  # a grid's key is the same on every letter: its typed letter is told by the rows, first
+        if ma != mb: return "changed screen" if key == "B" else "opened"
         return "moved the cursor" if ca != cb else "nothing"
     return "showed a text" if rb != ra else "nothing"
 
@@ -163,7 +168,8 @@ class _Act:
             eye.label(before, *at, out)  # what this press taught
             if guess is not None: eye.score(s.step, key, ahead, guess, out)  # the honest self-score row
         if sure and sure[1] >= .9 and sure[2] >= 5 and out != sure[0]: self.surprised = True  # a settled pair did something else
-        if world or out == "cut":
+        if world or out == "cut" or view.area_cut:  # a blank only the scroll tracker saw starts its count again: the map must hear of it (a computer switched off put the player 14 cells away)
+            if not world: s.map.view = s.view  # the press was made on a box: what it opens or closes is a screen, not a way out
             if ahead is not None and not s.map.boxed: s.looks.record(ahead, key, out, place=s.map.area, cell=s.map.pos, step=s.step, under=under)
             s.map.moved(key, out, view, s.step, frame=s.frame)
         s.view = view
@@ -174,7 +180,9 @@ class _Act:
         if here in self.cells and view.layout == self.layout and out != "event": self.stall += 1
         else: self.stall = 0
         self.cells.add(here)
-        if seen is not None: after = _screen(s); s.menus.note(seen[0], seen[1], seen[2], key, after[0], after[1], _effect(s, key, out, seen, after), s.step)  # learned passively: logged, not shown
+        if seen is not None:  # learned passively: logged, not shown
+            after = _screen(s); on_menu = after[0] == "menu" and not keyboard(s)
+            s.menus.note(seen[0], seen[1], seen[2], key, after[0], after[1], _effect(s, key, out, seen, after), s.step, rows_after=[e[2] for e in menu(s)[1]] if on_menu else None)
         return out
 
     def watching(self):
@@ -187,11 +195,13 @@ class _Act:
 
     def stalled(self): return self.stall >= NO_PROGRESS and not self.batch
 
-    def go(self, goal):
-        """Walk to `goal` (an area cell) by Map.route, which avoids every wall bumped so far, in this walk and in earlier decisions. Re-routes after each bump."""
+    def go(self, goal, who=None):
+        """Walk to `goal` (an area cell) by Map.route, which avoids every wall bumped so far, in this walk and in earlier decisions. Re-routes after each bump.
+        `who`: the track of a sprite to walk up to; the goal is where it stands after each press, so one that walks on is followed."""
         mp = self.s.map
-        for _ in range(WALK):
+        for _ in range(WALK + len(mp.route(goal) or ())):  # a far goal is a long walk, not a stuck one
             if self.stalled(): return "stalled"
+            if who in mp.tracked: goal = tuple(mp.tracked[who][0].pos)
             if tuple(mp.pos) == tuple(goal): return "arrived"
             path = mp.route(goal, avoid=mp.danger() - {tuple(goal), tuple(mp.pos)}) or mp.route(goal)  # around stairs and mats when there is a way round
             if not path: return "no_route"
@@ -217,14 +227,19 @@ class _Act:
     def ask(self, at, d, advance=True):
         """The interact button, once, facing a thing just bumped: tallied for the pair (look stood on, look ahead) and on the edge, with the text it showed."""
         s = self.s; under, ahead = s.map.under(), s.view.cells[4 + DELTA[d][1]][4 + DELTA[d][0]]
+        look = s.map.faced(at, d) or ahead  # what is learned about the thing is kept under its own picture: facing up, the player's head covers part of it on screen (a wall pressed 4 times was never learned)
+        who = any(t.area == s.map.area and tuple(t.pos) == (at[0] + DELTA[d][0], at[1] + DELTA[d][1]) for t, _ in s.map.tracked.values())  # a person's words name places they talk about, not where they stand
         seen = len(s.texts); self.press("A"); opened = kind(s) != "world"
         out = "text" if opened else "none"
         s.looks.record(ahead, "A", out, place=s.map.area, cell=at, step=s.step, under=under)
         if out == "text": s.map.confirm(s.map.area, (at[0] + DELTA[d][0], at[1] + DELTA[d][1]))  # a sprite the press faced that showed text is that kind
         e = s.map.edge(s.map.area, at, d); e.asked[out] += 1
+        if out == "none": s.map.nothing(s.map.area, at, d, s.step)  # the faced cell is empty from now on
+        if out == "text": e.none_at = 0
         self.asked, self.seen, self.heard = e, seen, len(s.reread)
         if advance: self.advance(opened_by="facing")  # a sweep leaves the box open: it stops at it and wakes the decider (carry_out calls `note` once the box is closed)
-        self.note()
+        if out == "text" and len(s.texts) > seen and not who: s.map.unnamed.append((s.map.area, (at[0] + DELTA[d][0], at[1] + DELTA[d][1]), stitch(s.texts[seen:])))  # what a fixed thing says may name a place (run._names)
+        self.note(); s.map.known.did(look, out, (s.texts[seen] if len(s.texts) > seen else e.said) if out == "text" else "", (s.map.area, at[0] + DELTA[d][0], at[1] + DELTA[d][1]))  # its first page: a sign's heading
         return out
 
     def note(self):
@@ -244,7 +259,7 @@ class _Act:
             if kind(s) != "text" or self.stalled(): break
             reading = s.letters.read(s.view.glyphs); text = clean(reading.text)
             if text and text not in s.texts[-SEEN_TEXTS:]:
-                s.texts.append(text); self.read.append(text); self.new_text = True; s.map.name_here(text, s.step); pages.append(text)
+                s.texts.append(text); self.read.append(text); self.new_text = True; pages.append(text)
                 if s.map.area: s.text_places.append((text, s.map.area, tuple(s.map.pos), s.map.facing))
                 if reading.unknown: s.unread.append((s.frame, s.view.glyphs, frozenset(s.view.glyphs[r][c] for r, c in reading.unknown)))
                 _cleared(s)
@@ -262,7 +277,7 @@ class _Act:
         said = self.read or self.reread  # a text seen before turns the player back just the same (Oak's 'Don't go away' every time)
         if not self.tried or not said or kind(self.s) != "world": return
         at, d, start = self.tried; now = tuple(self.s.view.pos)
-        if (now[0] - start[0]) * DELTA[d][0] + (now[1] - start[1]) * DELTA[d][1] <= 0: self.s.map.turn_back(self.s.map.area, at, d, said[-1])
+        if (now[0] - start[0]) * DELTA[d][0] + (now[1] - start[1]) * DELTA[d][1] <= 0: self.s.map.turn_back(self.s.map.area, at, d, said[-1], again=not self.read)
 
     def repeat(self, move):
         """Rounds of one move (back to the main battle menu if needed, the move menu, the move, the battle's text read and logged as advance does) until the battle ends,
@@ -334,6 +349,20 @@ class _Act:
             for key in ["DOWN" if dr > 0 else "UP"] * abs(dr) + ["RIGHT" if dc > 0 else "LEFT"] * abs(dc): self.press(key)
         self.press("A")
 
+    def pick_far(self, path, name):
+        """Carry out a learned way (menus.path) to a row on another menu: each step presses B, or picks its row when that row is on screen; after each step the wanted row
+        is picked once it is on screen. Anything not as learned (no such row, another menu than the step leads to) stops it: no A is pressed on a row it did not find."""
+        for step, to in path:
+            if step == "B": self.press("B")
+            elif here := card.entry(self.s, step): self.pick(here)
+            else: break
+            if card.menu_key(self.s) != to: break
+            if target := card.entry(self.s, name):
+                self.pick(target); self.info = f'went to the menu with "{name}" first'
+                return "picked"
+        self.word = f'the way to "{name}" was not as before'
+        return "lost"
+
     def leg(self, at, d):
         """Walk to the exit cell `at` of this area and press `d`: cut (into the next area), event (a box or battle opened), or route_failed (the exit did not cut; it is tallied). Else the walk's status."""
         status = self.go(at)
@@ -376,13 +405,28 @@ class _Act:
         if status == "beside": self.ask(self.s.map.pos, self.s.map.facing)
         return status
 
+    def passing(self):
+        """(key, cell) of the nearest thing on screen that may have something new to say or give (Map.to_try: a sign, a person, an item, what one like it answered), tried once by exploring; else None.
+        Checking one by one was left to the decider: 37 of 80 decisions went to it in one run, and over half of 129 checks gave nothing."""
+        mp = self.s.map; (x, y), near = mp.pos, []
+        for rank, n, at, look, i in mp.to_try():
+            key = i if i is not None else (mp.area, at)
+            if i is not None and mp.known.rows.get(look, {}).get("kind") != KINDS[2] and any(a == mp.area and abs(c[0] - at[0]) + abs(c[1] - at[1]) <= ROAM for a, c in mp.talked): continue  # likely the one talked to before
+            if (rank < 2 or i is None and mp.known.readable(look)) and abs(at[0] - x) <= PLAYER[0] and abs(at[1] - y) <= PLAYER[1] and n <= COLS and key not in mp.gave_up: near.append((n, key, at))
+        return min(near, key=lambda t: t[0])[1:] if near else None
+
     def sweep(self, pick, front=False):
-        """Test untried edges, `pick()` of them nearest first, again and again, by moving only; a text box (or any choice) is a stop: the sweep never presses A. `front`: a trip along a bearing,
+        """Test untried edges, `pick()` of them nearest first, again and again. What it comes by and does not know yet is checked on the way (`passing`); a choice or a battle is a stop. `front`: a trip along a bearing,
         which also ends on new text, a newly seen door, stairs, person or sign, and FRONT_IDLE edges in a row that bring no new cell."""
         mp, idle = self.s.map, 0
         size, things = (lambda: sum(len(a.cells) for a in mp.areas.values())), (lambda: sum(t.kind in SEEN for t in mp.things()))
         self.batch, known, tested = True, things(), set()
         for _ in range(BATCH):
+            if thing := self.passing():  # once: one that cannot be reached is not tried again
+                home = mp.area; mp.gave_up.add(thing[0]); self.check(thing[1])
+                if type(thing[0]) is not tuple: mp.talked.add((home, tuple(mp.tracked[thing[0]][0].pos) if thing[0] in mp.tracked else tuple(thing[1])))
+                if self.dead or kind(self.s) != "world" or mp.area != home: self.stop = "stopped at a thing it tried"; return "done"
+                self.word = ""; continue
             todo = pick()
             if not todo: return "done"
             if todo[1:] in tested: self.stop = f"stopped at {todo[1]} {todo[2]}: pressed already, still untried"; return "done"  # every pick is really tested once: no spinning on one edge
@@ -396,25 +440,26 @@ class _Act:
         return "cap"
 
     def explore(self, t):
-        """Untried edges, by lead: the place asked (else this place when it has some, else the nearest place with some, by Map.trip), only the side asked if one was.
+        """Untried edges, by lead: the place asked (else this place when it has some, else the nearest place with some, by Map.trip), only the side asked if
+        one was. A name from a sign is worked on as the part of the area it names, or, when it was only read on a sign, toward where it likely lies (Map.pool).
         The lead is kept in s.lead for the state. With nothing untried anywhere: this room's rim, as before."""
-        mp, side = self.s.map, t.get("side")
-        has = lambda a: any(side in (None, k) for k in mp.leads(a)["edges"])
-        place = t.get("place") or (mp.area if has(mp.area) else min((a for a in mp.areas if a != mp.area and (trip := mp.trip(a)) and has(a)), key=lambda a: mp.trip(a)[0], default=None))
+        mp, side = self.s.map, t.get("side"); home, name = mp.target(t["place"]) if t.get("place") else (None, None); asked = name or home
+        has = lambda a: any(side in (None, SIDE[d]) for _, _, d in mp.pool(a, name if a == home else None, start=mp.last_pos(a)))
+        place = home or (mp.area if has(mp.area) or self.passing() else min((a for a in mp.areas if a != mp.area and (trip := mp.trip(a)) and has(a)), key=lambda a: mp.trip(a)[0], default=None))
         if place is None and mp.rim(): return self.sweep(lambda: (mp.rim() or [None])[0])  # nothing unknown left anywhere: the room's edge, odd-looking cells first
         place = place or mp.area  # not even an edge of this room is left: say so (and what is not checked) below
-        if not has(place):  # asked for a place (or side) with nothing untried: say so, and where there is some
+        if not has(place) and not (place == mp.area and self.passing()):  # asked for a place (or side) with nothing untried: say so, and where there is some
             some = sorted((round(mp.trip(a)[0]), a) for a in mp.areas if a != place and has(a) and mp.trip(a))
             marks = {tuple(c): m for m, c in ((mp.shown or {}).get("marks") or {}).items()} if place == mp.area else {}
             things = [marks.get(tuple(c), "") for c in mp.leads(place)["things"]]
-            self.info = self.word = (f"no untried edges left in {place}" + (f" {side}" if side else "")
-                                     + (f"; {len(things)} thing{'s' * (len(things) != 1)} not checked there" + (f" ({' '.join(m for m in things if m)}: walk_to and use)" if any(things) else "") if things else "")
+            self.info = self.word = (f"no untried edges left in {asked or place}" + (f" {side}" if side else "")
+                                     + (f"; {len(things)} thing{'s' * (len(things) != 1)} not checked there" + (f" ({' '.join(m for m in things if m)}: check)" if any(things) else "") if things else "")
                                      + ("; places with untried edges: " + ", ".join(f"{a} (about {max(1, n)} steps)" for n, a in some[:3]) if some else ""))
             return "done"
         old = self.s.lead or {}
-        self.s.lead = {"place": place, "side": side, "since": old["since"] if (old.get("place"), old.get("side")) == (place, side) else self.s.step}
+        self.s.lead = {"place": place, "side": side, "since": old["since"] if (old.get("place"), old.get("side"), old.get("name")) == (place, side, name) else self.s.step, "name": name}
         if place != mp.area and (status := self.travel(card.Dest("place", place))) != "arrived": return status
-        return self.sweep(lambda: next((u for u in mp.untried() if side in (None, SIDE[u[2]])), None))
+        return self.sweep(lambda: next((u for u in mp.pool(mp.area, name) if side in (None, SIDE[u[2]])), None))
 
     def step(self, d, n):
         """Up to `n` presses of `d`, stopping at a bump, a cut, a text or a menu. arrived: all n moved; stopped_short: some moved (`self.stepped` cells); else the press that stopped it."""
@@ -438,6 +483,27 @@ class _Act:
         if self.ask(self.s.map.pos, d) == "none": self.word = "nothing there to use"
         return "arrived"
 
+    def check(self, cell):
+        """Go beside the thing on `cell` (a map cell), face it and press A once. A sprite is followed step by step (`go`), and tried again when it walked off before the press, CHASE tries."""
+        mp = self.s.map; sprites = lambda: {i: tuple(t.pos) for i, (t, _) in mp.tracked.items() if t.area == mp.area}; off = lambda i: abs(at[i][0] - cell[0]) + abs(at[i][1] - cell[1])
+        if tuple(cell) not in sprites().values():
+            x0, y0 = (mp.shown or {}).get("origin", (0, 0)); status = self.to(cell[0] - x0, cell[1] - y0)
+            if status == "arrived": self.word = "nothing solid there: you stand on it"
+            if status != "beside": return status
+            self.word = "" if self.ask(mp.pos, mp.facing) == "text" else "pressed A at it: nothing"
+            return "arrived"
+        for _ in range(CHASE):
+            at = sprites(); who = min(at, key=off, default=None)
+            if who is None or off(who) > 2: self.word = "it is not there any more"; return "done"
+            status = self.go(at[who], who); cell = sprites().get(who, at[who]); x, y = mp.pos; dx, dy = DELTA[mp.facing]
+            if status == "no_route": self.word = "no known way to it"
+            if status not in ("beside", "arrived"): return status
+            if status == "beside" and (x + dx, y + dy) == cell:
+                look = self.s.view.cells[PLAYER[1] + dy][PLAYER[0] + dx]
+                if self.ask(mp.pos, mp.facing) == "text": self.word = ""; return "arrived"
+                if self.s.view.cells[PLAYER[1] + dy][PLAYER[0] + dx] == look: self.word = "pressed A at it: nothing"; return "arrived"  # it stood still and had nothing to say
+        self.word = "it keeps walking away"; return "done"
+
     def to(self, x, y):
         """Walk to the map cell (x, y) of the last Map.ascii; a door or stairs on the way out cuts and ends the walk. A wall or a person is not walked onto: the walk
         ends on the cell beside it (status beside, the wording in `word`)."""
@@ -458,12 +524,14 @@ class _Act:
         if k == "go": return self.to(a["x"], a["y"])
         if k == "step": return self.step(a["dir"], a["n"])
         if k == "use": return self.use(a["dir"])
+        if k == "check": return self.check(t)
         if k == "buttons":
             for key in keys: self.press(key)
             return "pressed"
         if k == "leave": self.press("B"); return "pressed"
-        if k == "press": self.press(t); return "pressed"
-        if k == "pick": self.pick(t); return "picked"
+        if k == "pick":
+            if "path" in t: return self.pick_far(t["path"], t["text"])
+            self.pick(t); return "picked"
         if k == "type": return self.type_name(t or "")
         if k == "repeat": return self.repeat(t["text"])
         if k == "explore": return self.explore(t or {})
@@ -560,7 +628,7 @@ def carry_out(env, sensed, option, keys=(), cell=None, args=None):
     if s.refused_now: getattr(s, "refused", {}).setdefault((okey(option.kind, option.target, s), area), {"said": said[0].split("\n")[0][:70], "where": (area, start, s.map.facing)})
     fld = typed(before, rows(s)) if before and grid and s.view.layout == act.layout else ""  # fixm_s1: a typed letter changed 1 glyph row and no effect measured it
     effects = [e for e, on in (("place_changes", act.cut), ("text_appears", act.new_text), ("screen_changes", s.view.layout != act.layout),
-                               ("view_scrolled", act.moved), ("text_field_changed", fld)) if on] or ["no_change"]
+                               ("view_scrolled", act.moved and not (said and (walked_back or shift and tuple(s.map.pos) == tuple(mpos)))), ("text_field_changed", fld)) if on] or ["no_change"]
     unknown = [l for l in s.looks.unknown([l for row in s.view.cells for l in row]) if l not in s.asked] if s.view.layout == "open" else []
     new_layout = s.view.layout != "open" and s.view.layout not in s.layouts
     word = act.word or {"beside": "beside (target is a wall)", "stopped_short": f"stopped short after {act.stepped} cells",
@@ -569,6 +637,7 @@ def carry_out(env, sensed, option, keys=(), cell=None, args=None):
     if act.alarm: why = act.alarm
     elif len(unknown) >= UNKNOWN or new_layout: why = "unknown"
     elif status == "route_failed": why = "route_failed"
+    elif status == "lost": why = "surprise"  # a learned way to a row was not as before: nothing more was pressed
     elif act.dead: why = "blocked"  # the screen stopped changing under the presses: the walk is over, not finished
     elif status == "beside": why = "beside"  # the walk ended next to its target, not on it (even when its last press was the bump)
     elif status == "no_route" or (option.kind in (*DEST, "explore", "go", "step") and not act.moved and not act.cut and not act.new_text and act.keys): why = "blocked"
@@ -590,18 +659,17 @@ def carry_out(env, sensed, option, keys=(), cell=None, args=None):
 OPENED = {"menu": "a menu opened", "picture": "a full picture opened", "text": "a text box is open"}
 
 
-ACTION = {"walk_to": "go", "step": "step", "use": "use", "press": "buttons", "explore": "explore", "type": "type", "pick": "pick", "go": "place"}  # the free list's verbs as the option kinds carry_out runs
-WORLD_ACTS = ("walk_to", "step", "use", "explore", "go")
-MOVES = ("walk_to", "step", "explore", "go")  # the movement verbs: an unknown wake (new looks) does not end their list
+ACTION = {"walk_to": "go", "step": "step", "use": "use", "check": "check", "explore": "explore", "type": "type", "pick": "pick", **{v: "buttons" for v in CONTROL}, "scroll": "buttons"}  # the list's verbs as the option kinds carry_out runs
+MOVES = ("walk_to", "step", "explore")  # the movement verbs: an unknown wake (new looks) does not end their list
 ON_LIST = ("arrived", "finished", "done", "pressed", "beside")  # wakes that leave the situation as the list expects: the next action runs (beside a sign or person: the use after it)
 
 
 def action_text(a):
-    """'walk_to (3,4)', 'step DOWN 2', 'use UP', 'press A B', 'pick "NEW GAME"': how an action reads in the journal."""
+    """'walk_to (3,4)', 'step DOWN 2', 'use UP', 'confirm', 'scroll DOWN', 'pick "NEW GAME"': how an action reads in the journal."""
     v = a.get("do")
     if v == "walk_to" and a.get("mark"): return f"walk_to {a['mark']}" + (f" ({a['x']},{a['y']})" if "x" in a else "")
-    return {"go": f"go {a.get('place')}", "walk_to": f"walk_to ({a.get('x')},{a.get('y')})", "step": f"step {a.get('dir')} {a.get('n')}", "use": f"use {a.get('dir')}", "press": "press " + " ".join(a.get("keys") or []),
-            "explore": " ".join(["explore", *[str(a[x]) for x in ("place", "side") if a.get(x)]]), "type": f'type "{a.get("text")}"', "pick": f'pick "{a.get("row")}"', "recall": f'recall "{a.get("query")}"'}.get(v, str(v))
+    return {"walk_to": f"walk_to ({a.get('x')},{a.get('y')})", "step": f"step {a.get('dir')} {a.get('n')}", "use": f"use {a.get('dir')}", "check": f"check {a.get('mark')}", "scroll": f"scroll {a.get('dir')}", "open_menu": "open menu",
+            "explore": " ".join(["explore", *[str(a[x]) for x in ("place", "side") if a.get(x)]]), "type": f'type "{a.get("text")}"', "pick": f'pick "{a.get("row")}"'}.get(v, str(v))
 
 
 def run_actions(env, s, actions, unit=lambda text, key, run: run()):
@@ -611,11 +679,6 @@ def run_actions(env, s, actions, unit=lambda text, key, run: run()):
     out = []
     for n, a in enumerate(actions, 1):
         verb, text, k = a.get("do"), action_text(a), ACTION.get(a.get("do"))
-        if verb == "recall":  # presses nothing: the hits are the next state's "Recalled:", and the list ends here
-            s.recalled = notes.search(s, a["query"], notes.load(s.map.folder))
-            wake = Wake("recalled", ["no_change"], [], f"{len(s.recalled)} hits")
-            unit(text, text, lambda: wake)
-            return out + [(text, wake, wake.detail)]
         why = ""
         if verb == "walk_to" and a.get("mark"):  # a mark of the last map: its cell in the map's numbers
             cell, (ax, ay) = ((s.map.shown or {}).get("marks") or {}).get(a["mark"]), (s.map.shown or {}).get("origin", (0, 0))
@@ -625,19 +688,23 @@ def run_actions(env, s, actions, unit=lambda text, key, run: run()):
         target = None
         if why: pass
         elif k is None: why = "no such action"
-        elif verb in WORLD_ACTS and kind(s) != "world" or verb in ("pick", "type") and kind(s) == "world": why = "not on this screen"
+        elif verb not in OFFER.get(card.screen_kind(s), ()): why = "not on this screen"
         elif verb == "type": target = str(a.get("text", ""))
         elif verb == "pick":
-            target = next(({"row": r, "col": c, "text": name} for r, c, name, _ in menu(s)[1] if name.strip().upper() == str(a.get("row", "")).strip().upper()), None)
+            row = str(a.get("row", ""))
+            target = card.entry(s, row)
+            if target is None and getattr(s, "menus", None) is not None and card.menu_key(s):  # a row on another menu: the learned way to it, if any
+                path = s.menus.path(card.menu_key(s), row)
+                target = {"path": path, "text": row} if path else None
             why = "" if target else "no such row"
+        elif verb == "check":
+            target = ((s.map.shown or {}).get("marks") or {}).get(a["mark"])
+            why = "" if target else f"no mark {a['mark']} on the map"
         elif verb == "explore" and a.get("place"):
             target = {"place": a["place"], "side": a.get("side")}
-            why = "no such place" if a["place"] not in s.map.areas else "" if a["place"] == s.map.area or s.map.trip(a["place"]) else "no known route there"
+            to = s.map.target(a["place"])
+            why = "no such place" if not to else "" if to[0] == s.map.area or s.map.trip(to[0]) else "no known route there"
         elif verb == "explore": target = {"side": a.get("side")}
-        elif k == "place":
-            p = a.get("place")
-            target = card.Dest("place", p) if p in s.map.areas else None
-            why = ("no such place" if target is None else "you are already there" if p == s.map.area else "" if s.map.trip(p) else "no known route there")
         elif k in ("go", "step", "use"):
             option = card.Option(n, k, text, None, "measured")
             # what cannot run (never the old path's loop breaker: the journal lines show repeats). With no drawn map the walk is in the map's own cells, and runs only if a route reaches it
@@ -648,7 +715,8 @@ def run_actions(env, s, actions, unit=lambda text, key, run: run()):
             unit(text, key, lambda: Wake("skipped", ["no_change"], [], line, line))  # the reason is the line the journal shows
             return out + [(text, None, line)]
         start = (s.map.area, kind(s))
-        option, keys = card.Option(n, k, text, target, "measured"), a.get("keys") or ()
+        option = card.Option(n, k, text, target, "measured")
+        keys = (CONTROL[verb],) if verb in CONTROL else (a.get("dir"),) if verb == "scroll" else ()
         wake = unit(text, key, lambda: carry_out(env, s, option, keys, None, args))
         out.append((text, wake, wake.detail))
         looks = wake.kind == "unknown" and verb in MOVES  # new looks only: named before the next decision, so the rest of a movement list still runs

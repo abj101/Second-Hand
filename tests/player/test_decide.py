@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from player.decide import GAME_BRIEF, LIST_SCHEMA, LIST_SYSTEM, Decision, act_list, game_brief
+from player.decide import CONTROL, FORM, MEANS, GAME_BRIEF, LIST_SYSTEM, OFFER, VERBS, Decision, act_list, game_brief, schema, system
 from tests.agent.fakes import StubModel
 
 
@@ -18,7 +18,7 @@ def test_an_unknown_game_gets_no_brief_and_the_brief_matches_case_insensitively(
 
 
 def test_a_list_reply_keeps_its_valid_actions_normalised_in_order_and_drops_the_malformed_one():
-    actions = [{"do": "walk_to", "x": 3, "y": 4, "extra": 1}, {"do": "step", "dir": "UP", "n": 12}, {"do": "press", "keys": ["Z"]}]
+    actions = [{"do": "walk_to", "x": 3, "y": 4, "extra": 1}, {"do": "step", "dir": "UP", "n": 12}, {"do": "press", "keys": ["A"]}]
     result = act_list(StubModel([reply({"note": "go north", "actions": actions})]), "state")
     assert result.actions == [{"do": "walk_to", "x": 3, "y": 4}, {"do": "step", "dir": "UP", "n": 9}]
     assert result.note == "go north"
@@ -44,41 +44,38 @@ def test_act_list_puts_the_action_reference_in_the_system_prompt_and_not_in_the_
             sent.extend([system, user]); return super().ask(system, user, images, schema, role=role)
 
     act_list(Recording([reply({"note": "n", "actions": [{"do": "explore"}]})]), "the state")
-    assert "walk_to mark (or x y)" in sent[0] and "walk_to mark (or x y)" not in sent[1]
+    assert FORM["walk_to"] in sent[0] and FORM["walk_to"] not in sent[1]
 
 
-def test_a_list_reply_remember_is_optional_and_kept_at_most_100_characters():
-    walk = [{"do": "explore"}]
-    assert act_list(StubModel([reply({"note": "x", "actions": walk})]), "state").remember == ""
-    kept = act_list(StubModel([reply({"note": "x", "actions": walk, "remember": "Oak is in the lab " * 9})]), "state")
-    assert kept.remember == ("Oak is in the lab " * 9).strip()[:100]
+def test_the_go_and_recall_actions_are_dropped_as_malformed_and_the_prompt_names_neither():
+    result = act_list(StubModel([reply({"note": "x", "actions": [{"do": "go", "place": "a3"}, {"do": "recall", "query": "oak"}, {"do": "explore"}]})]), "state")
+    assert result.actions == [{"do": "explore"}]
+    assert "recall" not in LIST_SYSTEM and "go place" not in LIST_SYSTEM
 
-
-def test_a_recall_action_keeps_its_stripped_query_and_drops_an_empty_one():
-    result = act_list(StubModel([reply({"note": "x", "actions": [{"do": "recall", "query": "  oak  "}, {"do": "recall", "query": " "}]})]), "state")
-    assert result.actions == [{"do": "recall", "query": "oak"}] and "recall" in LIST_SCHEMA["properties"]["actions"]["items"]["properties"]["do"]["enum"]
 
 def test_the_list_prompt_has_no_plan_reads_the_plain_screen_and_keeps_its_own_goal():
-    assert "plan step" not in LIST_SYSTEM and not {"for", "check"} & set(LIST_SCHEMA["properties"])
+    assert "plan step" not in LIST_SYSTEM and not {"for", "check"} & set(schema()["properties"])
     assert "nobody else names them for you" in LIST_SYSTEM and "You keep your own goal" in LIST_SYSTEM
 
 
 def test_a_list_reply_carries_its_own_goal_and_place_name():
     d = act_list(StubModel([reply({"note": "x", "actions": [{"do": "explore"}], "goal": " Pick a ball ", "place_name": "Oak's lab"})]), "state")
-    assert (d.goal, d.place_name) == ("Pick a ball", "Oak's lab") and {"goal", "place_name"} <= set(LIST_SCHEMA["properties"])
+    assert (d.goal, d.place_name) == ("Pick a ball", "Oak's lab") and {"goal", "place_name"} <= set(schema()["properties"])
 
 
-def test_the_pokemon_red_brief_tells_the_player_to_pick_red_at_the_name_prompt():
-    assert 'pick the row "RED"' in game_brief("Pokémon Red")
+def test_the_pokemon_red_brief_tells_the_player_to_pick_a_listed_name_at_the_name_prompt():
+    assert "pick any of the names listed in the menu (not NEW NAME)" in game_brief("Pokémon Red")
 
 
+def test_the_game_brief_names_no_button():
+    assert not any(b in GAME_BRIEF.split() for b in ("A", "B", "START", "SELECT")) and "UP" not in GAME_BRIEF
 
 
-def test_an_explore_action_keeps_a_stripped_place_and_a_compass_side_and_drops_a_bad_side():
+def test_an_explore_action_keeps_a_stripped_place_and_a_known_side():
     from player.decide import _action
     assert _action({"do": "explore"}) == {"do": "explore"}
-    assert _action({"do": "explore", "place": "a4", "side": "north"}) == {"do": "explore", "place": "a4", "side": "north"}
-    assert _action({"do": "explore", "place": " a4 ", "side": "up"}) == {"do": "explore", "place": "a4"}
+    assert _action({"do": "explore", "place": " a4 ", "side": "north"}) == {"do": "explore", "place": "a4", "side": "north"}
+    assert _action({"do": "explore", "side": "up"}) == {"do": "explore"}
 
 
 def test_the_user_briefing_goes_in_the_system_prompt_after_the_game_notes():
@@ -92,3 +89,60 @@ def test_the_user_briefing_goes_in_the_system_prompt_after_the_game_notes():
     assert sent[0].index(GAME_BRIEF) < sent[0].index("Your user's briefing") < sent[0].index("SELECT: not used.")
     act_list(Recording([reply({"note": "n", "actions": [{"do": "explore"}]})]), "the state", brief="  ")
     assert "briefing" not in sent[1]
+
+
+def test_the_press_action_is_gone_and_the_named_controls_are_the_verbs_of_the_offer():
+    from player.decide import _action
+    assert "press" not in VERBS and "press" not in FORM and _action({"do": "press", "keys": ["A"]}) is None
+    assert CONTROL == {"confirm": "A", "back": "B", "open_menu": "START", "swap": "SELECT"}
+    assert set(VERBS) == {v for vs in OFFER.values() for v in vs} and {"confirm", "back", "open_menu", "swap", "scroll"} <= set(VERBS)
+    assert _action({"do": "confirm"}) == {"do": "confirm"} and _action({"do": "open_menu"}) == {"do": "open_menu"}
+
+
+def test_scroll_needs_a_direction_of_up_or_down():
+    from player.decide import _action
+    assert _action({"do": "scroll", "dir": "DOWN"}) == {"do": "scroll", "dir": "DOWN"}
+    assert _action({"do": "scroll", "dir": "LEFT"}) is None and _action({"do": "scroll"}) is None
+
+
+def test_each_screen_offers_its_own_actions_in_the_prompt_and_no_other():
+    world, menu, grid = system("world"), system("menu"), system("grid")
+    assert FORM["walk_to"] in world and FORM["explore"] in world and FORM["confirm"] in world and FORM["pick"] not in world
+    assert FORM["pick"] in menu and FORM["scroll"] in menu and FORM["walk_to"] not in menu and FORM["walk_to"] not in grid
+    assert FORM["type"] in grid and FORM["pick"] not in grid
+    assert all(FORM[v] in system(s) and MEANS[v] in system(s) for s, vs in OFFER.items() for v in vs)
+
+
+def _forms(s):
+    """[(action, its argument schemas)] of a reply schema; every argument of a form must be required."""
+    forms = s["properties"]["actions"]["items"]["anyOf"]
+    assert all(set(f["required"]) == set(f["properties"]) for f in forms)
+    return [(f["properties"]["do"]["enum"][0], {k: v for k, v in f["properties"].items() if k != "do"}) for f in forms]
+
+
+def test_a_menu_has_no_walk_to_and_its_row_enum_is_the_rows_it_offers():
+    forms = _forms(schema("menu", ["FIGHT", "ITEM", "FIGHT"]))
+    assert [v for v, _ in forms] == ["pick", "scroll", "back", "swap"]
+    assert dict(forms)["pick"] == {"row": {"enum": ["FIGHT", "ITEM"]}} and dict(forms)["scroll"] == {"dir": {"enum": ["UP", "DOWN"]}}
+    assert dict(_forms(schema("menu")))["pick"] == {"row": {"type": "string"}}
+
+
+def test_a_world_schema_gives_each_action_exactly_its_own_arguments():
+    num, dirs = {"type": "integer"}, {"enum": ["UP", "DOWN", "LEFT", "RIGHT"]}
+    forms = _forms(schema("world", (), ["a1", "a1"], ["+1", "p2"]))
+    assert ("walk_to", {"mark": {"enum": ["+1", "p2"]}}) in forms and ("walk_to", {"x": num, "y": num}) in forms
+    assert ("step", {"dir": dirs, "n": num}) in forms  # a step without n was an invalid reply (long_2 stopped on three of them)
+    assert ("explore", {"side": {"enum": ["north", "east", "south", "west"]}}) in forms  # "explore south" had no form but step DOWN
+    assert ("explore", {}) in forms and ("explore", {"place": {"enum": ["a1"]}}) in forms and ("confirm", {}) in forms
+    assert [v for v, _ in _forms(schema("world"))] == ["walk_to", "step", "use", "explore", "explore", "confirm", "back", "open_menu"]
+
+
+def test_the_act_list_sends_the_schema_of_its_screen():
+    sent = []
+
+    class Recording(StubModel):
+        def ask(self, system, user, images, schema, role=None):
+            sent.append(schema); return super().ask(system, user, images, schema, role=role)
+
+    act_list(Recording([reply({"note": "n", "actions": [{"do": "pick", "row": "ITEM"}]})]), "the state", screen="menu", rows=["ITEM"])
+    assert dict(_forms(sent[0]))["pick"] == {"row": {"enum": ["ITEM"]}}

@@ -2,10 +2,10 @@ import json
 from itertools import takewhile
 from types import SimpleNamespace
 
-from player import card, notes
+from player import card
 from player.map import Thing
 from player.senses import COLS, PLAYER, ROWS
-from tests.player.screens import FLOOR, glyph_rows, sensed, view
+from tests.player.screens import FLOOR, glyph_rows, letters, sensed, view
 
 
 def add_exit(s, pos, d, to, n=1, tries=1):
@@ -99,7 +99,8 @@ def test_state_counts_progress_only_after_three_decisions(tmp_path):
 def test_state_shows_the_newest_plan_note_and_skips_continue(tmp_path):
     s = sensed(tmp_path)
     _close(s, "explore north", note="old plan"); _close(s, "explore east", note="walk to the lab door"); _close(s, "explore west", note="continue")
-    text = card.state(s)
+    assert "Your plan last turn" not in card.state(s)  # not while walking: it was repeated
+    s.view = view("dialogue"); text = card.state(s)
     assert "Your plan last turn: walk to the lab door" in text and "old plan" not in text
 
 
@@ -137,26 +138,10 @@ def test_state_lists_a_sprite_named_wall_as_unknown_and_leaves_odd_looking_cells
     assert f"unknown at ({1 - ax},{-ay})" in text and "wall at" not in text and f"({2 - ax},{-ay})" not in text.split("Things on screen:")[1]
 
 
-def test_the_free_state_has_no_notes_section_even_when_notes_are_saved(tmp_path):
-    s = sensed(tmp_path)
-    notes.add(s, "OLD TOWN HINT", 1)  # written here, now
-    text = card.state(s)
-    assert "Notes:" not in text and "OLD TOWN HINT" not in text
-
-
-def test_recalled_hits_show_once_on_the_next_state(tmp_path):
-    s = sensed(tmp_path)
-    s.recalled = ["text: PROF. OAK'S LAB is north"]
-    first = card.state(s)
-    assert "Recalled:\ntext: PROF. OAK'S LAB is north" in first and s.recalled == []
-    assert "Recalled:" not in card.state(s)
-
-
 def test_state_names_unexplored_edges_by_direction_and_the_places_it_went_round_in(tmp_path):
     s = sensed(tmp_path)
-    front = s.map.frontier()
-    line = next(l for l in card.state(s).splitlines() if l.startswith("Unexplored: "))
-    assert all(f"{word} {len(front.get(d, []))}" in line for d, word in (("UP", "north"), ("RIGHT", "east"), ("DOWN", "south"), ("LEFT", "west")))
+    last = card.state(s).split("Ways on from here:")[1].splitlines()[1:]  # the last thing in the state, every side that has some, one a line
+    assert sorted(last) == sorted(f"  explore {side}: {len(us)} untried edges ahead" for side, us in s.map.leads(s.map.area)["edges"].items()) and last
     a1, a2, a3 = s.map.area, s.map._mint(), s.map._mint()
     s.map.visits = [(1, a1), (2, a2), (3, a1), (4, a2)]; s.step = 4
     text = card.state(s)
@@ -165,21 +150,6 @@ def test_state_names_unexplored_edges_by_direction_and_the_places_it_went_round_
     assert "visited 2 times" in next(l for l in text.splitlines() if l.startswith("Where:"))
     s.map.visits = [(1, a2), (2, a1), (3, a3)]; s.step = 3
     assert "Going in circles" not in card.state(s)
-
-
-def test_pressed_outward_lists_per_side_where_a_press_out_bumped_and_where_none_was_tried(tmp_path):
-    s = sensed(tmp_path); m = s.map; card.state(s)
-    reach = m._search(m.area, cross=False)[1]; low = max(c[1] for c in reach); bottom = sorted(c for c in reach if c[1] == low)
-    m.edge(m.area, bottom[0], "DOWN").tally["blocked"] += 1
-    line = card.outward(m); ax, ay = m.shown["origin"]
-    south = line.split("south: ")[1].split(" |")[0]
-    y = bottom[0][1] - ay
-    assert f"bumped at ({bottom[0][0] - ax},{y})" in south and f"never at ({bottom[1][0] - ax}..{bottom[-1][0] - ax},{y})" in south  # every edge cell, neighbours as one range
-
-
-def test_outward_ranges_join_neighbours_and_a_mark_breaks_a_range():
-    assert card._runs([(1, 3, ""), (2, 3, ""), (3, 3, "+1"), (4, 3, ""), (6, 3, "")], False) == "(1..2,3),(3,3)+1,(4,3),(6,3)"
-    assert card._runs([(0, 1, ""), (0, 2, ""), (0, 3, "")], True) == "(0,1..3)"
 
 
 def test_places_lists_each_place_with_its_links_marked_back_or_forward(tmp_path):
@@ -218,7 +188,7 @@ def test_an_open_screen_where_every_direction_press_bumped_is_a_still_screen_wit
 def test_the_screen_line_on_a_menu_names_the_cursor_row_and_how_a_menu_is_worked(tmp_path):
     s = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(r12="  ▶NEW GAME", r14="   OPTION")))
     text = card.state(s)
-    assert 'Screen: a menu. The cursor ▶ is on "NEW GAME".' in text and '{"do":"pick","row":"<row text>"} moves the cursor to that row and chooses it' in text and "SELECT does not choose" in text
+    assert 'Screen: a menu. The cursor ▶ is on "NEW GAME".' in text and '{"do":"pick","row":"<row text>"} moves the cursor to that row and chooses it' in text and "SELECT" not in text and "A chooses" not in text
     s.layouts["box"] = "battle"
     assert "Screen: a menu." in card.state(s)  # the teacher's label alone (it called a name choice a battle): no battle without its two health bars
     s.battle = True
@@ -231,9 +201,9 @@ def test_the_map_names_the_marks_next_to_the_player_and_how_to_face_them(tmp_pat
     x, y = s.map.pos
     s.map.shown["glyphs"].update({(x + 1, y): "*7", (x, y - 1): "#", (x - 1, y): "p1"})
     line = card.next_to(s.map)
-    assert line == "Next to you: p1 LEFT (use LEFT faces it and presses A), *7 RIGHT (use RIGHT faces it and presses A)."
+    assert line == "Next to you: p1 LEFT (use LEFT), *7 RIGHT (use RIGHT)."
     s.map.shown["glyphs"][(x, y + 1)] = "<1"
-    assert "<1 DOWN (a way out: step DOWN to go through)" in card.next_to(s.map)
+    assert "<1 DOWN (a way out: walk_to <1 to go through)" in card.next_to(s.map)
 
 
 def test_a_name_grid_is_described_as_a_field_to_type_into_not_rows_to_choose(tmp_path):
@@ -254,8 +224,8 @@ def test_places_says_what_is_left_to_try_by_side_for_a_place_with_untried_edges(
 
 def test_working_names_the_lead_until_it_has_nothing_untried_left():
     from types import SimpleNamespace
-    edges = {"north": [(1, (0, 0), "UP")] * 3}
-    mp = SimpleNamespace(areas={"a4": None}, leads=lambda a: {"edges": edges, "things": []})
+    edges = [(1, (0, 0), "UP")] * 3
+    mp = SimpleNamespace(areas={"a4": None}, last_pos=lambda a: (0, 0), pool=lambda a, name, start: edges)
     s = SimpleNamespace(map=mp, lead={"place": "a4", "side": "north", "since": 13})
     assert card.working(s) == ["Working on: exploring a4 north since decision 13; 3 edges left there."]
     edges.clear()
@@ -273,3 +243,66 @@ def test_the_users_instructions_come_first_in_the_state(tmp_path):
     text = card.state(s)
     assert "Your user's instructions (follow them; they come before your goal and plans):\n  - Do not nickname your Pokémon." in text
     assert text.index("Your user's instructions") < text.index("Goal:")
+
+
+def battle(tmp_path, **rows):
+    s = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(**rows))); s.battle = True
+    return s
+
+
+def test_a_battle_menu_lists_all_four_choices_the_unreadable_pkmn_word_is_no_choice(tmp_path):
+    """The battle box reads '?       ?▶FIGHT ?? ?' and '?       ? ITEM  RUN?': the '??' is PKMN, the '?' after RUN the border."""
+    s = battle(tmp_path, r14="?       ?▶FIGHT ?? ?", r16="?       ? ITEM  RUN?")
+    assert [e[2] for e in card.menu(s)[1]] == ["FIGHT", "ITEM", "RUN"]
+    s.battle = False; assert [e[2] for e in card.menu(s)[1]] == ["FIGHT", "ITEM", "RUN"]  # the battle flag comes and goes between frames: one menu was stored as two
+    assert card.entry(s, "run") == {"row": 1, "col": 1, "text": "RUN"} and card.entry(s, "NOPE") is None
+
+
+def test_a_party_row_with_no_letters_takes_the_name_on_the_row_above(tmp_path):
+    s = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(r13=" ??ASH       ?7", r14="▶?? ????????? 10/ 22")))
+    s.letters = letters("0123456789/")  # the level's digits and slash are read too
+    assert [e[2] for e in card.menu(s)[1]] == ["ASH"] and card.entry(s, "ash")["text"] == "ASH"
+
+
+def test_the_menu_key_is_the_same_with_another_enemy_name_on_screen_and_the_grid_has_its_own(tmp_path):
+    a = battle(tmp_path, r1="RATTATA", r14="?       ?▶FIGHT ?? ?", r16="?       ? ITEM  RUN?")
+    b = battle(tmp_path, r1="PIDGEY", r14="?       ?▶FIGHT ?? ?", r16="?       ? ITEM  RUN?")
+    assert card.menu_key(a) == card.menu_key(b) and card.menu_key(a).startswith("box|")
+    assert card.menu_key(sensed(tmp_path)) is None and card.screen_kind(a) == "menu"
+    g = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(r4=" ▶A B C D E F G H I", r6="  J K L M N O P Q R", r8="  S T U V W X Y Z")))
+    assert card.screen_kind(g) == "grid" and card.menu_key(g) == "box|grid"
+
+
+def test_the_offer_lists_the_menu_rows_on_screen_and_the_rows_learned_for_its_menu(tmp_path):
+    from types import SimpleNamespace
+    s = sensed(tmp_path, view(layout="box", glyphs=glyph_rows(r12="  ▶YES", r14="   NO")))
+    seen = []
+    s.menus = SimpleNamespace(reach=lambda key: seen.append(key) or ["SCRATCH", "YES"])
+    o = card.offer(s)
+    assert o == {"screen": "menu", "rows": ["YES", "NO", "SCRATCH"], "places": [], "marks": []} and seen == ["box|YES/NO"]
+    del s.menus
+    assert card.offer(s)["rows"] == ["YES", "NO"]
+
+
+def test_the_offer_of_a_world_screen_names_its_places_and_marks_and_drops_a_place_with_nothing_left(tmp_path, monkeypatch):
+    s = sensed(tmp_path); card.state(s)  # the state maps the screen (map.shown) before the decider is asked
+    o = card.offer(s)
+    assert o["screen"] == "world" and o["rows"] == [] and s.map.area in o["places"] and o["marks"] == list(s.map.shown["marks"])
+    monkeypatch.setattr(card, "left", lambda mp, a: "Nothing untried left here.")
+    assert card.offer(s)["places"] == []
+
+
+def test_the_plan_line_is_left_out_after_a_decision_that_gave_nothing_and_kept_after_one_that_did(tmp_path):
+    s = sensed(tmp_path)
+    n = s.journal.open(0, "explore", "walk north"); s.journal.close(n, wake="finished", effects=["no_change"], outcome="", new=[])
+    s.view = view("dialogue")
+    assert "Your plan last turn" not in card.state(s)
+    m = s.journal.open(1, "explore", "walk east"); s.journal.close(m, wake="finished", effects=["no_change"], outcome="", new=["text 'HI'"])
+    assert "Your plan last turn: walk east" in card.state(s)
+
+
+def test_menus_that_gave_nothing_new_say_how_to_leave_but_not_in_a_fight(tmp_path):
+    s = sensed(tmp_path)
+    for i in range(3): _close(s, f'pick "ROW {i}"'); assert bool(card.leave(s)) == (i == 2)
+    s.battle = True; assert not card.leave(s)
+    s.battle = False; _close(s, "explore"); assert not card.leave(s)

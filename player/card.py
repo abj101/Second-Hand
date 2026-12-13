@@ -1,13 +1,15 @@
 """The state the actor reads each decision (`state`), the screen readers it is built from (menu rows, the cursor, the screen kind) and the checks an action's arguments must pass."""
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from bench.executor import DELTA
 from player import history, know
-from player.map import LABELLED, WALK
+from player.map import LABELLED, SIDE, WALK
+from player.menus import norm
 from player.senses import COLS, ROWS
 
-KINDS = ("explore", "exit", "talk", "frontier", "thing", "place", "cell", "pick", "repeat", "type", "buttons", "press", "rim", "go", "step", "use")
+KINDS = ("explore", "exit", "talk", "frontier", "thing", "place", "cell", "pick", "repeat", "type", "buttons", "press", "rim", "go", "step", "use", "check")
 ACTS = ("go", "step", "use")  # world actions that carry their own arguments (x, y / dir, n / dir): one fixed option each, never left off, keyed by area only
 DEST = KINDS[1:6]  # the kinds that name a destination: one mechanism (act.travel) carries them out
 SAID = 8  # the game's last texts the state quotes
@@ -28,36 +30,39 @@ class Dest:
     walk: bool = False  # a thing: walk into it (a door, stairs) instead of walking up to it and pressing A once
 
 
-def _groups(row, battle):
-    """[(start col, text)] of the entries in one row of glyph characters: words joined while at most one blank apart; box borders ('?' words) dropped.
-    A battle row with exactly two words is two entries (FIGHT PKMN / ITEM RUN)."""
+def _groups(row):
+    """[(start col, text)] of the entries in one row of glyph characters: words joined while at most one blank apart; box borders ('?' words) dropped."""
     words = [m for m in re.finditer(r"\S+", row) if set(m.group()) != {"?"}]
     groups = []
     for m in words:
         if groups and m.start() - groups[-1][2] <= 1: groups[-1][1] += " " + m.group(); groups[-1][2] = m.end()
         else: groups.append([m.start(), m.group(), m.end()])
-    if battle and len(groups) == 1 and len(groups[0][1].split()) == 2:
-        a, b = words[:2]; groups = [[a.start(), a.group(), a.end()], [b.start(), b.group(), b.end()]]
     return [(g[0], g[1]) for g in groups]
 
 
 def menu(s):
     """(Reading, entries): entries are (row, col, text, has_cursor) of the menu the cursor glyph sits in; [] when no row has one.
-    The cursor row sets the entry columns; other rows within 2 glyph rows of each other count only where an entry starts at one of those columns."""
+    The cursor row sets the entry columns (also where an unreadable 2 to 4 glyph word starts: PKMN beside FIGHT reads '??', and RUN stands under it); other rows within 2 glyph rows of each other count only where an entry starts at one of those columns.
+    A trailing '?' is the box border, not the text. The party screen puts the cursor left of a row with no letters (its level): such an entry takes the word on the row above, its name."""
     reading = s.letters.read(s.view.glyphs)
     rows = [(r, "".join(s.letters.char(g) or "?" for g in row)) for r, row in enumerate(s.view.glyphs)]
     cursor = next(((r, t) for r, t in rows if CURSOR in t), None)
     if cursor is None: return reading, []
-    battle = getattr(s, "battle", False)
-    at, text = cursor; starts = sorted({c for c, _ in _groups(text.replace(CURSOR, " "), battle)})
+    at, text = cursor; plain = text.replace(CURSOR, " ")
+    starts = sorted({c for c, _ in _groups(plain)} | {m.start() for m in re.finditer(r"(?<!\S)\?{2,4}(?!\S)", plain) if re.search("[A-Za-z]", plain)})
     chain = [at]
     for r, t in sorted(rows, key=lambda p: abs(p[0] - at)):  # rows joined to the cursor row by gaps of at most 2
-        if r != at and (min(chain) - 2 <= r <= max(chain) + 2) and _groups(t, battle): chain.append(r)
-    entries = []
+        if r != at and (min(chain) - 2 <= r <= max(chain) + 2) and _groups(t): chain.append(r)
+    found = []  # [row index, col, text, has_cursor, glyph row]
     for ri, (r, t) in enumerate(p for p in rows if p[0] in sorted(chain)):
-        for c, name in _groups(t.replace(CURSOR, " "), battle):
-            if c in starts: entries.append((ri, starts.index(c), name, r == at and t.find(CURSOR) + 1 == c))
-    return reading, entries
+        for c, name in _groups(t.replace(CURSOR, " ")):
+            if c in starts: found.append([ri, starts.index(c), name.rstrip("?"), r == at and t.find(CURSOR) + 1 == c, r])
+    mine = [e for e in found if e[4] == at]  # the entry the cursor is on, else the first on its row
+    target = next((e for e in mine if e[3]), mine[0] if mine else None)
+    if target: target[3] = True
+    above = re.findall(r"[A-Z]{2,}", rows[at - 1][1]) if at else []
+    if target and above and not any(ch.isalpha() for ch in target[2]): target[2] = above[0]
+    return reading, [tuple(e[:4]) for e in found]
 
 
 def kind(s):
@@ -65,6 +70,42 @@ def kind(s):
     if s.view.layout == "open" and getattr(getattr(s, "map", None), "boxed", False): return "picture"
     if s.view.layout == "open" or s.layouts.get(s.view.layout) == "world": return "world"
     return "menu" if menu(s)[1] else "text"
+
+
+def screen_kind(s):
+    """'grid' for a name-entry grid (typed into, not chosen from; a battle menu is never one), else kind(s)."""
+    return "grid" if kind(s) == "menu" and keyboard(s) and not getattr(s, "battle", False) else kind(s)
+
+
+def menu_key(s):
+    """The identity of the menu on screen: its layout and the norm texts of its rows, so another enemy name or a cursor move keeps it; None unless a menu is on screen."""
+    if kind(s) != "menu": return None
+    if screen_kind(s) == "grid": return f"{s.view.layout}|grid"
+    return f"{s.view.layout}|" + "/".join(n for _, _, t, _ in menu(s)[1] if (n := norm(t)))
+
+
+def entry(s, name):
+    """{"row", "col", "text"} of the row on the menu on screen that is `name` (same text, upper case and stripped; else the same norm), or None."""
+    want, key = name.strip().upper(), norm(name)
+    for row, col, text, _ in menu(s)[1]:
+        if text.strip().upper() == want or (key and norm(text) == key): return {"row": row, "col": col, "text": text}
+    return None
+
+
+def offer(s):
+    """What the screen offers the decider (decide.schema enums and the prompt's lines): the screen kind; the menu rows it can pick (on a menu: the rows on screen, then those learned
+    for this menu); the places the Places list names (on a mapped world screen); the marks of the map (walk_to's names). Nothing fails on a screen with no map."""
+    k, mp = screen_kind(s), getattr(s, "map", None)
+    rows = []
+    if k == "menu":
+        rows = [t for _, _, t, _ in menu(s)[1]] + (list(s.menus.reach(menu_key(s))) if getattr(s, "menus", None) else [])
+    places = []
+    if k == "world" and mp and mp.area and screen_line(s, "world")[1]:
+        places = [a for a in listed(mp) if not (a == mp.area and left(mp, a) == "Nothing untried left here.")]
+        for a in {a for a, _ in mp.signs}:  # the names signs gave its parts and the places they lead to, when something is left to try there
+            edges = mp.untried(a, start=mp.last_pos(a)); places += [n for n in (*mp.named(a), *(x for x, (at, *_) in mp.unfound().items() if at == a)) if mp.pool(a, n, edges=edges)]
+    marks = list(((mp.shown if mp else None) or {}).get("marks") or {})
+    return {"screen": k, "rows": list(dict.fromkeys(rows)), "places": places, "marks": marks}
 
 
 def screen(s):
@@ -178,78 +219,78 @@ def skipped_run(entries):
     return text, outcome.removeprefix(text + ": "), len(run)
 
 
-def unexplored(mp):
-    """'Unexplored: north 14 (nearest 5 steps), east 3 (nearest 2), south 0, west 0': the untried edges of this place by compass direction (frontier)."""
-    front = mp.frontier(); parts = []
-    for d, word in (("UP", "north"), ("RIGHT", "east"), ("DOWN", "south"), ("LEFT", "west")):
-        g = front.get(d, [])
-        parts.append(f"{word} {len(g)}" + (f" (nearest {round(g[0][0])} step{'s' * (round(g[0][0]) != 1)})" if g else ""))
-    return "Unexplored: " + ", ".join(parts)
-
-
-def _runs(cells, across):
-    """'(4..9,3),(12,3)+1': cells along one side, every one of them, neighbours on the same line joined into a range; a mark ends a range."""
-    out, run = [], []
-    def flush():
-        if not run: return
-        (x0, y0, _), (x1, y1, _) = run[0], run[-1]
-        out.append(f"({x0},{y0})" if len(run) == 1 else f"({x0},{y0}..{y1})" if across else f"({x0}..{x1},{y0})"); run.clear()
-    for x, y, mark in cells:
-        if run and not mark and (y == run[-1][1] + 1 and x == run[-1][0] if across else x == run[-1][0] + 1 and y == run[-1][1]): run.append((x, y, mark)); continue
-        flush()
-        if mark: out.append(f"({x},{y}){mark}")
-        else: run.append((x, y, mark))
-    flush()
-    return ",".join(out)
-
-
-def outward(mp):
-    """'Pressed outward: south: bumped at (2,8),(3,8); never at (-1,8)+,(0,8)+ | ...': per side of the place, the outermost reachable cells (one per column or row) and whether
-    a press out of that side was tried there (led out, bumped) or never; '+' marks a cell that looks unlike the rest. Measured, for judging a 'leave by that side' step."""
-    reach = mp._search(mp.area, cross=False)[1]
-    if not reach or not mp.shown: return ""
-    ax, ay = mp.shown["origin"]; rare = mp.shown.get("rare", set()); sides = []
-    for d, word in (("UP", "north"), ("DOWN", "south"), ("LEFT", "west"), ("RIGHT", "east")):
-        dx, dy = DELTA[d]; edge = {}
-        for c in reach:  # the outermost reachable cell of each column (north/south) or row (west/east)
-            k = c[0] if dx == 0 else c[1]; v = c[1] * dy + c[0] * dx
-            if k not in edge or v > edge[k][1]: edge[k] = (c, v)
-        led, bumped, never = [], [], []
-        for c, _ in sorted(edge.values(), key=lambda kv: kv[0][::-1] if dx else kv[0]):
-            g = mp.shown["glyphs"].get(c, ""); e = mp.edges.get((mp.area, c, d))
-            (led if e and e.n else bumped if e and e.tries else never).append((c[0] - ax, c[1] - ay, g if g[:1] == "+" else "+" if c in rare else ""))
-        part = [f"{w} at {_runs(cs, dx)}" for w, cs in (("led out", led), ("bumped", bumped), ("never", never)) if cs]
-        sides.append(f"{word}: " + "; ".join(part))
-    return "Pressed outward: " + " | ".join(sides)
+def listed(mp):
+    """The place ids the Places list names, first visit first: those with cells, and the one the player is in."""
+    return [a for a in dict.fromkeys(a for _, a in mp.visits) if a in mp.areas and (mp.areas[a].cells or a == mp.area)]
 
 
 def places(mp):
     """'Places (measured ...)': every place visited, first visit first, with its ways out and where each led, a link marked back when it is the way the place was first
-    entered (toward where you started), forward otherwise. The graph Map.trip walks for the go action."""
+    entered (toward where you started), forward otherwise. The graph Map.trip walks for explore with a place."""
     if not mp.visits: return []
     order = list(dict.fromkeys(a for _, a in mp.visits))
     parent, prev = {}, None
     for _, a in mp.visits:
         if a not in parent: parent[a] = prev
         prev = a
-    short = lambda a: f'{a} "{mp.areas[a].name or mp.areas[a].label or (mp.areas[a].caption or "")[:30] or "no name"}"' + (f" ({mp.areas[a].kind})" if mp.areas[a].kind in ("indoors", "outdoors") else "")
-    lines = ['Places, how they connect and what is left to try in each (measured; {"do":"go","place":"aN"} walks there over these links; an edge is a side of a walkable cell never pressed, with ground beyond not seen yet):']
-    for a in order:
-        if a not in mp.areas or not mp.areas[a].cells and a != mp.area: continue
+    short = lambda a: f'{a} "{", ".join(mp.named(a)) or mp.areas[a].label or (mp.areas[a].caption or "")[:30] or "no name"}"' + (f" ({mp.areas[a].kind})" if mp.areas[a].kind in ("indoors", "outdoors") else "")
+    lines = ['Places, how they connect and what is left to try in each (measured; {"do":"explore","place":"aN"} goes there and explores it; an edge is a side of a walkable cell never pressed, with ground beyond not seen yet):']
+    for a in listed(mp):
         tos = list(dict.fromkeys(e.to_area for e in mp.exits(a) if e.to_area != a))
         links = [f"-> {t} " + ("back, the way you first came in" if t == parent.get(a) else "forward") for t in tos]
         tags = [*(["you started here"] if a == order[0] else []), *(["you are here"] if a == mp.area else [])]
         lines.append(f"  {short(a)}{' [' + ', '.join(tags) + ']' if tags else ''}: " + ("; ".join(links) if links else "no way out found yet")
                      + ("; only known way out leads back" if links and all(t == parent.get(a) for t in tos) else "") + f". {left(mp, a)}")
+        lines += signposts(mp, a)
     return lines
+
+
+def signposts(mp, a):
+    """One line for each name the signs of place `a` gave: where its sign stands, what it says and what is left to try in its part; then the places those signs lead to that were not found yet. Any of
+    these names can be explored as a place."""
+    out, names, count = [], mp.named(a), lambda n: f"{n} edge{'s' * (n != 1)} left to try"
+    if not names: return []
+    here, edges = mp.region(a, mp.pos) if a == mp.area else None, mp.untried(a, start=mp.last_pos(a)) if len(names) > 1 else []
+    for name, cell in names.items():
+        x, y = cell[0] - mp.pos[0], cell[1] - mp.pos[1]
+        away = " and ".join(f"{abs(v)} {w}" for v, w in ((y, "south" if y > 0 else "north"), (x, "east" if x > 0 else "west")) if v)
+        text = " ".join(next(s["text"] for (at, _), s in mp.signs.items() if at == a and s["name"] == name).split())[:90]
+        out.append(f'    "{name}"{" [you are in this part]" if name == here else ""}: its sign' + (f" ({away} of you)" if a == mp.area else "") + f' says "{text}"'
+                   + (f"; {count(len(mp.pool(a, name, edges=edges)))} in this part" if len(names) > 1 else "; how far it reaches is not known until a sign with another name is read"))
+    for name, (at, road, known, side) in mp.unfound().items():
+        if at == a: out.append(f'    "{name}": not found yet. The sign of {road} names it' + (f"; {known} is the other way, so it likely lies {side} of that sign" if side else "") + f'. {{"do":"explore","place":"{name}"}} heads for it.')
+    return out
+
+
+def ways(mp):
+    """'Ways on from here:', one action a line: places signs name that were not found yet, the sides of this place with untried edges, the other places that have some. Last in the state: the model picks from the
+    list it reads last. On 49 logged moments where moving on was right it did 9 times with the things to check there, 46 with this (52 others, not used for choosing: 7 and 51)."""
+    count = lambda n: f"{n} untried edge{'s' * (n != 1)}"
+    out = [f"explore {name}: a place you have not been to. The sign of {road} names it" + (f"; {known} is the other way, so it likely lies {side} of that sign." if side else ".") for name, (at, road, known, side) in mp.unfound().items() if at == mp.area]
+    out += [f"explore {side}: {count(len(us))} ahead" for side, us in sorted(mp.leads(mp.area)["edges"].items(), key=lambda kv: -len(kv[1]))]
+    out += [f"explore {a}: {count(n)} there" for a in listed(mp) if a != mp.area and (n := sum(map(len, mp.leads(a)["edges"].values()))) and mp.trip(a)]
+    return ["Ways on from here:", *("  " + w for w in out)] if out else []
+
+
+STUCK = 3  # decisions in a row on menus with nothing new before the state says how to leave
+
+
+def leave(s):
+    """Said last on a menu, outside a fight, after STUCK decisions on menus that gave nothing new: how long, and that back leaves it. 21 logged decisions inside a computer's menus: left on 7 of them without it, on 18 with it.
+    Never in a fight: there the same line made the model go back instead of attacking (22 of 46)."""
+    n = 0
+    for e in reversed(s.journal.entries):
+        if not e.get("option", "").startswith(("pick ", "scroll", "back")) or e.get("new"): break
+        n += 1
+    return [f'You have been in these menus for {n} decisions with nothing new. {{"do":"back"}} leaves this menu.'] if n >= STUCK and not getattr(s, "battle", False) else []
 
 
 def working(s):
     """'Working on: exploring a4 north since decision 13; 12 edges left there.': the lead explore last worked on, until it has nothing untried left (then said once and dropped)."""
     lead = getattr(s, "lead", None)
     if not lead or lead["place"] not in s.map.areas: return []
-    side, n = lead["side"], sum(len(us) for k, us in s.map.leads(lead["place"])["edges"].items() if lead["side"] in (None, k))
-    what = f"exploring {lead['place']}" + (f" {side}" if side else "")
+    side = lead["side"]; n = sum(side in (None, SIDE[u[2]]) for u in s.map.pool(lead["place"], lead.get("name"), start=s.map.last_pos(lead["place"])))
+    what = f"exploring {lead.get('name') or lead['place']}" + (f" {side}" if side else "")
     if not n: s.lead = None; return [f"Finished: {what} has nothing untried left."]
     return [f"Working on: {what} since decision {lead['since']}; {n} edge{'s' * (n != 1)} left there."]
 
@@ -257,7 +298,7 @@ def working(s):
 def left(mp, a):
     """'Left to try: north 12 edges (nearest 3 steps), east 2; 1 thing not checked; 5 steps away.' or 'Nothing untried left here.': measured from the map (Map.leads), any game."""
     got = mp.leads(a); parts = [f"{side} {len(us)} edge{'s' * (len(us) != 1)}" for side, us in sorted(got["edges"].items(), key=lambda kv: -len(kv[1]))]
-    if got["things"]: parts.append(f"{len(got['things'])} thing{'s' * (len(got['things']) != 1)} not checked")
+    if got["things"]: parts.append(f"{len(got['things'])} thing{'s' * (len(got['things']) != 1)} to check")
     if not parts: return "Nothing untried left here."
     far = "" if a == mp.area else f"; about {max(1, round(t[0]))} steps away" if (t := mp.trip(a)) else ""
     return "Left to try: " + ", ".join(parts) + far + "."
@@ -277,8 +318,21 @@ def next_to(mp):
     """The marks on the four cells touching the player, from the drawn map: measured, for any game. Facing one and pressing A is `use` that way."""
     g, (x, y), ways = mp.shown["glyphs"], mp.pos, mp.shown["exits"]
     near = [(m, d) for d, (dx, dy) in DELTA.items() if (m := g.get((x + dx, y + dy), "")) and m not in ".#?@"]
-    say = lambda m, d: f"{m} {d} (a way out: step {d} to go through)" if m in ways or m[:1] == "<" else f"{m} {d} (use {d} faces it and presses A)"
+    say = lambda m, d: f"{m} {d} (a way out: walk_to {m} to go through)" if m in ways or m[:1] == "<" else f"{m} {d} (use {d})"
     return "Next to you: " + ", ".join(say(m, d) for m, d in near) + "." if near else ""
+
+
+def to_check(mp, cap=4):
+    """The things of the drawn map nobody pressed A at, best first, one line a look (Map.to_try): what one like it did before, else what it looks like."""
+    marks, rows, more = {tuple(c): m for m, c in mp.shown["marks"].items()}, {}, Counter()
+    for _, steps, at, look, who in mp.to_try():
+        if at not in marks: continue
+        key = who or look; more[key] += key in rows
+        kind = "a person" if mp.track_kind.get(who, (None,))[0] == "person" else "standing apart from the ground"
+        said = mp.known.words(look); said = said if who is None or "showed a text" in said else kind if "not known" in said or kind == "a person" else said
+        rows.setdefault(key, f"  {marks[at]} {(n := round(steps))} step{'s' * (n != 1)} away: {said}" + (f", last moved {h}" if (h := mp.heading.get(who)) else ""))
+    return ["Not checked yet here (exploring checks what it comes by; check with the mark goes to one on purpose; what one looks like is a guess):",
+            *(r + (f"; {more[k]} more alike" if more[k] else "") for k, r in list(rows.items())[:cap])] if rows else []
 
 
 def screen_line(s, k):
@@ -289,18 +343,16 @@ def screen_line(s, k):
         if s.map._here().carried: return "Screen: a place seen from above that you walk in (the game walked you here; the screen scrolled with you).", True
         if bumped >= STILL:
             return (f"Screen: a still full screen. All {bumped} direction presses here moved nothing, so it is likely a title, a cut-scene or a picture, not a place to walk. "
-                    "Buttons such as A or START usually move such a screen on."), False
+                    "confirm or open_menu usually moves such a screen on."), False
         return "Screen: an open screen with no box. No direction press has moved you on it yet, so it is not yet known to be a place you walk in.", True
-    if k == "picture": return "Screen: a full picture that a menu opened (not a place). B usually closes it.", False
+    if k == "picture": return "Screen: a full picture that a menu opened (not a place). back usually closes it.", False
     if k == "menu":
         on = next((t for _, _, t, cur in menu(s)[1] if cur), "")
         if keyboard(s) and not getattr(s, "battle", False):  # a grid is typed into, not chosen from: menu rules made the model pick rows (one letter each)
-            return (f'Screen: a name-entry grid: a field to type a name into, not a list of choices. The cursor {CURSOR} is on the row "{on}". Each row holds letters; '
-                    "the arrows move the cursor one letter, A types the letter under it, B deletes one, and the grid's END or OK cell finishes. "
+            return (f'Screen: a name-entry grid: a field to type a name into, not a list of choices. The cursor {CURSOR} is on the row "{on}". '
                     '{"do":"type","text":<the name>} types a whole name and finishes it.'), False
         what = "a battle menu" if getattr(s, "battle", False) else "a name-entry grid" if keyboard(s) else "a menu"
-        return (f'Screen: {what}. The cursor {CURSOR} is on "{on}". {{"do":"pick","row":"<row text>"}} moves the cursor to that row and chooses it, in one action. '
-                "Or by hand: the arrows move the cursor and A chooses the row under it (whatever row that is). B goes back; SELECT does not choose a row."), False  # named, pick replaced A pressed on a misread cursor (12 of 12 offline)
+        return f'Screen: {what}. The cursor {CURSOR} is on "{on}". {{"do":"pick","row":"<row text>"}} moves the cursor to that row and chooses it, in one action.', False  # named, pick replaced A pressed on a misread cursor (12 of 12 offline)
     return "Screen: a text box.", False
 
 
@@ -331,8 +383,7 @@ def state(s):
         circ = s.map.circling()
         circle = [f"Going in circles: {circ[2]} visits between {s.map.describe(circ[0])} and {s.map.describe(circ[1])} with nothing new."] if circ else []
     else: where, circle = know.where(s), []
-    journal = [l[:200] for l in s.journal.lines(8)] if s.journal.entries else []  # 8 lines of 200 characters (room for what the game did); the shrink below keeps 3
-    recalled, s.recalled = s.recalled, []  # the hits of a recall action: shown once
+    journal = [l[:200] for l in s.journal.lines(4 if world else 8)] if s.journal.entries else []  # 200 characters a line (room for what the game did); the shrink below keeps 3
     own = getattr(s, "own_goal", None)
     goal = [f"Your goal (you set it at decision {own[1]}): {own[0]}"] if own else [f"Goal: {s.goal[:150]}"]
     steer = getattr(s, "steer", None) or []
@@ -343,9 +394,9 @@ def state(s):
     repeats += s.history.lines(s.journal.entries) if getattr(s, "history", None) else []
     skipped = skipped_run(s.journal.entries)
     if skipped: repeats.append(f"{skipped[0]} was skipped {skipped[2]} times: {skipped[1]}")
-    line, mapped = screen_line(s, k)
+    line, mapped = screen_line(s, k); last = []
     if world and mapped:
-        room = [s.map.ascii(now=s.step), unexplored(s.map), *([o] if (o := outward(s.map)) else []), *places(s.map), *working(s)]
+        room = [s.map.ascii(now=s.step)]; untried, on = to_check(s.map), ways(s.map); room += [*(untried if on else []), *places(s.map), *working(s)]
         ax, ay = s.map.shown["origin"]
         cells = {s.map._cell(c, r) for c in range(COLS) for r in range(ROWS)}  # the map numbers: cell minus origin
         def thing(t):  # the kind; a tracked sprite with none is an unnamed sprite
@@ -355,11 +406,14 @@ def state(s):
             moved = f", last moved {h}" if (h := s.map.heading.get(t.id) if track else None) else ""  # which way it walked last: the way it likely faces
             if track and t.kind is None: return f"unnamed sprite {at}{moved}"
             return f"{t.kind if t.kind in LABELLED else 'unknown'} {at}{guess}{moved}"
-        things = [thing(t) for t in s.map.things() if tuple(t.pos) in cells and t.source != "rare" and not (t.source == "guess" and t.kind in LABELLED)]  # the eyes' guesses are not listed as things: they stay * marks  # tracks and labelled cells only: an odd-looking cell is a '*' on the map, a sprite named 'wall' is unknown
-        room += ["Things on screen:", *things] if things else []
+        listed = {tuple(t[2]) for t in s.map.to_try()}
+        things = [thing(t) for t in s.map.things() if tuple(t.pos) in cells and tuple(t.pos) not in listed and t.source != "rare" and not (t.source == "guess" and t.kind in LABELLED)]  # the eyes' guesses are not listed as things: they stay * marks  # tracks and labelled cells only: an odd-looking cell is a '*' on the map, a sprite named 'wall' is unknown
+        room += ["Also on screen:" if untried else "Things on screen:", *things] if things else []
         room += [n] if (n := next_to(s.map)) else []
+        last = on or untried  # nowhere left to go: what can still be checked
     elif k == "menu":
         entries = menu(s)[1]
+        last = leave(s)
         other = [t for r in rows(s) if re.search(r"[A-Za-z]", t := " ".join(r.replace("?", " ").split())) and not any(" ".join(e[2].replace("?", " ").split()) in t for e in entries)]
         room = [*(["Screen text:", *(f"  {t}" for t in other[:8])] if other else []), "Grid rows (letters, not choices):" if keyboard(s) else "Menu rows:", *(f'  "{text}"' + (" (cursor)" if cur else "") for _, _, text, cur in entries)]  # the title and the typed field: a name grid looks like any menu without them
     else: room = []
@@ -369,10 +423,9 @@ def state(s):
                 *goal]
         head += [f"What the game said last (oldest first; the last {read} decisions ago):", *(f'  "{t}"' for t in said)] if said else []
         head += room + (["Last actions:", *journal] if journal else [])
-        head += ["Recalled:", *recalled] if recalled else []
-        head += [f"Your plan last turn: {plan_note[:150]}"] if plan_note else []
+        head += [f"Your plan last turn: {plan_note[:150]}"] if plan_note and not world and not s.journal.dead() else []  # on a menu only: while walking it was repeated (54 of 55 with the line after a decision that gave nothing, 13 without)
         head += repeats
-        head += turned_lines(s)
+        head += turned_lines(s) + last
         return "\n".join(head)
 
     out = text(journal)

@@ -89,6 +89,27 @@ def test_layout_ignores_text_inside_a_box_and_world_frames_have_no_box():
     assert senses.layout(window()) == "open"
 
 
+def _ruled(texture):
+    frame = Image.new("RGB", (160, 144), "white"); draw = ImageDraw.Draw(frame)
+    draw.rectangle((3, 99, 156, 140), outline="black")
+    if texture: frame.paste(_frame(3).crop((4, 100, 156, 140)), (4, 100))  # noise inside: no paper
+    return frame
+
+
+def test_a_ruled_frame_with_texture_inside_is_open_and_the_same_frame_with_blank_paper_is_a_box():
+    assert senses.layout(_ruled(texture=True)) == "open"
+    assert senses.layout(_ruled(texture=False)) != "open"
+
+
+def test_real_frames_mart_roof_is_open_and_a_dialogue_box_is_not():
+    from pathlib import Path
+    import pytest
+    frames = Path(__file__).resolve().parents[2] / "runs" / "long_1" / "frames"
+    if not (frames / "000087.png").exists() or not (frames / "000046.png").exists(): pytest.skip("No local run frames (runs/long_1)")
+    assert senses.layout(Image.open(frames / "000087.png").convert("RGB")) == "open"  # Viridian Mart roof
+    assert senses.layout(Image.open(frames / "000046.png").convert("RGB")) != "open"
+
+
 def _press(key, before, after, frames, ram_a, ram_b, **kw):
     from player.corpus import Press
     return Press("r", 1, key, before, after, frames, False, (0, 0), ram_a, ram_b, **kw)
@@ -124,3 +145,12 @@ def test_a_blank_cut_says_whether_the_world_was_walked_into_it_even_across_a_fad
     t.listen(window(), 1); t.listen(Image.new("RGB", (160, 144), "white"), 2); t.listen(window(), 3)
     view = t.view(window())
     assert (view.area_cut, view.walked) == (True, False)  # a menu pick straight into a picture: nothing scrolled
+
+
+def test_moving_water_does_not_hide_a_step_or_a_bump():
+    rng = np.random.default_rng(0); land = rng.integers(0, 4, (12 * 16, 14 * 16), dtype=np.uint8) * 85; land[40:, 100:] = 0
+    def shot(x, phase):
+        pic = land[16:160, x:x + 160].copy(); water = np.indices(pic.shape)[1] + x < 90; pic[water] = (rng.integers(0, 4, pic.shape, dtype=np.uint8) * 85)[water]  # water: another picture every time
+        return Image.fromarray(pic).convert("RGB")
+    assert senses.outcome(shot(16, 0), shot(32, 1), "RIGHT", False) == "moved"
+    assert senses.outcome(shot(16, 0), shot(16, 1), "RIGHT", False) == "blocked"

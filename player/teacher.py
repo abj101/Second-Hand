@@ -1,4 +1,8 @@
 """Teacher: one model call per question. Each function returns plain values; the caller stores them as source "guess"."""
+from PIL import Image, ImageDraw
+
+from player.signs import NAMES
+from player.things import KINDS
 
 LAYOUTS = ("world", "dialogue", "menu", "battle", "other")
 OWNERS, LABELS, READ_TOKENS = ("you", "enemy", "none"), ("health", "level", "money", "move", "item", "name", "other"), 200  # READ_TOKENS: output cap of read_text
@@ -32,6 +36,29 @@ def which(model, frame, question):
     data = _ask(model, "which", "Answer about this Game Boy frame.", question, [frame], {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}})
     n = data.get("n") if data else None
     return n if isinstance(n, int) else None
+
+
+def name_thing(model, view, zoom=8):
+    """The kind (things.KINDS) of the thing in the middle cell of `view`, a close-up of it and the two cells around it (Map.close_up); "" without a valid answer. The close-up and the description asked
+    for first carry the answer: on 34 areas no run had visited, a sign was named one 14 of 31 times this way and 4 of 32 from the whole screen with the sign boxed."""
+    a, b = (view.width // 2 - 8) * zoom, (view.width // 2 + 8) * zoom
+    view = view.convert("RGB").resize((view.width * zoom, view.height * zoom), Image.NEAREST)
+    ImageDraw.Draw(view).rectangle([a - 4, a - 4, b + 3, b + 3], outline=(255, 0, 0), width=4)
+    data = _ask(model, "name_thing", "Answer about this picture.", "This is a close-up from a top-down video game; each thing is a small square tile. Look only at the tile inside the red box. looks: describe the shapes drawn in that tile in a few words. kind: what the thing is.",
+                [view], {"type": "object", "required": ["looks", "kind"], "properties": {"looks": {"type": "string"}, "kind": {"enum": list(KINDS)}}}, max_tokens=READ_TOKENS)
+    kind = data.get("kind") if data else None
+    return kind if kind in KINDS else ""
+
+
+def names_in(model, text):
+    """[(name, what it names: signs.NAMES)] of the proper names written in a game text, in order; [] when there are none. Asked what a sign names, the model gave the whole text back or called it a tip
+    (1 of 23 town and road signs right); asked to list the names, 22 of 23."""
+    item = {"type": "object", "required": ["name", "is"], "properties": {"name": {"type": "string"}, "is": {"enum": list(NAMES)}}}
+    data = _ask(model, "names_in", "A text from a video game. List the proper names written in it.",
+                f'"{text}"\nnames: each proper name in the text, in order, copied exactly as written and no longer than the name itself; [] when there is none. is: what kind of thing the name names.',
+                schema={"type": "object", "required": ["names"], "properties": {"names": {"type": "array", "maxItems": 5, "items": item}}}, max_tokens=READ_TOKENS)
+    found = data.get("names") if data else None
+    return [(i["name"], i["is"]) for i in found if isinstance(i, dict) and isinstance(i.get("name"), str) and i.get("is") in NAMES] if isinstance(found, list) else []
 
 
 def label_layout(model, frame, readouts=()):

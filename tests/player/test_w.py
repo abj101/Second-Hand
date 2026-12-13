@@ -12,11 +12,11 @@ def test_a_changed_text_row_is_reported_as_the_text_field_now_and_a_new_screen_i
     assert card.typed(list("abcde"), list("vwxyz")) == ""
 
 
-def test_info_on_a_journal_line_is_said_but_never_resets_dry(tmp_path):
+def test_info_on_a_journal_line_is_said_but_does_not_count_as_new(tmp_path):
     j = Journal(tmp_path / "j.jsonl")
     for i in range(2): n = j.open(i + 1, "a", ""); j.close(n, wake="finished", effects=[], outcome="", key="k", new=[])
     j.credit(2, [], info="read again, nothing new")
-    assert j.dry() == 2 and j.lines()[-1].endswith("Got: read again, nothing new.")
+    assert j.lines()[-1].endswith("Got: read again, nothing new.")
 
 
 def _read(s, at, d, n, again):

@@ -28,6 +28,7 @@ class LookTable(Looks):
         self.rows, self.by_run, self.kinds = {}, {}, {}  # by_run[(look, action)][run] -> Counter of outcomes; kinds[look] -> label rows in file order
         self.pairs = {}  # pairs[(look stood on, look ahead, action)][run] -> Counter: the same press counted by the cell it was made from
         self.crop_dir = Path(crops) if crops else self.path.parent / (self.path.stem + ".crops")
+        self._known = {}  # (look, action) -> {(under, pair_only): what expect answered}, dropped when a press of that pair is counted: a route search asks for every cell of the place
         self._crops, self.version = None, 0  # version: bumped by every row taken (a belief cache keys on it)
         if self.path.exists():
             with self.path.open(encoding="utf-8") as stream:
@@ -43,6 +44,7 @@ class LookTable(Looks):
         head, sep, outcome = label.partition(":")
         if head == "kind" and row.get("source") == "guess" and not row.get("asked"): return  # an old eye's guess: no guessed kind names anything any more (the teacher's answers carry `asked`)
         old = self.rows.get(row["id"]); self.rows[row["id"]] = row; self.version += 1
+        self._known.pop((row.get("look"), head), None)
         if head in ACTIONS and sep:  # direction rows: last wins, so the count moves by the n difference
             table, key = (self.pairs, (row["under"], row["look"], head)) if "under" in row else (self.by_run, (row["look"], head))
             by = table.setdefault(key, {}).setdefault(row.get("run", ""), Counter())
@@ -85,7 +87,7 @@ class LookTable(Looks):
 
     def led_out(self, look, action):
         """Presses of `action` toward `look` that cut, over every run: a look that led out of a place before (a door mat's black edge) may lead out again."""
-        return self._pooled(look, action)["cut"]
+        return sum(c["cut"] for c in self._by(look, action, None).values())
 
     def counts(self, look, action, under=None):
         """This run's outcomes once they total min_trials; until then everything every run recorded."""
@@ -95,6 +97,11 @@ class LookTable(Looks):
     def expect(self, look, action, under=None, pair_only=False):
         """(majority outcome, its share, trials) once min_trials presses are counted: for the pair (look stood on, look) first, else for the look alone
         (`pair_only`: not for the look alone, which averages a mat's cuts into every wall bump)."""
+        known = self._known.setdefault((look, action), {}); key = (under, pair_only)
+        if key not in known: known[key] = self._expect(look, action, under, pair_only)
+        return known[key]
+
+    def _expect(self, look, action, under, pair_only):
         for u in ((under,) if under and pair_only else (under, None) if under else (None,)):
             counts = self.counts(look, action, u)
             if sum(counts.values()) >= self.min_trials: return _majority(counts)

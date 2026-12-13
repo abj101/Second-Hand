@@ -9,6 +9,7 @@ dependencies = [
     "numpy>=1.26.0",
     "pillow>=10.4.0",
     "pyboy>=2.0.0",
+    "torch>=2.4.0",
 ]
 
 [project.optional-dependencies]
