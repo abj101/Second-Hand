@@ -81,6 +81,14 @@ def test_an_old_bare_fact_row_is_a_measured_label(tmp_path):
     assert LookTable(p, "r").label("a") == ("wall", "measured")
 
 
+
+def test_wall_and_floor_rows_vote_and_a_tie_is_no_label(tmp_path):
+    p = tmp_path / "s.jsonl"
+    fact = lambda look, label, i: {"id": f"{look}|r|p@{i},0|{label}", "look": look, "label": label, "run": "r", "step": i, "source": "measured"}
+    put(p, *(fact("f", "floor", i) for i in range(3)), fact("f", "wall", 3), fact("o", "wall", 0), fact("o", "floor", 1), fact("o", "wall", 2), fact("o", "floor", 3))
+    t = LookTable(p, "r")
+    assert t.label("f") == ("floor", "measured") and t.label("o") is None  # one stray wall is no wall; a look as often wall as floor is somebody who stood there and left
+
 def test_near_returns_the_known_look_under_a_partly_covered_tile(tmp_path):
     t = LookTable(tmp_path / "s.jsonl", "r")
     base = tile(1); t.record("known", "UP", "moved", tile=base, **AT)

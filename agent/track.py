@@ -10,6 +10,8 @@ class Odometer:
         self.tile_px, self.lock, self.seq, self.held = tile_px, RLock(), None, None
         self._previous = None
         self._segments, self._open, self._blank_wait = [], self._new(), False
+    def __getstate__(self): return {**self.__dict__, "lock": None}  # a checkpoint saves the player state (player.run.save_player); a lock does not pickle
+    def __setstate__(self, d): self.__dict__.update(d, lock=RLock())
     @staticmethod
     def _new(): return {"moves": [], "cut": None, "gap": False, "arrival": None, "frames": 0, "uncertain": 0, "_seqs": [], "_uncertain": [], "_end": None}
     def _close(self, cut=None, gap=False, seq=None):

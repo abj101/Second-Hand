@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from player.decide import CONTROL, FORM, MEANS, GAME_BRIEF, LIST_SYSTEM, OFFER, VERBS, Decision, act_list, game_brief, schema, system
+from player.decide import CONTROL, REMINDER, FORM, MEANS, GAME_BRIEF, LIST_SYSTEM, OFFER, VERBS, Decision, act_list, game_brief, schema, system
 from tests.agent.fakes import StubModel
 
 
@@ -146,3 +146,22 @@ def test_the_act_list_sends_the_schema_of_its_screen():
 
     act_list(Recording([reply({"note": "n", "actions": [{"do": "pick", "row": "ITEM"}]})]), "the state", screen="menu", rows=["ITEM"])
     assert dict(_forms(sent[0]))["pick"] == {"row": {"enum": ["ITEM"]}}
+
+
+def test_a_due_reminder_asks_for_the_reason_then_the_answer_and_its_sentence_and_nothing_else_asks_for_it():
+    sent = []
+
+    class Recording(StubModel):
+        def ask(self, system, user, images, schema, role=None):
+            sent.append((system, schema)); return super().ask(system, user, images, schema, role=role)
+
+    d = act_list(Recording([reply({"reminder_seen": "the shop is in sight", "reminder": "working on it with these actions", "note": "n", "actions": [{"do": "explore"}]})]), "the state", ask_done=True)
+    (system_on, schema_on), = sent
+    assert d.reminder == "doing it now" and schema_on["required"] == ["reminder_seen", "reminder", "note", "actions"] and list(schema_on["properties"])[:2] == ["reminder_seen", "reminder"]
+    assert schema_on["properties"]["reminder"] == {"enum": ["not carried out yet", "working on it with these actions", "carried out: the state shows it done"]}
+    assert system_on.endswith(REMINDER) and REMINDER.strip().startswith('A Reminder line')
+    sent.clear()
+    d = act_list(Recording([reply({"note": "n", "actions": [{"do": "explore"}]})]), "the state")
+    (system_off, schema_off), = sent
+    assert d.reminder is None and schema_off["required"] == ["note", "actions"] and "reminder" not in schema_off["properties"]
+    assert REMINDER not in system_off and system_off == system("world") and schema_off == schema()

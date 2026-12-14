@@ -306,3 +306,19 @@ def test_menus_that_gave_nothing_new_say_how_to_leave_but_not_in_a_fight(tmp_pat
     for i in range(3): _close(s, f'pick "ROW {i}"'); assert bool(card.leave(s)) == (i == 2)
     s.battle = True; assert not card.leave(s)
     s.battle = False; _close(s, "explore"); assert not card.leave(s)
+
+
+def test_due_reminders_stand_in_for_the_goal_line_and_the_steering_stays_above_them(tmp_path):
+    s = sensed(tmp_path)
+    s.steer = ["Walk to the lab first."]
+    s.intents = SimpleNamespace(lines=lambda s: ["Reminder you set at decision 3 (when you arrive in GREEN HILL), now due: go into the SEED SHOP"])
+    text = card.state(s)
+    assert "Goal: Leave the house." not in text and "Reminder you set at decision 3" in text
+    assert text.index("Walk to the lab first.") < text.index("Reminder you set at decision 3")
+
+
+def test_with_no_reminder_lines_the_state_is_the_same_as_with_no_intents_at_all(tmp_path):
+    s = sensed(tmp_path)
+    before = card.state(s)
+    s.intents = SimpleNamespace(lines=lambda s: [])
+    assert "Goal: Leave the house." in card.state(s) and card.state(s) == before

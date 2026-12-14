@@ -54,6 +54,9 @@ class Eyes:
         self.trained = len(self.new_y)
         if self.weights.exists(): self._load()
 
+    def __getstate__(self): return {**self.__dict__, "seed_X": None, "seed_y": None}  # a checkpoint (player.run.save_player) leaves out the seed labels: memory/eyes.npz holds them
+    def __setstate__(self, d): self.__dict__.update(d); self.seed_X, self.seed_y = self._seed()
+
     # ---- what it knows ----
     def ready(self): return self.model is not None
 

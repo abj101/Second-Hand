@@ -100,3 +100,16 @@ def test_a_replacement_character_never_becomes_a_letter():
     assert table.char("g_e") is None  # an unreadable tile stays unread, not `POK?MON` with a smashed e-acute
     for _ in range(2): table.vote("g_e", "é", source="guess", step=2)
     assert table.char("g_e") == "é"
+
+
+def test_a_tile_that_shows_an_apostrophe_pair_is_learned_as_both_characters():
+    """Some games draw 't, 's, 'l as one tile; the reading has two characters there. Read back, "can't" must not become "can?" (it flipped meanings)."""
+    t = Letters()
+    for c in "You cangopushrd!":
+        for step in (1, 2): t.vote(f"g{c}", c, source="guess", step=step)
+    t.vote("g ", " ", source="guess", step=1); t.vote("g ", " ", source="guess", step=2)
+    row = ["g "] + [f"g{c}" for c in "You can"] + ["gT"] + [f"g{c}" for c in " go!"] + ["g "] * 7
+    frame = [["g "] * 20 for _ in range(18)]; frame[14] = row
+    for step in (3, 4): t.learn([list(r) for r in frame], "You can't go!", step=step)
+    assert t.char("gT") == "'t"
+    assert t.read(frame).text == "You can't go!"

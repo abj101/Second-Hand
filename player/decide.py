@@ -43,23 +43,26 @@ LIST_SYSTEM = ("You play a video game. Read the state, decide what to do next an
                "The list stops early when something happens (text, a new place, a battle, a bump); then you see the new state. ")
 
 
-def schema(screen="world", rows=(), places=(), marks=()):
-    """The reply's JSON schema on one screen kind: one form per action the screen offers, with exactly its own arguments, all required. rows, places and marks are enums when given (no duplicates).
+def schema(screen="world", rows=(), places=(), marks=(), reminder=False):
+    """The reply's JSON schema on one screen kind: one form per action the screen offers, with exactly its own arguments, all required. rows, places and marks are enums when given (no duplicates). reminder: the reply also gives the reason and the answer for a due reminder (done, doing it now, not yet).
     One shared argument list let a step leave out n: the model fills fields in the listed order, so after dir it could not go back to n, and 6 replies in a row were invalid (long_2)."""
     text, num, one = {"type": "string"}, {"type": "integer"}, lambda values: {"enum": list(dict.fromkeys(values))}
     args = {"walk_to": [*([{"mark": one(marks)}] if marks else []), {"x": num, "y": num}], "step": [{"dir": one(DIRS), "n": num}], "use": [{"dir": one(DIRS)}], "check": [{"mark": one(checks)}] if (checks := [m for m in marks if m[:1] in "*!pso"]) else [],
             "explore": [{}, *([{"place": one(places)}, {"place": one(places), "side": one(SIDES)}] if places else []), {"side": one(SIDES)}], "pick": [{"row": one(rows) if rows else text}], "scroll": [{"dir": one(("UP", "DOWN"))}], "type": [{"text": text}]}
     forms = [{"type": "object", "required": ["do", *props], "properties": {"do": {"enum": [verb]}, **props}} for verb in OFFER[screen] for props in args.get(verb, [{}])]
-    return {"type": "object", "required": ["note", "actions"], "properties": {
-        "note": text, "goal": text, "place_name": text, "actions": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"anyOf": forms}}}}
+    props = {"note": text, "goal": text, "place_name": text, "actions": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"anyOf": forms}}}
+    if reminder: props = {"reminder_seen": text, "reminder": {"enum": list(ANSWER)}, **props}  # what the state shows comes before the answer
+    return {"type": "object", "required": [*(["reminder_seen", "reminder"] if reminder else []), "note", "actions"], "properties": props}
 
 
 @dataclass
 class Decision:
     note: str; calls: int; ms: float; actions: list = field(default_factory=list)  # actions: the reply's, in order
-    goal: str = ""; place_name: str = ""  # the actor's own goal and its name for the place it is in, '' when not given
+    goal: str = ""; place_name: str = ""; reminder: str | None = None  # the actor's own goal, its name for the place it is in, and the answer for a due reminder (None when not asked, '' when not given)
 
 
+REMINDER = ' A Reminder line is something you set for yourself and must deal with: "reminder_seen" is what the state shows about it (one short sentence), then "reminder" says where it stands.'
+ANSWER = {"not carried out yet": "not yet", "working on it with these actions": "doing it now", "carried out: the state shows it done": "done"}  # the answers spelled out: with bare done / doing it now / not yet and a reason first, gemma put the answer in the reason and 'done' in the answer (25 of 33 replayed 'done's; 21 of 27 on an errand never carried out); spelled out 6 of 27 (plans/exp/e10)  # only when a due reminder is shown (player/intents.py)
 
 GAME_BRIEF = ("The game is Pokémon Red for the Game Boy, a top-down role-playing game. You walk a grid one cell at a time. "
               "Walking onto a door mat or stairs, or off the edge of an outdoor map, takes you to another place. "
@@ -107,18 +110,19 @@ BRIEFING = ("Your user's briefing for this run (it holds for the whole run: use 
             "where it says what a control does, that comes before the game notes above):")
 
 
-def system(screen, game="", brief=""):
-    """The system prompt for one screen kind: the rules, the lines of the actions this screen offers, the game brief, then the user's briefing. The same on every call of a run for a screen (the prefix cache keeps it)."""
+def system(screen, game="", brief="", reminder=False):
+    """The system prompt for one screen kind: the rules, the lines of the actions this screen offers, the game brief, then the user's briefing, then the reminder line when asked. The same on every call of a run for a screen (the prefix cache keeps it)."""
     text = LIST_SYSTEM.replace("{forms}", ", ".join(FORM[v] for v in OFFER[screen])) + "Actions (a list of up to 5, run in order):\n" + "\n".join(f"  {MEANS[v]}" for v in OFFER[screen])
     if game_brief(game): text += f"\n{game_brief(game)}"
-    return text + (f"\n{BRIEFING}\n{brief.strip()}" if brief.strip() else "")
+    return text + (f"\n{BRIEFING}\n{brief.strip()}" if brief.strip() else "") + (REMINDER if reminder else "")
 
 
-def act_list(model, state: str, images=(), game="", brief="", screen="world", rows=(), places=(), marks=()) -> Decision | None:
+def act_list(model, state: str, images=(), game="", brief="", screen="world", rows=(), places=(), marks=(), ask_done=False) -> Decision | None:
     """One list of primitive actions from the model for a game state (`images`: the screenshot to send along). A reply with no valid action gets one retry that names the problem; a second failure gives None.
-    `screen`, `rows`, `places`, `marks`: what the screen offers (card.offer), the prompt's lines and the reply's enums. `brief`: the user's instruction file, in the system prompt."""
+    `screen`, `rows`, `places`, `marks`: what the screen offers (card.offer), the prompt's lines and the reply's enums. `brief`: the user's instruction file, in the system prompt.
+    `ask_done`: a due reminder is shown, so the reply also says whether it was carried out (Decision.reminder)."""
     calls, ms, user, problem = 0, 0.0, state, ""
-    text, sch = system(screen, game, brief), schema(screen, rows, places, marks)
+    text, sch = system(screen, game, brief, ask_done), schema(screen, rows, places, marks, ask_done)
     for attempt in range(2):
         if attempt: user = state + "\n" + problem
         reply = model.ask(text, user, list(images), sch, role="decide")
@@ -126,5 +130,5 @@ def act_list(model, state: str, images=(), game="", brief="", screen="world", ro
         note, acts, problem = _listed(reply.data)
         if not problem:
             text_of = lambda k, cap: v.strip()[:cap] if isinstance(v := reply.data.get(k), str) else ""
-            return Decision(note=note, calls=calls, ms=ms, actions=acts, goal=text_of("goal", 150), place_name=text_of("place_name", 30))
+            return Decision(note=note, calls=calls, ms=ms, actions=acts, goal=text_of("goal", 150), place_name=text_of("place_name", 30), reminder=ANSWER.get(text_of("reminder", 60), text_of("reminder", 20)) if ask_done else None)
     return None

@@ -35,13 +35,17 @@ class Ollama:
     def _check_cancel(self) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set(): raise ModelCancelled("model request cancelled")
     def ask(self, system: str, user: str, images: list[Image.Image] = (), schema: dict | None = None,
-            *, role: str = "", max_tokens: int | None = None, think: bool = False) -> Reply:
-        """`think`: let the model reason first (the quest call only). The thinking text stays out of the reply and out of the cache key."""
+            *, role: str = "", max_tokens: int | None = None, think: bool = False,
+            temperature: float | None = None, sample: int = 0) -> Reply:
+        """`think`: let the model reason first (the quest call only). The thinking text stays out of the reply and out of the cache key.
+        `temperature`: this call's sampling temperature; `sample` numbers repeated samples at one temperature so each one is its own cache entry."""
         self._check_cancel()
         started, posted = time.perf_counter(), self._posted
         self.seq += 1
-        options = {**self.options, **({"num_predict": max_tokens} if max_tokens else {})}  # a per-call output cap
-        key = self._key(system, user, images, schema) + (f"-{max_tokens}" if max_tokens else "")
+        options = {**self.options, **({"num_predict": max_tokens} if max_tokens else {}),  # a per-call output cap
+                   **({"temperature": temperature} if temperature is not None else {})}
+        key = (self._key(system, user, images, schema) + (f"-{max_tokens}" if max_tokens else "")
+               + (f"-t{temperature}-s{sample}" if temperature is not None else ""))
         cache = self.cache_dir / f"{key}.json" if self.cache_dir else None
         call = {"call": self.seq, "role": role, "key": key, "system": system, "user": user, "schema": schema,
                 "params": {**options, "format": "json" if schema is None else "schema", "think": think, "keep_alive": "10m"},

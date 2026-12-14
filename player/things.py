@@ -30,10 +30,14 @@ class Things:
     def _note(self, look, **new):
         for rows in (self.rows, self.new): _add(rows.setdefault(look, {}), new)
 
-    def name(self, look, kind, view=""):
-        """The model's answer from one place. A sign, then a door, stays once it was said; else the first answer does."""
-        old = self.rows.get(look, {}).get("kind"); first = lambda k: {KINDS[0]: 0, KINDS[3]: 1, "other": 3, None: 4}.get(k, 2)
-        self._note(look, kind=kind if first(kind) < first(old) else old, views=[view])
+    def name(self, look, kind, view="", text=""):
+        """The model's answer from one place. A sign, then a door, stays once it was said; else the first answer does. `text`: the words written on the look (a plate, a name over a shop); the first one stays."""
+        row = self.rows.get(look, {}); old = row.get("kind"); first = lambda k: {KINDS[0]: 0, KINDS[3]: 1, "other": 3, None: 4}.get(k, 2)
+        self._note(look, kind=kind if first(kind) < first(old) else old, views=[view], read=True, **({"label": text} if text and not row.get("label") else {}))
+
+    def label(self, look):
+        """The words written on the look (its name on the map), "" when none was read."""
+        return self.rows.get(look, {}).get("label", "")
 
     def view(self, pic):
         """What tells one place a look was shown from apart from another: its close-up."""
@@ -49,6 +53,7 @@ class Things:
     def asks(self, look):
         """How many places the look was named from, or None when nothing is left to ask: a press answered, it is named a sign, or ASKS places were tried."""
         r = self.rows.get(look, {}); n = len(r.get("views", ()))
+        if r.get("kind") and not r.get("read") and r.get("kind") not in ("ground or path", "water", "plant or tree"): return 0  # named before close-ups asked for written words: once more, for its text
         return None if r.get("text") or r.get("none") or r.get("kind") == KINDS[0] or n >= ASKS else n
 
     def rank(self, look):

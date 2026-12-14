@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-COLS = ["house", "town", "lab", "starter", "battle", "battle_end", "route1", "route1_min_y", "M2", "mart", "decisions", "in_battle", "last"]
+PARCEL = 0x46  # Oak's Parcel item id
+COLS = ["house", "town", "lab", "starter", "battle", "battle_end", "route1", "route1_min_y", "M2", "mart", "parcel", "M3", "decisions", "in_battle", "last"]
 
 
 def trim(rows):
@@ -29,6 +30,8 @@ def score(rows):
         "starter": first(lambda r: r["party"] > 0), "battle": first(lambda r: r["battle"] != 0), "battle_end": battle_end,
         "route1": first(lambda r: r["map"] == 12), "route1_min_y": min(route1_y) if route1_y else "-",
         "M2": first(lambda r: (r["map"] == 12 and r["y"] <= 12) or r["map"] == 1), "mart": first(lambda r: r["map"] == 42),
+        "parcel": (got := first(lambda r: PARCEL in r.get("bag", ()))),
+        "M3": first(lambda r: got != "-" and r["step"] > got and r["map"] == 40 and PARCEL not in r.get("bag", ())),  # the parcel handed over in Oak's lab
         "decisions": len(raw), "in_battle": sum(1 for r in raw if r["battle"] != 0),
         "last": f"{last['map']} ({last['x']},{last['y']})" if last else "-",
     }

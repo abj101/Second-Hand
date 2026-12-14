@@ -61,3 +61,10 @@ def test_map_numbers_stay_put_as_the_map_grows_and_journal_lines_say_where_the_p
     assert s.journal.lines()[-1].endswith("Now at (4,4).")
 
 
+
+
+def test_a_room_that_fits_is_drawn_whole_even_beyond_the_window_round_the_player(tmp_path):
+    s = sensed(tmp_path); a = s.map.areas[s.map.area]
+    a.walked |= {(0, y) for y in range(-9, 1)}; a.cells[(0, -10)] = "oak"  # walked up to the row below him, now back at the door 10 rows down
+    s.map.ascii(); assert (0, -10) in s.map.shown["glyphs"]
+    a.walked |= {(0, y) for y in range(-30, -9)}; s.map.ascii(); assert (0, -10) not in s.map.shown["glyphs"]  # too tall to fit: only the window round the player

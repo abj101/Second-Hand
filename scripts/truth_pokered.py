@@ -17,7 +17,8 @@ _FACING_BYTE = 0xC109
 # HP is 2 bytes big-endian: battle mon wBattleMonHP/MaxHP, party mon 1 wPartyMon1HP/MaxHP, enemy wEnemyMonHP/MaxHP; badges byte; money 3 BCD bytes
 _HP = {"hp": (0xD015, 0xD16C), "max_hp": (0xD023, 0xD18D), "enemy_hp": (0xCFE6,), "enemy_max_hp": (0xCFF4,)}
 _BADGES, _MONEY = 0xD356, 0xD347
-_EXTRA = {a + i for addrs in _HP.values() for a in addrs for i in (0, 1)} | {_BADGES, *range(_MONEY, _MONEY + 3)}
+_BAG = 0xD31D  # wNumBagItems, then (item id, count) pairs from wBagItems 0xD31E (20 slots); Oak's Parcel is item 0x46
+_EXTRA = {a + i for addrs in _HP.values() for a in addrs for i in (0, 1)} | {_BADGES, *range(_MONEY, _MONEY + 3), *range(_BAG, _BAG + 42)}
 _FACING = {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}
 # (direction, wCurMapConnections bit, connection header address); the header's first byte is the map id
 _NEIGHBOURS = (("north", 0x08, 0xD371), ("south", 0x04, 0xD37C), ("west", 0x02, 0xD387), ("east", 0x01, 0xD392))
@@ -59,6 +60,7 @@ def read(env) -> dict:
         at = addrs[0] if len(addrs) == 1 or row["battle"] else addrs[1]  # the battle mon's HP during a battle, else party mon 1's
         row[key] = ram(at) << 8 | ram(at + 1)
     row["badges"] = bin(ram(_BADGES)).count("1")
+    row["bag"] = [ram(_BAG + 1 + 2 * i) for i in range(min(ram(_BAG), 20))]
     row["money"] = int("".join(f"{ram(_MONEY + i):02x}" for i in range(3)))
     tilemap = [ram(0xC3A0 + i) for i in range(20 * 18)]
     row["text_box"] = any(tile in range(0x79, 0x7F) for i, tile in enumerate(tilemap)

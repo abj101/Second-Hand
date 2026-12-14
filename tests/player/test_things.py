@@ -42,9 +42,9 @@ def test_exploring_checks_what_it_comes_by_once_and_not_what_is_off_the_screen(t
     s = sensed(tmp_path); a = act._Act(None, s); todo = [(0, 2, (1, 0), "SIGN", None), (1, 3, (2, 0), "MAN", "t1"), (0, 9, (9, 0), "SIGN", None), (2, 1, (0, 1), "ODD", None)]; s.map.pos = (0, 0)
     monkeypatch.setattr(s.map, "to_try", lambda area=None: todo)
     tried = []; monkeypatch.setattr(a, "check", lambda at: tried.append(at))
-    assert a.sweep(lambda: None) == "done" and tried == [(1, 0), (2, 0)]  # nearest first, past the first one; the far sign and the unknown odd cell are left
-    assert a.sweep(lambda: None) == "done" and len(tried) == 2
-    todo[:] = [(1, 2, (1, 2), "MAN TURNED", "t2"), (1, 4, (-4, -2), "WOMAN", "t3")]; a.sweep(lambda: None); assert tried[2:] == [(-4, -2)]  # near where it talked to the man: likely he, turned
+    assert a.sweep(lambda: None) == "done" and tried == [(0, 1), (1, 0), (2, 0)]  # nearest first; what is not known yet is tried too (found out by trying, not by its look); the far sign is left
+    assert a.sweep(lambda: None) == "done" and len(tried) == 3
+    todo[:] = [(1, 2, (1, 2), "MAN TURNED", "t2"), (1, 4, (-4, -2), "WOMAN", "t3")]; a.sweep(lambda: None); assert tried[3:] == [(-4, -2)]  # near where it talked to the man: likely he, turned
 
 
 def test_what_one_run_learned_is_there_for_the_next_and_two_runs_add_up(tmp_path):
@@ -93,6 +93,23 @@ def test_the_close_up_shows_the_boxed_cell_and_an_answer_off_the_list_is_no_name
     seen = []
     def model(reply): return SimpleNamespace(ask=lambda sy, u, images, schema, **k: seen.append(images[0]) or SimpleNamespace(data=reply))
     frame = Image.new("L", (80, 80)); frame.paste(90, (32, 32, 48, 48))
-    assert teacher.name_thing(model({"looks": "a board", "kind": KINDS[0]}), frame) == KINDS[0]
-    assert teacher.name_thing(model({"kind": "dragon"}), frame) == "" and teacher.name_thing(model(None), frame) == ""
+    assert teacher.name_thing(model({"looks": "a board", "kind": KINDS[0], "text": ""}), frame) == (KINDS[0], "")
+    assert teacher.name_thing(model({"kind": "dragon", "text": "MART"}), frame) == ("", "") and teacher.name_thing(model(None), frame) == ("", "")
     assert seen[0].size == (640, 640) and seen[0].getpixel((320, 320)) == (90, 90, 90) and seen[0].getpixel((10, 10)) == (0, 0, 0)
+
+
+def test_a_written_name_in_the_tile_is_a_label_kept_once_and_a_single_letter_is_none(tmp_path):
+    frame = Image.new("L", (80, 80))
+    def model(text): return SimpleNamespace(ask=lambda *a, **k: SimpleNamespace(data={"looks": "plate", "kind": KINDS[0], "text": text}))
+    assert teacher.name_thing(model(" MART "), frame) == (KINDS[0], "MART") and teacher.name_thing(model("A"), frame) == (KINDS[0], "")
+    path = tmp_path / "game.json"; k = Things(path)
+    k.name("PLATE", KINDS[0], "v1", "MART"); k.name("PLATE", KINDS[0], "v2", "POKE"); assert k.label("PLATE") == "MART" and k.label("NONE") == ""
+    k.save(); assert Things(path).label("PLATE") == "MART" and Things(path).rows["PLATE"]["views"] == ["v1", "v2"]
+
+
+def test_a_look_named_before_text_was_asked_is_asked_once_more():
+    t = Things()
+    t.rows["old"] = {"kind": "building part", "views": ["a", "b"]}
+    assert t.asks("old") == 0
+    t.name("old", "building part", "c", "MART")
+    assert t.asks("old") is None and t.label("old") == "MART"

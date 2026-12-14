@@ -9,6 +9,8 @@ from player.map import LABELLED, SIDE, WALK
 from player.menus import norm
 from player.senses import COLS, ROWS
 
+BATTLE = re.compile(r"\d+/ ?\d+|used |Wild |fainted|EXP\.|appeared!|Go! ")  # a fight's text (HP counts, moves, EXP, the wild one's name): not a fact about a place
+HEARD = 3  # lines of what was heard in each place the Places list repeats
 KINDS = ("explore", "exit", "talk", "frontier", "thing", "place", "cell", "pick", "repeat", "type", "buttons", "press", "rim", "go", "step", "use", "check")
 ACTS = ("go", "step", "use")  # world actions that carry their own arguments (x, y / dir, n / dir): one fixed option each, never left off, keyed by area only
 DEST = KINDS[1:6]  # the kinds that name a destination: one mechanism (act.travel) carries them out
@@ -224,7 +226,22 @@ def listed(mp):
     return [a for a in dict.fromkeys(a for _, a in mp.visits) if a in mp.areas and (mp.areas[a].cells or a == mp.area)]
 
 
-def places(mp):
+def heard(mp, said, area, name=None, cap=HEARD):
+    """What the game said in `area` (in its part `name`, when signs split it), first heard first, battles left out: what was found out there, so a place passed through is not new."""
+    out = []
+    for r in said:
+        if r.get("area") != area or BATTLE.search(r["text"]) or name and mp.region(area, r.get("faced_cell") or r.get("pos")) != name: continue
+        t = " ".join(r["text"].split())[:80]
+        if t not in out: out.append(t)
+    return [f'      heard: "{t}"' for t in out[:cap]]
+
+
+def spent(mp, place):
+    n = mp.spent.get(place, 0)
+    return f"{n} decision{'s' * (n != 1)} spent here" if n else "no decision made here yet"
+
+
+def places(mp, said=()):
     """'Places (measured ...)': every place visited, first visit first, with its ways out and where each led, a link marked back when it is the way the place was first
     entered (toward where you started), forward otherwise. The graph Map.trip walks for explore with a place."""
     if not mp.visits: return []
@@ -234,18 +251,18 @@ def places(mp):
         if a not in parent: parent[a] = prev
         prev = a
     short = lambda a: f'{a} "{", ".join(mp.named(a)) or mp.areas[a].label or (mp.areas[a].caption or "")[:30] or "no name"}"' + (f" ({mp.areas[a].kind})" if mp.areas[a].kind in ("indoors", "outdoors") else "")
-    lines = ['Places, how they connect and what is left to try in each (measured; {"do":"explore","place":"aN"} goes there and explores it; an edge is a side of a walkable cell never pressed, with ground beyond not seen yet):']
+    lines = ['Places, how they connect, what you heard and found in each and what is left to try (measured; {"do":"explore","place":"aN"} or a place name in quotes goes there and explores it; an edge is a side of a walkable cell never pressed, with ground beyond not seen yet):']
     for a in listed(mp):
         tos = list(dict.fromkeys(e.to_area for e in mp.exits(a) if e.to_area != a))
         links = [f"-> {t} " + ("back, the way you first came in" if t == parent.get(a) else "forward") for t in tos]
         tags = [*(["you started here"] if a == order[0] else []), *(["you are here"] if a == mp.area else [])]
         lines.append(f"  {short(a)}{' [' + ', '.join(tags) + ']' if tags else ''}: " + ("; ".join(links) if links else "no way out found yet")
-                     + ("; only known way out leads back" if links and all(t == parent.get(a) for t in tos) else "") + f". {left(mp, a)}")
-        lines += signposts(mp, a)
+                     + ("; only known way out leads back" if links and all(t == parent.get(a) for t in tos) else "") + f". {left(mp, a)}" + (f" {spent(mp, a)}." if len(mp.named(a)) < 2 else ""))
+        lines += signposts(mp, a, said) if len(mp.named(a)) > 1 else [*signposts(mp, a, said), *heard(mp, said, a)]
     return lines
 
 
-def signposts(mp, a):
+def signposts(mp, a, said=()):
     """One line for each name the signs of place `a` gave: where its sign stands, what it says and what is left to try in its part; then the places those signs lead to that were not found yet. Any of
     these names can be explored as a place."""
     out, names, count = [], mp.named(a), lambda n: f"{n} edge{'s' * (n != 1)} left to try"
@@ -256,17 +273,27 @@ def signposts(mp, a):
         away = " and ".join(f"{abs(v)} {w}" for v, w in ((y, "south" if y > 0 else "north"), (x, "east" if x > 0 else "west")) if v)
         text = " ".join(next(s["text"] for (at, _), s in mp.signs.items() if at == a and s["name"] == name).split())[:90]
         out.append(f'    "{name}"{" [you are in this part]" if name == here else ""}: its sign' + (f" ({away} of you)" if a == mp.area else "") + f' says "{text}"'
-                   + (f"; {count(len(mp.pool(a, name, edges=edges)))} in this part" if len(names) > 1 else "; how far it reaches is not known until a sign with another name is read"))
+                   + (f"; {count(len(mp.pool(a, name, edges=edges)))} in this part; {spent(mp, name)}" + _part(mp, a, name) if len(names) > 1 else "; how far it reaches is not known until a sign with another name is read"))
+        if len(names) > 1: out += heard(mp, said, a, name)
     for name, (at, road, known, side) in mp.unfound().items():
         if at == a: out.append(f'    "{name}": not found yet. The sign of {road} names it' + (f"; {known} is the other way, so it likely lies {side} of that sign" if side else "") + f'. {{"do":"explore","place":"{name}"}} heads for it.')
     return out
 
 
-def ways(mp):
+def _part(mp, a, name):
+    """'; written on the map: MART; 2 doors not gone through' for the part `name` of `a`."""
+    inside = lambda c: mp.region(a, c) == name
+    words = sorted({l for c, l, _ in mp.labelled(a) if inside(c)}); doors = [c for _, c in mp.unentered(a) if inside(c)] if a == mp.area else []
+    return (f"; written on the map: {', '.join(words)}" if words else "") + (f"; {len(doors)} door{'s' * (len(doors) != 1)} not gone through" if doors else "")
+
+
+def ways(mp, first=()):
     """'Ways on from here:', one action a line: places signs name that were not found yet, the sides of this place with untried edges, the other places that have some. Last in the state: the model picks from the
     list it reads last. On 49 logged moments where moving on was right it did 9 times with the things to check there, 46 with this (52 others, not used for choosing: 7 and 51)."""
     count = lambda n: f"{n} untried edge{'s' * (n != 1)}"
-    out = [f"explore {name}: a place you have not been to. The sign of {road} names it" + (f"; {known} is the other way, so it likely lies {side} of that sign." if side else ".") for name, (at, road, known, side) in mp.unfound().items() if at == mp.area]
+    doors, marks = mp.unentered() if mp.area else [], _marks(mp)
+    out = list(first) + ([f"explore: goes through the nearest door not gone through{(' (' + m + ')') if (m := marks.get(doors[0][1])) else ''}, then untried edges."] if doors else [])  # `first`: the open errands' ways (Intents.ways)
+    out += [f"explore {name}: a place you have not been to. The sign of {road} names it" + (f"; {known} is the other way, so it likely lies {side} of that sign." if side else ".") for name, (at, road, known, side) in mp.unfound().items() if at == mp.area]
     out += [f"explore {side}: {count(len(us))} ahead" for side, us in sorted(mp.leads(mp.area)["edges"].items(), key=lambda kv: -len(kv[1]))]
     out += [f"explore {a}: {count(n)} there" for a in listed(mp) if a != mp.area and (n := sum(map(len, mp.leads(a)["edges"].values()))) and mp.trip(a)]
     return ["Ways on from here:", *("  " + w for w in out)] if out else []
@@ -322,7 +349,32 @@ def next_to(mp):
     return "Next to you: " + ", ".join(say(m, d) for m, d in near) + "." if near else ""
 
 
-def to_check(mp, cap=4):
+def _marks(mp):
+    """{cell: mark} of the drawn map (Map.ascii's marks, reversed): what walk_to names."""
+    return {tuple(c): m for m, c in ((mp.shown or {}).get("marks") or {}).items()}
+
+
+def _beside(a, b):
+    """Two cells touch: one of the eight around the other, or up to two cells apart along a row."""
+    dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
+    return dx <= 1 and dy <= 1 or dy == 0 and dx <= 2
+
+
+def written_lines(mp, cap=4):
+    """'Written on the map here' (Map.labelled) and 'Doors not gone through here' (Map.unentered), each item with its mark on the drawn map, nearest first, up to `cap`
+    each. A door beside a written name says which. Only what has a mark on the drawn map is listed: the marks are what walk_to takes."""
+    marks, reach = _marks(mp), mp.reach(mp.area) if mp.area else {}
+    names = [(c, lab, marks[c], round(n)) for c, lab, _ in mp.labelled() if c in marks and (n := mp.steps_to(reach, c)) is not None][:cap]
+    out = []
+    if names: out.append("Written on the map here: " + ", ".join(f"{lab} ({m}, {n} step{'s' * (n != 1)} away)" for _, lab, m, n in names) + ".")
+    doors = [(c, round(n)) for n, c in mp.unentered() if c in marks][:cap]
+    if doors:
+        item = lambda c, n: f"{marks[c]} ({n} step{'s' * (n != 1)} away" + next((f", beside {m} {lab}" for x, lab, m, _ in names if _beside(x, c)), "") + ")"
+        out.append("Doors not gone through here: " + ", ".join(item(c, n) for c, n in doors) + ". walk_to the mark to go in.")
+    return out
+
+
+def to_check(mp, cap=8):  # 4 hid Oak behind the aides re-checked again and again (vb21_1)
     """The things of the drawn map nobody pressed A at, best first, one line a look (Map.to_try): what one like it did before, else what it looks like."""
     marks, rows, more = {tuple(c): m for m, c in mp.shown["marks"].items()}, {}, Counter()
     for _, steps, at, look, who in mp.to_try():
@@ -330,8 +382,10 @@ def to_check(mp, cap=4):
         key = who or look; more[key] += key in rows
         kind = "a person" if mp.track_kind.get(who, (None,))[0] == "person" else "standing apart from the ground"
         said = mp.known.words(look); said = said if who is None or "showed a text" in said else kind if "not known" in said or kind == "a person" else said
+        led, shut = mp.walked_into(look) if who is None and not mp.known.rows.get(look, {}).get("text") and mp.known.rows.get(look, {}).get("kind") in ("door or entrance", None, "", "other") else (0, 0)  # where walking is the test: a door, or not known, and A showed nothing yet
+        said += f"; walking into one like it: {f'led somewhere {led}x' if led else ''}{', ' if led and shut else ''}{f'bumped {shut}x' if shut else ''}" if led or shut else ""  # measured, beside the guess
         rows.setdefault(key, f"  {marks[at]} {(n := round(steps))} step{'s' * (n != 1)} away: {said}" + (f", last moved {h}" if (h := mp.heading.get(who)) else ""))
-    return ["Not checked yet here (exploring checks what it comes by; check with the mark goes to one on purpose; what one looks like is a guess):",
+    return ["Not found out yet here (exploring checks what it comes by; check with the mark goes to one on purpose; 'looks like' is only a guess until a check or a walk shows it):",
             *(r + (f"; {more[k]} more alike" if more[k] else "") for k, r in list(rows.items())[:cap])] if rows else []
 
 
@@ -386,6 +440,7 @@ def state(s):
     journal = [l[:200] for l in s.journal.lines(4 if world else 8)] if s.journal.entries else []  # 200 characters a line (room for what the game did); the shrink below keeps 3
     own = getattr(s, "own_goal", None)
     goal = [f"Your goal (you set it at decision {own[1]}): {own[0]}"] if own else [f"Goal: {s.goal[:150]}"]
+    if getattr(s, "intents", None) and (reminders := s.intents.lines(s)): goal = reminders  # the reminders the player set for itself stand in for the goal line (player/intents.py); the user's steering lines stay above
     steer = getattr(s, "steer", None) or []
     goal = (["Your user's instructions (follow them; they come before your goal and plans):", *(f"  - {t[:200]}" + (f" (new: added at decision {n})" if (n := getattr(s, "steer_since", {}).get(t, 1)) > 1 and s.step - n < 5 else "") for t in steer[:10])] if steer else []) + goal
     said = said_lines(s.texts)  # the game's own words, verbatim: nobody else turns them into a goal
@@ -396,7 +451,7 @@ def state(s):
     if skipped: repeats.append(f"{skipped[0]} was skipped {skipped[2]} times: {skipped[1]}")
     line, mapped = screen_line(s, k); last = []
     if world and mapped:
-        room = [s.map.ascii(now=s.step)]; untried, on = to_check(s.map), ways(s.map); room += [*(untried if on else []), *places(s.map), *working(s)]
+        room = [s.map.ascii(now=s.step), *written_lines(s.map)]; untried, on = to_check(s.map), ways(s.map, s.intents.ways(s) if hasattr(getattr(s, "intents", None), "ways") else ()); room += [*(untried if on else []), *places(s.map, getattr(s, "said", ())), *working(s)]
         ax, ay = s.map.shown["origin"]
         cells = {s.map._cell(c, r) for c in range(COLS) for r in range(ROWS)}  # the map numbers: cell minus origin
         def thing(t):  # the kind; a tracked sprite with none is an unnamed sprite

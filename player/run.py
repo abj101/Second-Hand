@@ -1,10 +1,13 @@
 """The runner: observe, decide, act, journal, one decision at a time, writing the files the live viewer reads.
   python -m player.run --state PATH | --boot --run NAME [--decisions N] [--model TAG] [--live] [--goal TEXT] [--game NAME] [--steer TEXT ...]
+  python -m player.run --from runs/NAME/checkpoint/000085 --run NEW [--decisions LAST]   (carry on a recorded run from one of its checkpoints, memory and all)
   python -m player.run --window TITLE [--boot] [--keys A=x,B=z] [--crop X,Y,W,H] [--input post|focus] [--mute] --run NAME   (a game in a desktop window, Windows)"""
 import argparse
 import difflib
+import gzip
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -17,10 +20,11 @@ from PIL import Image, ImageChops
 
 from agent.env_pyboy import PyBoyEnv, find_rom
 from agent.env_window import WindowEnv, parse_crop, parse_keys
-from agent.model import open_client, provider_of
+from agent.model import ModelCancelled, open_client, provider_of
 from agent.observer import wait_settled
 from player.history import History, fingerprint
-from player import act, card, decide, eyes as eyemod, teacher
+from player import act, card, decide, eyes as eyemod, keep, teacher
+from player.intents import Intents
 from player.journal import Journal
 from player.letters import CURSORS, TOKENS, Letters
 from player.looks import LookTable
@@ -33,6 +37,7 @@ from player.things import Things
 from player.watch import Watchers
 
 MODEL, GPU_LIMIT_MB, NONES = "gemma4:e4b-it-q4_K_M", 2048, 3  # NONES: invalid replies in a row that end the run
+BATTLE = card.BATTLE
 
 
 @dataclass
@@ -57,6 +62,7 @@ class Sensed:
     history: object = None  # player.history.History: the state each decision started from and what it did
     lead: dict = None  # the lead explore works on: {place, side, since}, kept until it has nothing untried left (the state shows it)
     menus: object = None  # player.menus.Menus: what each press did, learned passively and logged (menus.jsonl), not shown in the state
+    intents: object = None  # player.intents.Intents when --intents is on (None: off, the prompts are unchanged)
 
 
 def runs_dir(): return Path(os.getenv("AVATAR_RUNS", "runs"))
@@ -146,7 +152,8 @@ def _notice(s, model, n=6):
         view = s.map.close_up(at); s.map.asked_at.add((s.map.area, at)); ident = s.map.known.view(view)
         if ident in s.map.known.rows.get(look, {}).get("views", ()): continue  # an earlier run asked about this very place
         flat = len(set(view.crop((32, 32, 48, 48)).getdata())) == 1  # one flat colour is no thing
-        s.map.known.name(look, "ground or path" if flat else teacher.name_thing(model, view) or "other", ident)
+        kind, text = ("ground or path", "") if flat else teacher.name_thing(model, view)
+        s.map.known.name(look, kind or "other", ident, text)
 
 
 def _names(s, model):
@@ -226,16 +233,69 @@ def steering(folder, given=()):
     return [*given, *(l for l in lines if l and not l.startswith("#"))]
 
 
-def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", name="", game="", boot=False, steer=(), brief="", learned=None, things=None):
+PLAYER = "player.pkl"  # in a checkpoint folder beside pyboy.state: the whole player state (Sensed and the loop's own) after that decision
+
+
+class _Pickler(pickle.Pickler):
+    """Paths inside the run folder are kept relative, so a resumed run writes to its own folder."""
+    def __init__(self, file, folder): super().__init__(file); self.folder = Path(folder).resolve()
+    def persistent_id(self, obj):
+        if isinstance(obj, Path) and obj.resolve().is_relative_to(self.folder): return obj.resolve().relative_to(self.folder).as_posix()
+
+
+class _Unpickler(pickle.Unpickler):
+    def __init__(self, file, folder): super().__init__(file); self.folder = Path(folder)
+    def persistent_load(self, rel): return self.folder / rel
+
+
+def save_player(path, folder, s, loop):
+    """Write the player state (s without its env) and the loop's own variables to `path`."""
+    env, s.env = s.env, None
+    try:
+        with gzip.open(path, "wb", compresslevel=3) as f: _Pickler(f, folder).dump((s, loop))
+    finally: s.env = env
+
+
+def load_player(path, folder):
+    with gzip.open(path, "rb") as f: return _Unpickler(f, folder).load()
+
+
+def copy_run(checkpoint, folder):
+    """A new run folder holding the recorded run as it stood at `checkpoint` (runs/NAME/checkpoint/NNNNNN): its files, with step-keyed rows and frames after that decision dropped."""
+    checkpoint, folder = Path(checkpoint), Path(folder); src, n = checkpoint.parent.parent, int(checkpoint.name)
+    if folder.resolve() == src.resolve(): raise SystemExit("--from needs a new --run name: the recorded run is kept as it is")
+    if folder.exists(): shutil.rmtree(folder)
+    shutil.copytree(src, folder, ignore=shutil.ignore_patterns("checkpoint", "live-frame.bin", "softlock.json"))
+    for f in folder.rglob("*.jsonl"):
+        rows = f.read_text(encoding="utf-8").splitlines(keepends=True)
+        f.write_text("".join(r for r in rows if _step(r) <= n), encoding="utf-8")
+    for f in (folder / "frames").glob("*.png"):
+        if f.stem[:6].isdigit() and int(f.stem[:6]) > n: f.unlink()
+
+
+def _step(row):
+    try: d = json.loads(row)
+    except ValueError: return 0
+    return d.get("step", 0) if isinstance(d, dict) and isinstance(d.get("step", 0), int) else 0
+
+
+def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", name="", game="", boot=False, steer=(), brief="", learned=None, things=None, intents=False, resume=None):
     """One brain: each decision the model gets the plain screen and the measured state (card.state) and replies with a list of actions (decide.act_list), run in order by act.run_actions.
     `progress` prefixes the per-decision progress line on stderr. `name`: who the player is, given at start; without it the name typed at name entry is loaded from memory/self.json.
     `boot`: the game started from power-on, so the first field typed is the player's own name; a run started mid-game may first type a nickname, and learns the name only from the game.
-    `learned`: the shared file of learned menu ways (menus.Menus), read at start and saved every 10 decisions and at the end; `things`: the same for what each look turned out to be (things.Things)."""
+    `learned`: the shared file of learned menu ways (menus.Menus), read at start and saved every 10 decisions and at the end; `things`: the same for what each look turned out to be (things.Things).
+    `intents`: keep the reminders the player sets for itself (player/intents.py): checked each decision, shown in place of the goal line, written under memory/.
+    `resume`: a checkpoint folder holding player.pkl: carry on from the decision after it, with the state the player had then; `decisions` is the last decision number.
+    Whenever on_decision has made the folder checkpoint/NNNNNN for this decision, the player state is saved there too."""
     folder = Path(folder); mem = folder / "memory"; (folder / "frames").mkdir(parents=True, exist_ok=True); mem.mkdir(exist_ok=True)
     looks = LookTable(folder / "looks.jsonl", folder.name); records = Records(mem, looks); wrote = 0
     eye = eyemod.Eyes(folder)
     s = Sensed(env, Senses(), None, Map(mem, looks, eye), looks, Letters(folder / "letters.jsonl"), Journal(mem / "journal.jsonl"), {}, [], goal, 0, watch=Watchers(folder, folder.name), records=records, eyes=eye, history=History(), menus=Menus(folder / "menus.jsonl", learned))
-    s.map.known = Things(things)
+    s.map.known = Things(things); s.intents = Intents(mem) if intents else None
+    first = 1
+    if resume:
+        s, (heard, late, last, since, wrote, first) = load_player(Path(resume) / PLAYER, folder); first += 1
+        s.env, records, eye = env, s.records, s.eyes
     if name: write_name(mem, name, "start")
     named(s, name or read_name(mem)[0])
     env.listen(s.senses.listen); s.senses.listen(env.screenshot(), 0)
@@ -250,9 +310,9 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
     def logged(key, *a, **k): pressed.append(key); return press(key, *a, **k)
     env.press = logged
     out, nones, stop = {"decisions": 0, "stop": "decisions", "name": ""}, 0, None
-    heard, late, last, since = set(), None, None, {}  # texts read before (letters only); late: (journal entry, snapshot at its end) still waiting for the observation its action led to
+    if not resume: heard, late, last, since = set(), None, None, {}  # texts read before (letters only); late: (journal entry, snapshot at its end) still waiting for the observation its action led to
     try:
-        for n in range(1, decisions + 1):
+        for n in range(first, decisions + 1):
             s.step, model.step, calls, pressed[:] = n, n, getattr(model, "seq", 0), []
             s.refused_now = False
             seen = (sum(len(a.cells) for a in s.map.areas.values()), len(s.texts))
@@ -270,13 +330,15 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
             for t in s.steer: since.setdefault(t, n)  # when each instruction first showed: one added while running is marked new
             s.steer_since = since
             s.history.see(n, *fingerprint(s, card.kind(s)))
+            if s.intents: s.intents.tick(s)  # before the state: a reminder whose condition holds is due now
             text = card.state(s)
             s.frame.save(folder / "frames" / f"{n:06d}.png")
-            d = decide.act_list(model, text, [s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST)], game=game, brief=brief, **card.offer(s))  # the plain screen with the measured state, and what can be done on it
+            d = decide.act_list(model, text, [s.frame.convert("RGB").resize((s.frame.width * 3, s.frame.height * 3), Image.NEAREST)], game=game, brief=brief, **card.offer(s), ask_done=bool(s.intents and s.intents.showing_due(s)))  # the plain screen with the measured state, and what can be done on it
             if d is not None and not d.actions: d = None  # an empty list is no reply
             if d is not None and d.goal: s.own_goal = (d.goal, n)
             if d is not None and d.place_name and s.map.area in s.map.areas: s.map.areas[s.map.area].label = d.place_name
             row = {"step": n, "screen": card.kind(s), "place": (s.map.area and s.map.region()) or s.map.area, "tile": list(s.map.pos), "frame": f"frames/{n:06d}.png"}
+            if row["screen"] == "world" and row["place"]: s.map.spent[row["place"]] = s.map.spent.get(row["place"], 0) + 1  # decisions made in each place (a part a sign names, or an area): where time went
             late = None; wake = None; actions = []
             note = d.note if d else ""
 
@@ -311,24 +373,37 @@ def play(env, model, folder, *, goal, decisions, on_decision=None, progress="", 
                     if (m := GIVEN.search(" ".join(t.split()))) and m.group(1) != getattr(s, "name", ""): write_name(mem, m.group(1), "game"); named(s, m.group(1))
                 act.save_said(s)
                 _teach(s, model)
+                if s.intents: s.intents.handle(n, d.reminder)  # the reply's answer about the due reminder: "done" closes it
                 row.update(choice={"verb": d.actions[0]["do"], "target": None, "why": note, "text": "; ".join(t for t, _, _ in res)}, outcome={"effects": wake.effects, "wake": wake.kind}, actions=actions)
             records.hear(s)
+            if s.intents and not getattr(s, "battle", False):  # each conversation record of this decision: an errand for later, or a note about a place (player/keep.py)
+                here = ((s.map.region() or s.map.areas[s.map.area].name) if s.map.area in s.map.areas else "") or ""  # no place yet before the first map
+                for rec in (r for r in s.said if r.get("at") == n and not BATTLE.search(r["text"])):
+                    try:
+                        k = keep.ask_keep(model, rec, here)
+                        if k and k["kind"] == "errand": s.intents.add(k["when"], k["on"], k["then"], k["line"], "game", n, s, until=k["until"])
+                        elif k: s.intents.note(k["on"], k["then"], k["line"], n, s)
+                    except ModelCancelled: raise
+                    except Exception as error: print(f"keep call skipped at decision {n}: {error}", file=sys.stderr, flush=True)  # a reminder is never worth stopping the run
             then = act.then(s, wake, area0) if d else "moved on"  # the outcome of the list this decision carried out
             for rec in s.said:
                 if rec.get("at") == n and not rec.get("then"): rec["then"] = then
             if s.said: act.save_said(s)
             row.update(calls=getattr(model, "seq", 0) - calls, ms=round(d.ms) if d else 0)
+            if s.intents: row["intents"] = s.intents.summary()
             with (folder / "trace.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
             with (folder / "presses.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"step": n, "keys": list(pressed)}) + "\n")
             (mem / "notebook.json").write_text(json.dumps({"goal": s.own_goal[0] if s.own_goal else s.goal, "focus": row["choice"]["text"], "notes": s.journal.lines(6)}, ensure_ascii=False), encoding="utf-8")
             with (mem / "texts.jsonl").open("a", encoding="utf-8") as f: f.writelines(json.dumps({"step": n, "text": x}, ensure_ascii=False) + "\n" for x in s.texts[wrote:])
             wrote = len(s.texts); s.map.save(); records.save()
+            if s.intents: s.intents.save()
             s.eyes.relearn(n)  # every 300 new labels, between two decisions
             out["decisions"] = n
             if n % 10 == 0: s.menus.save(); s.map.known.save()
             print(f"progress {progress}decision {n}/{decisions} ({100 * n // decisions}%)", file=sys.stderr, flush=True)
             if stop: out["stop"] = stop; break
             if on_decision and on_decision(n, row): out["stop"] = "stopped by on_decision"; break
+            if (mark := folder / "checkpoint" / f"{n:06d}").is_dir(): save_player(mark / PLAYER, folder, s, (heard, late, last, since, wrote, n))
     finally:
         env.press = press
         s.menus.save(); s.map.known.save()
@@ -365,6 +440,7 @@ def main(argv=None, on_decision=None):
     ap = argparse.ArgumentParser()
     where = ap.add_mutually_exclusive_group()
     where.add_argument("--state", type=Path); where.add_argument("--boot", action="store_true")
+    where.add_argument("--from", dest="resume", type=Path, help="a checkpoint folder of a recorded run (runs/NAME/checkpoint/NNNNNN): carry on from there, memory and all, in the new --run folder; --decisions is then the last decision number")
     ap.add_argument("--window", help="play the game in the desktop window whose title contains this text, instead of a ROM in PyBoy")
     ap.add_argument("--keys", default="", type=parse_keys, help="with --window: the window's key for each pad button, e.g. A=x,B=z,START=enter (default: mGBA's map)")
     ap.add_argument("--input", choices=("post", "focus"), default="post", help="with --window: post keys to the window in the background (default), or type them as a real keyboard into the focused window, for games that ignore posted keys")
@@ -376,23 +452,27 @@ def main(argv=None, on_decision=None):
     ap.add_argument("--steer", action="append", default=[], help="an instruction the agent must follow (repeatable); more can be added while it runs, one per line, in <run>/steer.txt")
     ap.add_argument("--instructions", type=Path, help="a text file briefing the agent for the whole run (what you want, facts, what each control does); copied to <run>/instruction.txt, in the system prompt")
     ap.add_argument("--game", default="", help="the game's name; the model is told it and may use what it knows about the game")
+    ap.add_argument("--intents", action="store_true", help="keep the reminders the player sets for itself (when you arrive, when a thing is in sight, when health is low), checked by code and shown in place of the goal line")
     a = ap.parse_args(argv)
     if a.window and (a.state or a.live): ap.error("--window plays the window as it is: no --state or --live")
-    if not (a.window or a.state or a.boot): ap.error("one of --state, --boot or --window is required")
+    if a.window and a.resume: ap.error("--window plays the window as it is: no --from")
+    if not (a.window or a.state or a.boot or a.resume): ap.error("one of --state, --boot, --from or --window is required")
+    if a.resume and not (a.resume / PLAYER).exists(): ap.error(f"{a.resume} has no {PLAYER}: only checkpoints saved since resume was added carry the player state")
     used = 0 if provider_of(a.model) else gpu_used_mb()  # a hosted API needs no local GPU
     if used > GPU_LIMIT_MB:
         print(f"refusing to start: {used} MB of GPU memory is already in use (limit {GPU_LIMIT_MB} MB); another model session may be running", file=sys.stderr)
         return 2
     folder = runs_dir() / a.run
     learned = runs_dir() / "menus" / f"{'_'.join(re.findall(r'[a-z0-9]+', a.game.lower())) or 'game'}.json"  # the menu ways learned for this game, shared by its runs
+    if a.resume: copy_run(a.resume, folder)
     if a.boot and folder.exists(): shutil.rmtree(folder)  # a fresh game starts with empty memory: no journal, map, notes or name from an earlier run of this name
     seed_stores(folder)
     if a.instructions: shutil.copy2(a.instructions, folder / INSTRUCTION)
     brief = (folder / INSTRUCTION).read_text(encoding="utf-8") if (folder / INSTRUCTION).exists() else ""  # a resumed run keeps its briefing
-    model, state = open_model(a.model, folder), str(a.state) if a.state else None
+    model, state = open_model(a.model, folder), str(a.state or (a.resume and a.resume / "pyboy.state") or "") or None
     def work(env):
         if a.boot: _boot(env)
-        result = play(env, model, folder, goal=a.goal, decisions=a.decisions, game=a.game, boot=a.boot, steer=a.steer, brief=brief, learned=learned, things=learned.parent.parent / "things" / learned.name, on_decision=on_decision and (lambda n, row: on_decision(env, folder, n, row)))
+        result = play(env, model, folder, goal=a.goal, decisions=a.decisions, game=a.game, boot=a.boot, steer=a.steer, brief=brief, learned=learned, things=learned.parent.parent / "things" / learned.name, intents=a.intents, on_decision=on_decision and (lambda n, row: on_decision(env, folder, n, row)), resume=a.resume)
         print(json.dumps(result), flush=True)
         return result
     if a.live:

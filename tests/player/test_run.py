@@ -233,13 +233,13 @@ class KindModel:
         return SimpleNamespace(data={"items": [{"cell": c, "kind": "object"} for c in user.split("Cells: ")[1].split(". Kind")[0].split("; ")]}, text="")
 
 
-def free_play(monkeypatch, tmp_path, actions, name, decisions=1, goal="", place_name=""):
+def free_play(monkeypatch, tmp_path, actions, name, decisions=1, goal="", place_name="", intents=False):
     """play() on the scripted world, the model's list fixed by the test."""
     env = fake(monkeypatch)
     monkeypatch.setattr(run.card, "state", lambda s, seen=False: (s.map.ascii(now=s.step), "STATE")[1], raising=False)  # draws the map, as card.state does
-    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="", brief="", **offer: SimpleNamespace(actions=actions, note="plan", ms=5.0, goal=goal, place_name=place_name), raising=False)
+    monkeypatch.setattr(run.decide, "act_list", lambda model, text, images=(), game="", brief="", **offer: SimpleNamespace(actions=actions, note="plan", ms=5.0, goal=goal, place_name=place_name, reminder=None), raising=False)
     model = StubModel([reply(caption="a room")]); model.step = 0
-    run.play(env, model, tmp_path / name, goal="g", decisions=decisions)
+    run.play(env, model, tmp_path / name, goal="g", decisions=decisions, intents=intents)
     return tmp_path / name
 
 
@@ -289,3 +289,71 @@ def test_said_lines_drop_scrolled_rows():
     boxes = ["OAK: It's unsafe!\nWild POKéMON live", "Wild POKéMON live\nin tall grass!", "Here are 3\nPOKéMON!"]
     assert said_lines(boxes) == ["OAK: It's unsafe! Wild POKéMON live in tall grass! Here are 3 POKéMON!"]
     assert said_lines(["a" * 60, "b" * 60], n=1) == ["b" * 60]
+
+
+def test_intents_on_writes_the_reminder_files_and_the_trace_count_and_off_writes_neither(tmp_path, monkeypatch):
+    on = free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}], "on", intents=True)
+    assert json.loads((on / "memory" / "intents.json").read_text(encoding="utf-8")) == {"open": [], "notes": []}
+    assert json.loads((on / "trace.jsonl").read_text(encoding="utf-8").splitlines()[0])["intents"] == {"open": 0, "due": 0}
+    off = free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}], "off")
+    assert not (off / "memory" / "intents.json").exists() and "intents" not in json.loads((off / "trace.jsonl").read_text(encoding="utf-8").splitlines()[0])
+
+
+def texts_on_read(monkeypatch, line="GO TO THE SEED SHOP."):
+    """Every decision hears one conversation of this decision, so the keep call runs on it."""
+    def hear(self, s): s.texts.append(line); s.said.append({"at": s.step, "text": line, "speaker": "OAK", "opened_by": "facing", "faced": "person", "area": s.map.area})
+    monkeypatch.setattr(run.Records, "hear", hear)
+
+
+def test_a_keep_call_that_fails_does_not_stop_the_run_but_a_cancel_does(tmp_path, monkeypatch):
+    from agent.model import ModelCancelled
+    texts_on_read(monkeypatch)
+    asked = []
+    def keep_fails(model, rec, here): asked.append((rec["text"], here)); raise RuntimeError("model down")
+    monkeypatch.setattr(run.keep, "ask_keep", keep_fails)
+    folder = free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}], "kf", intents=True)
+    assert asked[0][0] == "GO TO THE SEED SHOP." and json.loads((folder / "trace.jsonl").read_text(encoding="utf-8").splitlines()[0])["intents"] == {"open": 0, "due": 0}
+    monkeypatch.setattr(run.keep, "ask_keep", lambda *a, **k: (_ for _ in ()).throw(ModelCancelled("stop")))
+    with pytest.raises(ModelCancelled): free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}], "kc", intents=True)
+
+
+def test_a_keep_reminder_is_added_as_a_game_intent_when_the_text_is_new(tmp_path, monkeypatch):
+    texts_on_read(monkeypatch)
+    added = []
+    monkeypatch.setattr(run.keep, "ask_keep", lambda model, rec, here: {"kind": "errand", "when": "arrive", "on": "SEED SHOP", "then": "buy a ball", "until": {"when": "see", "on": "CLERK"}, "line": rec["text"]})
+    monkeypatch.setattr(run.Intents, "add", lambda self, when, on, then, line, source, step, s, until=None: added.append((when, on, then, line, source, step, until)))
+    free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}], "kk", intents=True)
+    assert added == [("arrive", "SEED SHOP", "buy a ball", "GO TO THE SEED SHOP.", "game", 1, {"when": "see", "on": "CLERK"})]
+
+def test_a_note_about_a_place_said_this_decision_adds_a_place_note(tmp_path, monkeypatch):
+    texts_on_read(monkeypatch, "My cousin runs the BOAT SHOP in PORT GREY.")
+    noted = []
+    monkeypatch.setattr(run.keep, "ask_keep", lambda model, rec, here: {"kind": "note", "on": "PORT GREY", "then": "has the BOAT SHOP", "line": rec["text"]})
+    monkeypatch.setattr(run.Intents, "note", lambda self, on, then, line, step, s: noted.append((on, then, line, step)))
+    free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}], "kn", intents=True)
+    assert noted == [("PORT GREY", "has the BOAT SHOP", "My cousin runs the BOAT SHOP in PORT GREY.", 1)]
+
+
+def test_the_keep_call_runs_before_any_place_is_known(tmp_path, monkeypatch):
+    """Text read before the first map (a fresh start on a box): 'here' is empty, nothing breaks."""
+    def hear(self, s): s.texts.append("GO TO THE SEED SHOP."); s.said.append({"at": s.step, "text": "GO TO THE SEED SHOP.", "speaker": "", "opened_by": "facing", "faced": "", "area": None}); s.map.area = None
+    monkeypatch.setattr(run.Records, "hear", hear)
+    asked = []
+    monkeypatch.setattr(run.keep, "ask_keep", lambda model, rec, here: asked.append(here))
+    free_play(monkeypatch, tmp_path, [{"do": "step", "dir": "UP", "n": 1}], "nomap", intents=True)
+    assert asked == [""]
+
+
+def test_a_resumed_run_copies_the_recorded_run_as_it_stood_at_the_checkpoint_and_its_paths_point_at_the_new_folder(tmp_path):
+    src = tmp_path / "a"; (src / "checkpoint" / "000005").mkdir(parents=True); (src / "frames").mkdir(); (src / "memory").mkdir()
+    (src / "trace.jsonl").write_text("".join(json.dumps({"step": n}) + "\n" for n in range(1, 9)) + "not json\n", encoding="utf-8")
+    (src / "memory" / "looks.jsonl").write_text('{"look": "x"}\n', encoding="utf-8")
+    for n in (5, 6): (src / "frames" / f"{n:06d}.png").write_bytes(b"")
+    run.save_player(src / "checkpoint" / "000005" / run.PLAYER, src, SimpleNamespace(env="emulator", where=src / "memory" / "map.json", shared=tmp_path / "menus.json"), (5,))
+    run.copy_run(src / "checkpoint" / "000005", tmp_path / "b")
+    b = tmp_path / "b"
+    assert [json.loads(l)["step"] for l in (b / "trace.jsonl").read_text().splitlines()[:-1]] == [1, 2, 3, 4, 5] and (b / "memory" / "looks.jsonl").exists()
+    assert [f.name for f in (b / "frames").iterdir()] == ["000005.png"] and not (b / "checkpoint").exists()
+    s, loop = run.load_player(src / "checkpoint" / "000005" / run.PLAYER, b)
+    assert s.env is None and s.where == b / "memory" / "map.json" and s.shared == tmp_path / "menus.json" and loop == (5,)
+    with pytest.raises(SystemExit): run.copy_run(src / "checkpoint" / "000005", src)

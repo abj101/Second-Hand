@@ -19,6 +19,7 @@ from player.watch import LOW, health
 
 # calibration knobs, tuned on the bench: unknown looks that wake, presses without a new cell, texts remembered, text presses, walk presses.
 UNKNOWN, NO_PROGRESS, SEEN_TEXTS, ADVANCE, WALK, BATCH = 6, 8, 20, 30, 30, 100  # BATCH: untried edges one explore pressed at most (fixm_s1: a room held 84 untried edges, the old cap of 20 ended every sweep before the cut-predicted stairs, which go last)
+DOORS = 3  # doors explore tries in one decision before it goes on to edges: a shut one costs one bump
 ROAM = 4  # cells around where exploring talked to somebody in which it talks to nobody else: one who turns or walks off and back looks like another (one man was asked 5 times)
 CHASE = 5  # tries to face a walking sprite and press A before it walks on
 TYPED = 3  # A presses on a text-entry screen when no text is given
@@ -38,7 +39,7 @@ class Wake:
 
 def _short(mp, area):
     """The area's name, else 'a2': Map.describe without its list of ways out."""
-    return re.sub(r", .*\)$", ")", mp.describe(area))
+    return re.sub(r", .*\)$", ")", mp.describe(area, mp.pos if area == mp.area else None))  # the part of the area the player stands in, when signs split it
 
 
 def _where(s, area, mpos, keys, status=""):
@@ -406,13 +407,14 @@ class _Act:
         return status
 
     def passing(self):
-        """(key, cell) of the nearest thing on screen that may have something new to say or give (Map.to_try: a sign, a person, an item, what one like it answered), tried once by exploring; else None.
+        """(key, cell) of the nearest thing on screen that may have something new to say or give (Map.to_try: a sign, a person, an item, what one like it answered, and what is not known
+        yet: a look is found out by trying it, not by how it looks), tried once by exploring; else None.
         Checking one by one was left to the decider: 37 of 80 decisions went to it in one run, and over half of 129 checks gave nothing."""
         mp = self.s.map; (x, y), near = mp.pos, []
         for rank, n, at, look, i in mp.to_try():
             key = i if i is not None else (mp.area, at)
             if i is not None and mp.known.rows.get(look, {}).get("kind") != KINDS[2] and any(a == mp.area and abs(c[0] - at[0]) + abs(c[1] - at[1]) <= ROAM for a, c in mp.talked): continue  # likely the one talked to before
-            if (rank < 2 or i is None and mp.known.readable(look)) and abs(at[0] - x) <= PLAYER[0] and abs(at[1] - y) <= PLAYER[1] and n <= COLS and key not in mp.gave_up: near.append((n, key, at))
+            if (rank <= 2 or i is None and mp.known.readable(look)) and abs(at[0] - x) <= PLAYER[0] and abs(at[1] - y) <= PLAYER[1] and n <= COLS and key not in mp.gave_up: near.append((n, key, at))
         return min(near, key=lambda t: t[0])[1:] if near else None
 
     def sweep(self, pick, front=False):
@@ -442,8 +444,15 @@ class _Act:
     def explore(self, t):
         """Untried edges, by lead: the place asked (else this place when it has some, else the nearest place with some, by Map.trip), only the side asked if
         one was. A name from a sign is worked on as the part of the area it names, or, when it was only read on a sign, toward where it likely lies (Map.pool).
-        The lead is kept in s.lead for the state. With nothing untried anywhere: this room's rim, as before."""
-        mp, side = self.s.map, t.get("side"); home, name = mp.target(t["place"]) if t.get("place") else (None, None); asked = name or home
+        The lead is kept in s.lead for the state. With nothing untried anywhere: this room's rim, as before.
+        No place and no side asked: this place first, interest first: the things it passes by (checked as the sweep checks them), then the nearest door not gone through (`enter`),
+        and only then its untried edges. A door that did not open is one bump: up to DOORS of them in one decision (vb5_1 spent a whole decision on each)."""
+        mp, side = self.s.map, t.get("side"); home, name = mp.target(t["place"]) if t.get("place") else (None, None); asked = name or home; home0 = mp.area
+        if not t.get("place") and side is None:
+            if self.passing(): return self.sweep(lambda: None)  # the things checked in passing; nothing to pick, so the decider chooses again after them
+            for _, door in mp.unentered()[:DOORS]:  # a door that did not open costs one bump: the next one in the same decision
+                if (status := self.enter(door)) != "done" or mp.area != home0 or kind(self.s) != "world" or self.new_text: return status
+            if self.info.startswith("door"): self.info += "; then untried edges"
         has = lambda a: any(side in (None, SIDE[d]) for _, _, d in mp.pool(a, name if a == home else None, start=mp.last_pos(a)))
         place = home or (mp.area if has(mp.area) or self.passing() else min((a for a in mp.areas if a != mp.area and (trip := mp.trip(a)) and has(a)), key=lambda a: mp.trip(a)[0], default=None))
         if place is None and mp.rim(): return self.sweep(lambda: (mp.rim() or [None])[0])  # nothing unknown left anywhere: the room's edge, odd-looking cells first
@@ -458,8 +467,25 @@ class _Act:
             return "done"
         old = self.s.lead or {}
         self.s.lead = {"place": place, "side": side, "since": old["since"] if (old.get("place"), old.get("side"), old.get("name")) == (place, side, name) else self.s.step, "name": name}
-        if place != mp.area and (status := self.travel(card.Dest("place", place))) != "arrived": return status
+        if place != mp.area:  # another place: a place asked for is reached and the decider sees it (vb12_1 walked into Oak's lab and straight out over its edges); one explore chose goes on to its edges
+            if (status := self.travel(card.Dest("place", place))) != "arrived" or home: self.info = self.info or (f"arrived in {place}" if status == "arrived" else ""); return status
         return self.sweep(lambda: next((u for u in mp.pool(mp.area, name) if side in (None, SIDE[u[2]])), None))
+
+    def enter(self, cell):
+        """Walk to the door `cell` (Map.unentered) from its nearest reachable neighbour, step onto it, then keep pressing that way until a cut (a new place) or a bump.
+        A door that did not cut is kept in `Map.no_door`, so explore does not come back to it; `info` says which."""
+        mp, area = self.s.map, self.s.map.area; reach = mp.reach(area)
+        x0, y0 = (mp.shown or {}).get("origin", (0, 0))
+        mark = next((m for m, c in ((mp.shown or {}).get("marks") or {}).items() if tuple(c) == tuple(cell)), f"({cell[0] - x0},{cell[1] - y0})")
+        sides = [(d, (cell[0] - v[0], cell[1] - v[1])) for d, v in DELTA.items() if (cell[0] - v[0], cell[1] - v[1]) in reach]
+        if not sides: return "done"  # no side reachable from here: the door list was made before this decision's walks moved the player (vb25_1 crashed at 18)
+        d, stand = min(sides, key=lambda t: reach[t[1]])
+        status = self.go(stand)
+        if status != "arrived": return status
+        self.step(d, 9)
+        if mp.area != area: self.info = f"went in at {mark}"
+        else: mp.no_door.add((area, tuple(cell))); self.info = f"door {mark} did not open"
+        return "done"
 
     def step(self, d, n):
         """Up to `n` presses of `d`, stopping at a bump, a cut, a text or a menu. arrived: all n moved; stopped_short: some moved (`self.stepped` cells); else the press that stopped it."""

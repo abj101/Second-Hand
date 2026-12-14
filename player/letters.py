@@ -81,6 +81,8 @@ class Letters:
                 and (pad or 0 < n < len(ops) - 1 and ops[n - 1][0] == ops[n + 1][0] == "equal")  # warm: only between two stretches the table already reads
                 and not any(self.char(g) for g in glyphs[i1:i2]) for k in range(i2 - i1)
                 if pad or line[j1 + k] != " " or 0 < j1 + k < len(line) - 1 and " " not in (line[j1 + k - 1], line[j1 + k + 1])]  # a known glyph in a stretch = misread or misaligned: skip it; a blank only counts between two letters (box edges and padding look blank)
+        pins += [(glyphs[i1], line[j1:j2]) for n, (tag, i1, i2, j1, j2) in enumerate(ops) if tag == "replace" and i2 - i1 == 1 and j2 - j1 == 2
+                 and line[j1] in "'’" and 0 < n < len(ops) - 1 and not self.char(glyphs[i1])]  # one tile drawn as an apostrophe pair ('t, 's, 'l): one glyph, two characters
         known = {g: c for g, c in zip(glyphs, line) if self.char(g) == c}
         g2c, c2g = defaultdict(set), defaultdict(set)
         for g, c in pins + list(known.items()): g2c[g].add(c); c2g[c].add(g)

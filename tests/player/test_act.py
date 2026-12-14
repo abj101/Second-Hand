@@ -368,7 +368,7 @@ def test_a_step_through_an_exit_names_the_letter_and_whether_the_place_is_new_or
     class Mp:
         area, pos, anchor = "a2", (3, 4), {"a2": (0, 0)}
         shown = {"exits": {"B": SimpleNamespace(area="a1", to_area="a2")}}
-        def describe(self, area): return f"{area} (indoors, 1 way out known, no name read yet)"
+        def describe(self, area, pos=None): return f"{area} (indoors, 1 way out known, no name read yet)"
         def at(self): return "(3,4)"
     s = SimpleNamespace(map=Mp())
     s.map.visits = [(1, "a1"), (5, "a2")]
@@ -572,3 +572,25 @@ def test_a_menu_that_closes_with_a_blank_leaves_the_player_where_it_stood(tmp_pa
     after = view(); after.area_cut = True  # the scroll tracker counts from 0 again
     env = Script(s, [view("dialogue", pos=(3, 0)), after], ["event"]).patch(monkeypatch); act._Act(env, s).press("A"); s.map.see(after, 2)
     assert (s.map.area, s.map.pos, len(s.map.areas)) == ("a1", (3, 0), 1)
+
+
+def test_a_door_that_does_not_cut_is_remembered_and_a_door_that_cuts_is_gone_into(tmp_path, monkeypatch):
+    s = sensed(tmp_path); mp = s.map; door = (mp.pos[0] + 1, mp.pos[1]); mp.shown = {"marks": {"+1": door}}
+    a = act._Act(Script(s, [view()]), s)
+    monkeypatch.setattr(a, "go", lambda cell: "arrived"); monkeypatch.setattr(a, "step", lambda d, n: "blocked")
+    assert a.enter(door) == "done" and a.info == "door +1 did not open" and (mp.area, door) in mp.no_door
+    b = act._Act(Script(s, [view()]), s)
+    def cut(d, n): mp.area = "a9"; return "cut"  # the step went through the door: another place
+    monkeypatch.setattr(b, "go", lambda cell: "arrived"); monkeypatch.setattr(b, "step", cut)
+    assert b.enter(door) == "done" and b.info == "went in at +1"
+
+
+def test_explore_with_no_place_asked_goes_for_a_door_before_an_edge(tmp_path, monkeypatch):
+    s = sensed(tmp_path); mp = s.map; did = []
+    monkeypatch.setattr(mp, "unentered", lambda area=None: [(2, (1, 1))])
+    a = act._Act(Script(s, [view()]), s)
+    monkeypatch.setattr(a, "passing", lambda: None)
+    monkeypatch.setattr(a, "enter", lambda cell: did.append(("door", cell)) or "done")
+    monkeypatch.setattr(a, "sweep", lambda pick, front=False: did.append(("sweep", None)) or "done")
+    a.explore({})
+    assert did == [("door", (1, 1)), ("sweep", None)]  # the door did not take it anywhere: the edges in the same decision

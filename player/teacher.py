@@ -39,15 +39,17 @@ def which(model, frame, question):
 
 
 def name_thing(model, view, zoom=8):
-    """The kind (things.KINDS) of the thing in the middle cell of `view`, a close-up of it and the two cells around it (Map.close_up); "" without a valid answer. The close-up and the description asked
-    for first carry the answer: on 34 areas no run had visited, a sign was named one 14 of 31 times this way and 4 of 32 from the whole screen with the sign boxed."""
+    """(kind, text) of the thing in the middle cell of `view`, a close-up of it and the two cells around it (Map.close_up); ("", "") without a valid kind. `text`: the letters written in that tile,
+    kept only with 2 or more letters, else "". The close-up and the description asked for first carry the answer: on 34 areas no run had visited, a sign was named one 14 of 31 times this way and 4 of 32 from the whole screen with the sign boxed."""
     a, b = (view.width // 2 - 8) * zoom, (view.width // 2 + 8) * zoom
     view = view.convert("RGB").resize((view.width * zoom, view.height * zoom), Image.NEAREST)
     ImageDraw.Draw(view).rectangle([a - 4, a - 4, b + 3, b + 3], outline=(255, 0, 0), width=4)
-    data = _ask(model, "name_thing", "Answer about this picture.", "This is a close-up from a top-down video game; each thing is a small square tile. Look only at the tile inside the red box. looks: describe the shapes drawn in that tile in a few words. kind: what the thing is.",
-                [view], {"type": "object", "required": ["looks", "kind"], "properties": {"looks": {"type": "string"}, "kind": {"enum": list(KINDS)}}}, max_tokens=READ_TOKENS)
+    data = _ask(model, "name_thing", "Answer about this picture.", "This is a close-up from a top-down video game; each thing is a small square tile. Look only at the tile inside the red box. looks: describe the shapes drawn in that tile in a few words. kind: what the thing is. text: any letters or word written in that tile, exactly as written, or an empty string when there are none.",
+                [view], {"type": "object", "required": ["looks", "kind", "text"], "properties": {"looks": {"type": "string"}, "kind": {"enum": list(KINDS)}, "text": {"type": "string"}}}, max_tokens=READ_TOKENS)
     kind = data.get("kind") if data else None
-    return kind if kind in KINDS else ""
+    if kind not in KINDS: return "", ""
+    text = data.get("text").strip() if isinstance(data.get("text"), str) else ""
+    return kind, (text if sum(c.isalpha() for c in text) >= 2 else "")
 
 
 def names_in(model, text):

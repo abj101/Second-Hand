@@ -112,7 +112,11 @@ class LookTable(Looks):
         """(kind, source) of the newest kind row for `look`: a measured or game one (guessed kinds in old stores are never taken). `teacher`: only the `kind:...` rows, not the bare
         wall/floor fact rows that walking and bumping wrote (those are blocked and moved counts under another name)."""
         rows = [r for r in self.kinds.get(look, []) if r["label"].startswith("kind:")] if teacher else self.kinds.get(look, [])
-        return (rows[-1]["label"].removeprefix("kind:"), rows[-1].get("source", "measured")) if rows else None
+        if not rows: return None
+        if rows[-1]["label"] in ("wall", "floor"):  # the fact rows vote: a stray last row (somebody stood there once) flips nothing, and a tie is a look that comes and goes,
+            n = Counter(r["label"] for r in rows if r["label"] in ("wall", "floor"))  # a person who stood on a cell then left (vb23_1: Oak's look 2 wall, 2 floor, so never offered)
+            return None if n["wall"] == n["floor"] else (n.most_common(1)[0][0], "measured")
+        return rows[-1]["label"].removeprefix("kind:"), rows[-1].get("source", "measured")
 
 
     def tested(self, look):
