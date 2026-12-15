@@ -1,6 +1,26 @@
-# Second Hand spec (v0.5, 2026-12-11)
+# Second Hand spec (v0.6, 2026-12-14)
 
 This describes the system as it is built today, its progress (§11), how well its state works (§12) and what is still missing (§13). Earlier designs are in git history.
+
+## 0. Start here
+
+**Where it is (2026-12-14).** From power-on, gemma4 e4b (local) takes the starter at about decision 22 and reaches Viridian City (M2) at 33–102. It takes Oak's Parcel in almost every run, and delivered it (M3) from boot once, in `vb26_1` at decision 129. Three more deliveries came from runs resumed at a checkpoint. No run has a badge. Finishing the game is far off: M3 is about the first hour of play.
+
+**Run, score, resume.** These are the flags the `vb*` evaluation runs used:
+
+```bash
+python scripts/run_agent.py --boot --run NAME --decisions 200 --game "Pokemon Red" --intents   # scored run from power-on (needs Rom/ and Ollama gemma4:e4b-it-q4_K_M)
+python scripts/run_agent.py --from runs/NAME/checkpoint/000110 --run NAME_r1 --decisions 150 --game "Pokemon Red" --intents   # carry on from decision 110, memory and all
+python scripts/score_run.py NAME [NAME ...]   # milestones (RAM truth), then what the decisions went to (§9)
+python -m pytest                              # hermetic suite, about 10 s
+```
+
+`--game` names the shared stores (`runs/things/`, `runs/menus/`): "Pokemon Red" uses `pokemon_red.json`, the current one. "Pokémon Red" spells a different, older store, `pok_mon_red.json`.
+
+**Where the evidence is.**
+- **Per run:** `runs/NAME/`. `trace.jsonl` has one row per decision, `calls.jsonl` every prompt and reply, `truth.jsonl` the RAM truth, and `memory/intents.log.jsonl` each reminder event (§8).
+- **Offline replays of logged prompts:** `plans/exp/` in the private experiments repo. E10 and E11 are cited below.
+- **What blocks progress now:** §13, each gap with its run and decision numbers. Read it before choosing what to build.
 
 ## 1. Goal
 
@@ -38,6 +58,8 @@ A harness that lets a multimodal model play a video game from the screen alone, 
 | `player/teacher.py` | One-question model calls: read text, fill a blank, label a layout, name a thing, list the names in a text |
 | `player/things.py` | What each thing turned out to be: the model's guess at its kind and what pressing A at it did, shared between runs |
 | `player/signs.py` | Names from signs: what a sign names, and which part of a place each name covers |
+| `player/keep.py` | The `keep` call: one conversation line in; an errand for later, a note about a place, or nothing out |
+| `player/intents.py` | Reminders (`--intents`): errands from `keep`, made due by code (arrive at a place, somebody in sight, low health), shown in place of the goal line, closed by the model's answer or a measured `until` |
 | `player/corpus.py` | Offline replay of recorded runs (scoring only, reads RAM) |
 | `agent/env_pyboy.py`, `env_window.py` | Game environments: PyBoy (in-process, or out-of-process for `--live`) and a desktop window |
 | `agent/model.py` | Model clients: Ollama plus OpenAI-compatible hosted providers, reply cache, `calls.jsonl` |
@@ -46,7 +68,7 @@ A harness that lets a multimodal model play a video game from the screen alone, 
 | `scripts/run_agent.py` | `player.run` plus RAM truth per decision and a savestate every 5 decisions |
 | `scripts/watch_run.py` | Live viewer (http://127.0.0.1:8765), with a steer box that writes to the run's `steer.txt` |
 | `scripts/truth_pokered.py` | Pokémon Red RAM reader (evaluator only) |
-| `scripts/score_run.py` | Milestone table per run, from `truth.jsonl` |
+| `scripts/score_run.py` | Milestone table per run, from `truth.jsonl`, and a behaviour table from the run's own logs (§9) |
 
 ## 4. Environment contract
 
@@ -68,7 +90,7 @@ Each decision `n`:
 4. **State.** `card.state(s)` builds the text the model reads (§7). The frame is saved to `frames/NNNNNN.png`.
 5. **Decide.** `decide.act_list` sends the system prompt, the state and the screen scaled 3x. The reply is `{note, actions[1..5], goal?, place_name?}`. A malformed reply gets one retry that names the problem. Three decisions in a row with no valid reply end the run.
 6. **Act.** `act.run_actions` runs the list in order and journals each action as it runs. The list stops at the first wake that changes the situation: a wake not in `ON_LIST`, or a change of area or screen kind. An action that cannot run (off the map, no such row, wrong screen) is skipped unpressed, along with the rest of the list. Its reason goes on the journal line the next state shows.
-7. **Learn.** Store the name typed at name entry, or the one the game says ("So your name is RED!"), in `memory/self.json`. Teach unknown glyphs with one teacher call. Write `goal` to the actor's own goal, and `place_name` to the area label.
+7. **Learn.** Store the name typed at name entry, or the one the game says ("So your name is RED!"), in `memory/self.json`. Teach unknown glyphs with one teacher call. Write `goal` to the actor's own goal, and `place_name` to the area label. Both fields are optional, and gemma4 fills neither: 0 of 1,480 decide replies in `long_13`, `vb20_1`..`vb24_1`, `vb25_r1` and `vb26_1` (§13). With `--intents`, each new conversation line goes to one `keep` call. An errand it returns becomes a reminder. The reply's `reminder` answer about a due reminder is handled here too: "carried out" closes it.
 8. **Write.** Append the decision to `trace.jsonl` and `presses.jsonl`, the game's texts to `memory/texts.jsonl`, and the notebook. Save the map and records. Every 300 new walk labels, retrain the eyes net.
 
 ### Actions (named, per screen)
@@ -117,6 +139,7 @@ An action the screen does not offer is not run and the journal says "not on this
 | `name_thing` | Each look worth a press, from at most 2 places ever, at most 6 per decision: a close-up of it and the two cells around it, described first and then named | `run._notice`, `teacher.name_thing` |
 | `names_in` | Each text a fixed thing showed, once, without a picture: the proper names in it | `run._names`, `teacher.names_in` |
 | `read_text` / `fill_blank` | Only for glyphs the letter table does not know; the same glyph set is not asked twice | `run._teach`, `teacher` |
+| `keep` | `--intents` only: each new conversation line (battle text left out), once. Is it an errand, a note about a place, or chatter? 53 calls in `vb26_1` | `run`, `keep` |
 
 Every call is logged to `calls.jsonl`, with prompt and output tokens. Replies are cached, so a repeated identical request costs nothing.
 
@@ -138,12 +161,20 @@ Capped at 9,000 characters (about 3,500 tokens). The map is never cut. In order:
 - **Where:** the place by its label or measured description, and its visit count.
 - **Status:** readouts named by the watchers (health bars, numbers).
 - **Instructions:** the user's steer lines, when there are any (see Steering).
-- **Goal:** the actor's own goal if it set one, else the run's `--goal`.
+- **Goal:** the actor's own goal if it set one, else the run's `--goal`. With `--intents` and a reminder open, the reminder lines take its place:
+  - **Due:** "Reminder you set at decision N (when …), now due: …".
+  - **Where it is:** where its somebody last answered an A press, by mark, with "You stand next to it now" when that is so.
+  - **The answer line:** the reply must then also give `reminder_seen` and `reminder` (§13).
+  - **Not due yet:** "For later …", with where its somebody last spoke.
+  - **Notes:** notes about the current place.
 - **Said:** the game's last words, verbatim, in up to 8 lines of 100 characters. A text box that scrolls repeats its last row as the next box's first; repeated rows are dropped and the rest packed (`card.said_lines`), so a whole conversation fits.
 - **Screen:** on a world screen, the ASCII map around the player (`@`): floor, walls, untested cells, numbered marks (`+` unusual cells, `*` unchecked things, `p o s d t` confirmed kinds, exit letters), the things not checked yet (4 at most), and known places with their links. On a menu, the rows and the cursor.
 - **Last actions:** journal lines, each with what it measurably got ("bumped", "no change", "new text", "area a2").
 - **Plan and repeats:** the last note (on a menu only), and the repeats code can see (the same action, the same place, nothing new). The last note is left out after an action that gave nothing (`journal.dead()`). Offline replay of logged prompts: the model repeated its last plan 54 of 55 times with the line, 13 of 55 without.
-- **Ways on (last, world screens, `card.ways`):** one action a line: a place a road sign names that was not found yet, each side of this place with untried edges, other places that have some and a known route leads to. With no way on left, the unchecked things of this place close the state instead. The model picks mostly from the list it reads last (see "What comes last").
+- **Ways on (last, world screens, `card.ways`):** one action a line: a place a road sign names that was not found yet, each side of this place with untried edges, other places that have some and a known route leads to. With no way on left, the unchecked things of this place close the state instead. The model picks mostly from the list it reads last (see "What comes last"). Open errands come first (`Intents.ways`):
+  - **Due, in this room:** "check !3: where OAK last answered when you pressed A; your errand: …". In replay (E11) this went to Oak 42 of 42 times, against 10 of 42 with the Where line alone.
+  - **Pending:** "explore a5: where OAK last spoke …".
+  - **Caution:** the due line stays first for as long as the reminder is open, even after the errand is done (§13, gap 1).
 - **Leaving a menu (last, `card.leave`):** after 3 decisions on menus with nothing new, outside a fight: how long it has been, and that `back` leaves.
 
 ## 8. Memory (run folder)
@@ -162,7 +193,9 @@ Each run writes to `runs/<NAME>/` (or `$AVATAR_RUNS/<NAME>/`). Running again int
 | `runs/menus/<game>.json` (shared by every run of one game, not in the run folder) | Learned menus: `rows` (the row texts of each menu seen) and `rec` (how often each row's A or B led where). Loaded when a run starts. A run saves only what it noted itself, every 10 decisions and at the end. `<game>` is the `--game` name in lower case, letters and digits joined by `_` (`game` when none) |
 | `steer.txt`, `instruction.txt` | The user's live instructions and the run's briefing (see Steering) |
 | `looks.jsonl`, `letters.jsonl` | Per-run tile looks and letter table, seeded from `runs/looks`, `runs/letters` and `runs/eyes` (`seed_stores`) |
-| `truth.jsonl`, `checkpoint/` | `scripts/run_agent.py` only: RAM truth per decision, savestate every 5 decisions |
+| `truth.jsonl`, `checkpoint/NNNNNN/` | `scripts/run_agent.py` only: RAM truth per decision. Every 5 decisions it saves `pyboy.state` and `player.pkl`, the agent's whole memory gzipped (about 470 KB). `--from` a checkpoint copies the run and carries on: the inputs match the original until the model's own sampling differs. Runs before 2026-12-14 have no `player.pkl` |
+| `memory/said.jsonl` | Each conversation line: speaker, how it came up (facing, by itself), the cell faced, the area and the decision |
+| `memory/intents.json`, `intents.log.jsonl` | `--intents`: open reminders and place notes, and every add / due / shown / handle / done event |
 
 ## 9. Evaluation
 
@@ -174,18 +207,39 @@ RAM truth (`truth.jsonl`, from `scripts/run_agent.py`) is the yardstick. Pokémo
 | **M1** | Starter Pokémon: `party > 0` |
 | — | First battle ended; reached Route 1 (map 12) |
 | **M2** | Route 1 `y <= 12`, or Viridian City (map 1) |
-| **M3** | Viridian Mart (map 42), then Oak's lab again |
+| **M3** | The parcel in the bag (from the Viridian Mart, map 42), then gone from it in Oak's lab (map 40) |
+| M4 | Viridian Forest (map 51). The road north of Viridian opens only after M3 |
+| M5 | Pewter City (map 2) |
+| M6 | `badges` >= 1 (Boulder Badge). The `badges` column is the most held in the run, 8 at the end of the game |
 
-`python scripts/score_run.py RUN [RUN ...]` prints these per run. The checks in §11 start from two saves and count, per run, the decision the starter was taken (`party > 0`), when the battle ended (`battle == 0`) and the lowest `y` on Route 1:
+`python scripts/score_run.py RUN [RUN ...]` prints two tables per run.
+
+**Milestones (from `truth.jsonl`):** the first decision of each rung, and also:
+- `in_battle`: decisions with a battle open.
+- `whiteouts`: a battle that ends on another map at full health, i.e. the party fainted and was sent to be healed.
+- `last_new_map`: the decision of the first visit to the newest map seen. Well before `decisions`, it means nothing new was reached in the rest of the run.
+
+**Behaviour (from the run's own logs; `-` when a run lacks the log):**
+- `longest_repeat`: the same choice text in a row, and the decision it started at.
+- `goal_set`, `place_name`: decide replies that filled these optional fields.
+- `reminders_open`: reminders still open at the end, and how often the most-shown one was shown.
+- `decide_tokens`: the median prompt tokens of a decide call.
+- `model_s`: total model time.
+
+This is enough to tell a stall from slow progress without reading the trace. For example, `vb26_1` shows `60x@141`, `1 (shown 72)` and `last_new_map` 110 (§13, gap 1).
+
+The checks in §11 start from two saves and count, per run, the decision the starter was taken (`party > 0`), when the battle ended (`battle == 0`) and the lowest `y` on Route 1:
 
 - **House save:** `runs/brief_boot_2/checkpoint/000010` (upstairs in the bedroom, before Oak's scene). 30 decisions, 3 runs.
 - **Battle save:** `runs/gemma_orient_1211/checkpoint/000030` (the rival battle has just begun). 15 decisions, 3 runs.
 
-Three runs per setup is the floor: single runs misled more than once (§11).
+Three runs per setup is the floor: single runs misled more than once (§11). The `vb*` runs from 2026-12-12 on are one 200-decision run per change. M2 among them ranges from 39 to 102 with no change between some of them, so a gain of less than about 30 decisions from one run is noise.
+
+**Testing a fix where it fails.** Rather than run from boot again, resume from the checkpoint just before the failure with `--from runs/NAME/checkpoint/NNNNNN` (§0). The first three M3s came this way (`vb23_r1`, `vb24_r2`, `vb25_r3`).
 
 ## 10. Tests
 
-`python -m pytest` runs the suite: 392 pass, and 4 skip when local run data or a checkpoint is missing. It is hermetic (no network, model or ROM), runs in parallel by default (`-n auto`) and takes about 20 s. The rules are in [testing.md](testing.md). CI runs it on every PR after `pip install -e ".[dev]"`.
+`python -m pytest` runs the suite: 518 pass, and 4 skip when local run data or a checkpoint is missing. It is hermetic (no network, model or ROM), runs in parallel by default (`-n auto`) and takes about 10 s. The suite checks code, not play: behaviour is measured only by runs and by offline replays of logged prompts. The rules are in [testing.md](testing.md). CI runs it on every PR after `pip install -e ".[dev]"`.
 
 ## Design notes
 
@@ -342,7 +396,13 @@ Runs named `NAME_1..3` are 3 runs of one setup. The runs are kept locally under 
 | 12-12 | `long_7`..`long_9` (boot, 80) | `check`, things and signs, named places | Read more, slower: starter 36 and 47, Viridian not reached; the unchecked-things list closed the state |
 | 12-12 | `long_11`..`long_13` (boot, 80) | ways on last, checks in passing, menu leave line, two turn-backs, no second talk nearby, the waiting arrow is no letter | **Starter 11, Route 1 35/31/32, Viridian City 51/46/44** in all three; 83–93 new texts (`long_4`: 55). Details in "What comes last" |
 
-Milestones reached so far (§9): M0, **M1** and **M2** from boot, M2 now in 4 runs (`long_1`, `long_11`..`long_13`). M3 not yet.
+| 12-12/13 | `vb10_1`..`vb22_1` (boot, 150–200, `--intents`) | reminders from conversation (`keep`, `intents`); connected places; routing back into a room entered on a scripted walk; routes round standing people; spelled-out reminder answers (E10: false parcel "done" 21/27 → 6/27); one silent A press is no answer; to-check cap 8 | Parcel taken in 12 of the 13 full-length runs (decisions 61–129); M2 39–102; no M3. Runs back in the lab failed there: Oak drawn as a wall, not offered, or cut from the list |
+| 12-14 | `vb23_1`, `vb23_r1` (from 125) | the look table majority-votes wall/floor (Oak's look had been learnt as floor) | Boot: no M3. **First M3, resumed: decision 140** |
+| 12-14 | `vb24_1`, `vb24_r2` (from 110) | a room is drawn whole when it fits; the Where line points at the cell where the errand's speaker answered A | Boot: no M3. Resumed: M3 at 126 |
+| 12-14 | `vb25_1`, `vb25_r1..r3` | "You stand next to it now"; the due errand's `check` way listed first (E11) | `vb25_r3` (from 95): M3 at 96, then **Viridian Forest (M4) at 124**, the furthest any run has got |
+| 12-14 | `vb26_1` (boot, 200) | the same, from power-on | **First M3 from boot**: starter 22, M2 62, parcel 110, M3 129. Then 71 decisions checking Oak (§13, gap 1) |
+
+Milestones reached so far (§9): M0–M2 from boot in most runs. M3 from boot once (`vb26_1`) and from checkpoints 3 times. M4 once, from a checkpoint (`vb25_r3`). No badge.
 
 ## 12. How the state engine performs
 
@@ -379,21 +439,94 @@ The two phases differ (boots spend longer in the house and town), so read the ro
 
 ## 13. Current gaps
 
+Ranked by how much of a run each costs. The numbers come from `scripts/score_run.py` and the logs of `vb20_1`..`vb26_1` (200 decisions each, gemma4 e4b, `--intents`). Reproduce a row with `score_run.py` or by reading the run's `trace.jsonl` and `calls.jsonl` at the decisions given.
+
+### 1. Nothing measured says a task is finished
+
+**The fault.** A due reminder closes only when the model answers "carried out", or when its `until` condition holds. The errand from the Mart is "deliver the parcel, when PROF. OAK is in sight", with no `until`. The fact that proves it done, the parcel leaving the bag, is not something the agent observes: it has no view of the bag, the party or health outside a battle.
+
+**What happened.** In 3 of the 4 runs that delivered the parcel, the model said "carried out" one decision after the handover: `vb23_r1` 140 → 141, `vb24_r2` 126 → 127, `vb25_r3` 96 → 97. In `vb26_1` it never did:
+- It answered "working on it" 72 times (`memory/intents.log.jsonl`, decisions 129–200).
+- The first Ways line stayed "check !3: where OAK last answered …; your errand: deliver the parcel".
+- It checked Oak 71 times, the last 60 in a row (`longest_repeat` `60x@141`), and heard "POKéMON around the world wait for you" 68 times. "Got: nothing new (Nth time)" on every journal line did not change the choice.
+
+That is 36% of the run, after the best result so far. The E11 line that made M3 possible is the line that held it there.
+
+**Options raised, none chosen:**
+- A generic bag/party sense, read from the game's own menu.
+- Let "nothing new N times" demote a due errand's Ways line.
+- A measured `until` on errands of the "give X to Y" kind (X left the bag).
+
+Principle 2 (code never marks a goal done) bears on the last.
+
+### 2. No direction once the errands run out
+
+**The fault.** The actor's own `goal` and `place_name` are optional reply fields. gemma4 filled neither in 0 of 1,480 decide replies (`long_13`, `vb20_1`..`vb24_1`, `vb25_r1`, `vb26_1`). §12 notes it "almost never uses optional arguments". So the only direction is reminders, made from errand lines, plus `explore` and the Ways list. In Pokémon most of the next goals (the next town, the gym) are never said as an errand.
+
+**What happened.**
+- After M3: `vb23_r1` ended on Route 1 (decision 160) and `vb24_r2` in Viridian City (150). `vb25_r3` reached Viridian Forest at 124 (n = 1).
+- The world model gives little to plan with. At `vb26_1` decision 140 the whole outdoors is one place, a4 "PALLET TOWN, ROUTE 1, VIRIDIAN CITY", with 292 untried edges. Every room is "aN no name". The lab is still "a5 no name read yet" after 16 decisions inside, although "OAK POKéMON RESEARCH LAB" was read at decision 36.
+
+### 3. Battles take a third to a half of every run
+
+**The fault.** Every battle menu row is one full decision (about 3k tokens of state), so an attack costs two (FIGHT, then the move). Move choice is the model's, and nobody tracks health between fights.
+
+**What happened.**
+- `in_battle`: 36–118 of 200 in `vb20_1`..`vb26_1`; 64 in `vb26_1`.
+- Picks over those 7 runs: FIGHT 179, SCRATCH 171, GROWL 92, RUN 67, ITEM 18. That is GROWL on 35% of moves.
+- `whiteouts`: 1–2 per run. In `vb26_1` it ran from a Pidgey at 2/23 HP (decision 92), walked onto Route 22 (93) and fainted (97), which cost about 13 decisions to walk back.
+- Gyms need levelling, so this cost grows past M3.
+
+### 4. False facts on the map
+
+**What happened.** At `vb26_1` decision 140, inside the lab:
+- `! (4,3)` is listed as showing "SQUIRTLE 5 CHAMP 5 19/ 19 Go! CHAMP!", which is battle text.
+- `! (5,3)` is listed as showing "please visit us! …", which is the Mart clerk's line from Route 1.
+- A look-alike count reads "one like it showed a text 27 of 27 times".
+
+Text is credited to the cell faced when it appeared, even when the text came from elsewhere. Every lasting gain so far came from making facts like these true (§12).
+
+### 5. Wasted decisions in the opening and in buildings
+
+In `vb26_1`:
+- Decisions 5–8 went to the bedroom PC's menu.
+- Decisions 9–15 went to walking in and out of the house ("Oops, wrong side.").
+- Decisions 111–115 in the Mart: `explore a5` gave route_failed.
+
+The opening up to the lab is decided the same way in every run (bedroom 9, lab 17–20), so it is one sample, not many.
+
+### 6. Prompt size and cost
+
+- The median decide prompt is 1,660–1,800 tokens, but 3,300 in `vb20_1` and `vb26_1`.
+- The Places block with its "heard" lines from far-away places was 3,985 of the 12,278 prompt characters at `vb26_1` decision 140 (about 1,300 of 4,040 tokens).
+- A 200-decision run takes 300–390 s of model time and 490k–630k prompt tokens, all local.
+
+### 7. Not built yet, needed later
+
+These have no observation and no action yet:
+- using items or the party menu outside battle, buying, the PC;
+- HMs and field moves;
+- puzzles (dark caves, spinner floors).
+
+The bag and the party are not observed at all.
+
+### 8. Evaluation
+
+- One run per change since `vb10`. M2 varies 39–102 with no change, so single-run differences under about 30 decisions are noise.
+- M3 has been reached 4 times, so nothing past it has been tested more than once.
+- `score_run.py` now scores to M6 and badges, and prints the behaviour table (§9).
+
+### Older, still open
+
 | Gap | Kind | Evidence |
 |---|---|---|
-| Fixed: a building read as a text box. The Viridian Mart's ruled roof passed the box test; a box now needs blank paper inside (Design notes, box test). Checked live: `long_11`..`long_13` walked in and out of the Mart | harness | `long_1` decisions 87–100 |
-| "Which POKéMON do you want?" made gemma4 press SELECT, though the Next-to-you line names the thing beside it. Named actions: SELECT is `swap` only, and offline it was pressed 0 of 100 times (24 of 25 before). Checked live: 0 swaps in `long_11`..`long_13`, starter at 11 | model | `long_1` decisions 33–39 |
-| `explore` with a named place that has nothing left is repeated, though the result line names where untried edges are | model / prompting | `long_1` decisions 11–18 |
 | At the rival's name menu the model picks the player's own name, which is not a row | model | `long_1` decisions 4–5 |
-| M2 in 4 runs, but the opening up to the starter was decided the same way in all three new ones, so that part is one sample | evaluation | `long_11`..`long_13` |
-| About half the decisions after the starter are wild battles on Route 1 (move choice is the model's, not tuned) | model | `long_12` 54 of 80, `long_13` 52 of 80 |
-| After Viridian City it walks back and forth between the city and Route 1; the Mart's parcel errand is not taken up | model / state | `long_11`..`long_13` decisions 55–80 |
 | Briefings hurt gemma4 (0–1 of 3 starters) | prompting / model | `w_steer`, `w_sys_mark`, `ins` |
 | Learned menu paths are carried out by code and not listed to the model. Not yet checked live | harness | §8 |
-| Battles only use FIGHT; no items or switching | model / not needed yet | `bat0`, `bat2` |
 
 ## 14. Open questions
 
+- **Finishing a task:** can a reminder close from something measured (gap 1) without code marking goals done (principle 2)? Where is that line?
 - **Generality:** Pokémon Red is in every model's training data. A second, unfamiliar game is the real test of the generic core.
-- **Small local model vs hosted:** gemma4 e4b reaches M1 reliably from the house save and has reached M2 from boot once; how often is open.
+- **Small local model vs hosted:** gemma4 e4b gets to M2 from boot in most runs and to M3 once. Whether a hosted model (deepseek-flash is wired in) avoids gaps 1–3 has not been run at 200 decisions.
 - **Briefing a small model:** is there a briefing form gemma4 does not take literally (facts only, no goals), or is the briefing a feature for stronger models?
